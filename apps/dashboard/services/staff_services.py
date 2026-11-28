@@ -85,7 +85,10 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
         class_enrollments_qs = StudentEnrollment.objects.filter(
             academic_session=target_session,
             class_obj_id__in=assigned_class_ids,
-            status='ENROLLED',
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
         )
 
     # Map (class_id, class_arm_id) and (class_id, None) to student counts in one query
@@ -97,29 +100,26 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
         arm_counts_map[(c_id, a_id)] = row['cnt']
         class_totals_map[c_id] = class_totals_map.get(c_id, 0) + row['cnt']
 
-    # Precompute score submission progress per (class_id, subject_id) for target_term
+    # Compute score progress at the exact assignment scope. An arm-specific
+    # teacher must not see submission totals from other arms in the same class.
     score_stats_map = {}
     if target_term and assigned_class_ids:
-        score_rows = (
-            StudentScore.objects.filter(
+        for assignment in assignments:
+            if not assignment.subject_id:
+                continue
+            score_qs = StudentScore.objects.filter(
                 academic_term=target_term,
                 student_enrollment__academic_session=target_session,
-                student_enrollment__class_obj_id__in=assigned_class_ids,
+                student_enrollment__class_obj_id=assignment.class_obj_id,
+                subject_id=assignment.subject_id,
             )
-            .values('student_enrollment__class_obj_id', 'subject_id')
-            .annotate(
+            if assignment.class_arm_id:
+                score_qs = score_qs.filter(student_enrollment__class_arm_id=assignment.class_arm_id)
+            score_stats_map[(assignment.class_obj_id, assignment.subject_id, assignment.class_arm_id)] = score_qs.aggregate(
                 total_entries=Count('id'),
                 draft_entries=Count('id', filter=Q(status=StudentScore.ScoreSubmissionStatus.DRAFT)),
                 submitted_entries=Count('id', filter=Q(status=StudentScore.ScoreSubmissionStatus.SUBMITTED)),
             )
-        )
-        for s_row in score_rows:
-            key = (s_row['student_enrollment__class_obj_id'], s_row['subject_id'])
-            score_stats_map[key] = {
-                "total_entries": s_row['total_entries'],
-                "draft_entries": s_row['draft_entries'],
-                "submitted_entries": s_row['submitted_entries'],
-            }
 
     class_teacher_classes = []
     subject_assignments = []
@@ -149,7 +149,7 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
 
         if asn.subject_id:
             s_stats = score_stats_map.get(
-                (asn.class_obj_id, asn.subject_id),
+                (asn.class_obj_id, asn.subject_id, asn.class_arm_id),
                 {"total_entries": 0, "draft_entries": 0, "submitted_entries": 0},
             )
             subject_assignments.append({
@@ -173,7 +173,10 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
         auth_enrollments_qs = (
             StudentEnrollment.objects.filter(
                 academic_session=target_session,
-                status='ENROLLED',
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
             )
             .filter(authorized_arm_filters)
             .select_related('student__user', 'class_obj', 'class_arm')
@@ -196,21 +199,25 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
     upcoming_examinations = []
     recent_score_submissions = []
     if target_term:
-        exams_qs = Examination.objects.filter(
-            academic_term=target_term,
-            is_active=True,
-        ).order_by('start_date')[:5]
-        upcoming_examinations = [
-            {
-                "id": str(ex.id),
-                "name": ex.name,
-                "examination_type": ex.examination_type,
-                "start_date": str(ex.start_date),
-                "end_date": str(ex.end_date),
-                "status": ex.status,
-            }
-            for ex in exams_qs
-        ]
+        if assigned_class_ids:
+            exams_qs = Examination.objects.filter(
+                academic_term=target_term,
+                is_active=True,
+            ).filter(
+                Q(applicable_classes__isnull=True)
+                | Q(applicable_classes__in=assigned_class_ids)
+            ).distinct().order_by('start_date')[:5]
+            upcoming_examinations = [
+                {
+                    "id": str(ex.id),
+                    "name": ex.name,
+                    "examination_type": ex.examination_type,
+                    "start_date": str(ex.start_date),
+                    "end_date": str(ex.end_date),
+                    "status": ex.status,
+                }
+                for ex in exams_qs
+            ]
 
         audits_qs = (
             ResultWorkflowAudit.objects.filter(

@@ -59,7 +59,8 @@ def build_consolidated_me_payload(user) -> dict:
     role_names = list(user.roles.values_list('name', flat=True))
     has_staff = hasattr(user, 'staff_profile') and user.staff_profile is not None
     has_student = hasattr(user, 'student_profile') and user.student_profile is not None
-    linked_children_count = get_parent_guardian_links_queryset(user).count()
+    is_parent = 'PARENT' in role_names
+    linked_children_count = get_parent_guardian_links_queryset(user).count() if is_parent else 0
 
     available_portals = []
     if user.is_superuser or 'SUPER_ADMIN' in role_names or 'ADMIN' in role_names:
@@ -68,7 +69,7 @@ def build_consolidated_me_payload(user) -> dict:
         available_portals.append('STAFF')
     if 'STUDENT' in role_names and has_student:
         available_portals.append('STUDENT')
-    if 'PARENT' in role_names or linked_children_count > 0:
+    if is_parent:
         available_portals.append('PARENT')
 
     profile_summary = {}
@@ -113,7 +114,7 @@ def build_consolidated_me_payload(user) -> dict:
             "enrollment_status": current_enrollment.status if current_enrollment else None,
         }
 
-    if linked_children_count > 0 or 'PARENT' in role_names:
+    if is_parent:
         profile_summary['parent'] = {
             "linked_children_count": linked_children_count,
         }
@@ -137,7 +138,7 @@ def build_consolidated_me_payload(user) -> dict:
         "profiles": {
             "has_staff_profile": has_staff,
             "has_student_profile": has_student,
-            "is_parent": linked_children_count > 0 or 'PARENT' in role_names,
+            "is_parent": is_parent,
             "summary": profile_summary,
         },
         "school_context": get_active_school_context(),

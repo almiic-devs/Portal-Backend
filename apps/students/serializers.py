@@ -1,8 +1,15 @@
+import json
+from django.db import transaction
 from rest_framework import serializers
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
 from apps.accounts.serializers import UserSerializer
 from apps.academics.serializers import AcademicSessionSerializer, ClassSerializer, ClassArmSerializer
+from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, SchoolSettings
 from .models import Student, StudentGuardian, StudentEnrollment, StudentDocument
 from .services import promote_students_service, provision_student_account
+
+User = get_user_model()
 
 class StudentGuardianSerializer(serializers.ModelSerializer):
     guardian_details = UserSerializer(source='guardian', read_only=True)
@@ -74,18 +81,47 @@ class StudentSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'user', 'admission_number', 'email', 'created_at', 'updated_at']
 
+    @transaction.atomic
+    def update(self, instance, validated_data):
+        first_name = validated_data.get('first_name', instance.first_name)
+        last_name = validated_data.get('last_name', instance.last_name)
+        student = super().update(instance, validated_data)
+        user_updates = []
+        if student.user.first_name != first_name:
+            student.user.first_name = first_name
+            user_updates.append('first_name')
+        if student.user.last_name != last_name:
+            student.user.last_name = last_name
+            user_updates.append('last_name')
+        if user_updates:
+            student.user.save(update_fields=user_updates)
+        return student
+
+
+class StudentReadSerializer(StudentSerializer):
+    """Read serializer for non-administrators; excludes internal admin notes."""
+
+    class Meta(StudentSerializer.Meta):
+        fields = [field for field in StudentSerializer.Meta.fields if field != 'administrative_notes']
+        read_only_fields = fields
+
 
 class InitialEnrollmentInputSerializer(serializers.Serializer):
-    class_obj = serializers.UUIDField(required=True)
-    class_arm = serializers.UUIDField(required=False, allow_null=True)
+    class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=True)
+    class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
     remarks = serializers.CharField(required=False, allow_blank=True)
 
 
 class GuardianInputSerializer(serializers.Serializer):
-    guardian = serializers.UUIDField(required=True)
-    relationship_type = serializers.CharField(required=True)
+    guardian = serializers.PrimaryKeyRelatedField(queryset=User.objects.filter(is_active=True), required=True)
+    relationship_type = serializers.ChoiceField(choices=StudentGuardian.RelationshipChoices.choices, required=True)
     is_primary = serializers.BooleanField(default=False)
     is_emergency_contact = serializers.BooleanField(default=False)
+
+    def validate_guardian(self, value):
+        if not value.roles.filter(name='PARENT').exists():
+            raise serializers.ValidationError('The selected account must have the PARENT role.')
+        return value
 
 
 class StudentProvisioningSerializer(serializers.Serializer):
@@ -107,30 +143,238 @@ class StudentProvisioningSerializer(serializers.Serializer):
     guardians = GuardianInputSerializer(many=True, required=False)
     enrollment = InitialEnrollmentInputSerializer(required=False, allow_null=True)
 
+    def to_internal_value(self, data):
+        # Multipart uploads encode nested guardian/enrollment payloads as JSON strings.
+        parsed = None
+        if hasattr(data, 'items'):
+            parsed = dict(data.items())
+            for field in ('guardians', 'enrollment'):
+                raw = parsed.get(field)
+                if isinstance(raw, str):
+                    try:
+                        parsed[field] = json.loads(raw) if raw.strip() else ([] if field == 'guardians' else None)
+                    except (TypeError, ValueError) as exc:
+                        raise serializers.ValidationError({field: 'Provide valid JSON for this field.'}) from exc
+            data = parsed
+        return super().to_internal_value(data)
+
+    def validate_email(self, value):
+        if not value:
+            return None
+        if value and User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError('A user with this email already exists.')
+        return value
+
+    def validate(self, attrs):
+        guardians = attrs.get('guardians', [])
+        guardian_ids = [guardian['guardian'].pk for guardian in guardians]
+        if len(guardian_ids) != len(set(guardian_ids)):
+            raise serializers.ValidationError({'guardians': 'A guardian can only be linked once to a student.'})
+
+        enrollment = attrs.get('enrollment')
+        if enrollment:
+            class_obj = enrollment['class_obj']
+            class_arm = enrollment.get('class_arm')
+            if class_arm and class_arm.class_obj_id != class_obj.id:
+                raise serializers.ValidationError({
+                    'enrollment': {'class_arm': 'The selected class arm does not belong to the selected class.'}
+                })
+
+            settings_obj = SchoolSettings.load()
+            if not settings_obj.current_session:
+                raise serializers.ValidationError({
+                    'enrollment': 'Configure the current academic session before enrolling a new student.'
+                })
+            if settings_obj.current_term and settings_obj.current_term.session_id != settings_obj.current_session_id:
+                raise serializers.ValidationError({
+                    'enrollment': 'The current academic term must belong to the current academic session.'
+                })
+            if class_arm:
+                active_count = StudentEnrollment.objects.filter(
+                    academic_session=settings_obj.current_session,
+                    class_arm=class_arm,
+                    status__in=[
+                        StudentEnrollment.EnrollmentStatus.ENROLLED,
+                        StudentEnrollment.EnrollmentStatus.REPEATING,
+                    ],
+                ).count()
+                if active_count >= class_arm.capacity:
+                    raise serializers.ValidationError({
+                        'enrollment': {'class_arm': 'The selected class arm has reached its enrolment capacity.'}
+                    })
+
+        return attrs
+
     def save(self, admin_user=None):
         # Calls our atomic provisioning service
-        student, temp_password = provision_student_account(self.validated_data, admin_user)
+        try:
+            student, temp_password = provision_student_account(self.validated_data, admin_user)
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
         return student, temp_password
 
 
 
 class StudentPromotionSerializer(serializers.Serializer):
-    source_session = serializers.UUIDField(required=True)
-    destination_session = serializers.UUIDField(required=True)
+    source_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), required=True)
+    destination_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), required=True)
     student_ids = serializers.ListField(
-        child=serializers.UUIDField(),
+        child=serializers.PrimaryKeyRelatedField(queryset=Student.objects.all()),
         required=True,
         min_length=1,
         help_text="List of student UUIDs to promote"
     )
-    destination_class = serializers.UUIDField(required=True)
-    destination_class_arm = serializers.UUIDField(required=False, allow_null=True)
+    destination_class = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=True)
+    destination_class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
     remarks = serializers.CharField(required=False, allow_blank=True)
 
     def validate(self, attrs):
-        if attrs['source_session'] == attrs['destination_session']:
+        if attrs['source_session'].id == attrs['destination_session'].id:
             raise serializers.ValidationError("Source and destination academic sessions cannot be the same.")
+        destination_arm = attrs.get('destination_class_arm')
+        if destination_arm and destination_arm.class_obj_id != attrs['destination_class'].id:
+            raise serializers.ValidationError({
+                'destination_class_arm': 'The selected class arm does not belong to the destination class.'
+            })
+
+        student_ids = [student.id for student in attrs['student_ids']]
+        if len(student_ids) != len(set(student_ids)):
+            raise serializers.ValidationError({'student_ids': 'A student can only be included once in a promotion request.'})
+        inactive_students = [
+            student.login_id or str(student.id)
+            for student in attrs['student_ids']
+            if student.status != Student.StatusChoices.ACTIVE
+        ]
+        if inactive_students:
+            raise serializers.ValidationError({
+                'student_ids': f"Only active students can be promoted. Ineligible accounts: {', '.join(inactive_students)}"
+            })
+
+        if destination_arm:
+            active_statuses = [
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ]
+            current_arm_count = StudentEnrollment.objects.filter(
+                academic_session=attrs['destination_session'],
+                class_arm=destination_arm,
+                status__in=active_statuses,
+            ).count()
+            already_in_destination_arm = StudentEnrollment.objects.filter(
+                academic_session=attrs['destination_session'],
+                class_arm=destination_arm,
+                student_id__in=student_ids,
+                status__in=active_statuses,
+            ).count()
+            projected_count = current_arm_count + len(student_ids) - already_in_destination_arm
+            if projected_count > destination_arm.capacity:
+                raise serializers.ValidationError({
+                    'destination_class_arm': 'The selected destination class arm does not have enough remaining capacity for this promotion.'
+                })
+
+        enrolled_ids = set(StudentEnrollment.objects.filter(
+            student_id__in=student_ids,
+            academic_session=attrs['source_session'],
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
+        ).values_list('student_id', flat=True))
+        missing_ids = [str(student_id) for student_id in student_ids if student_id not in enrolled_ids]
+        if missing_ids:
+            raise serializers.ValidationError({
+                'student_ids': f'These students do not have an active enrollment in the source session: {", ".join(missing_ids)}'
+            })
         return attrs
 
     def save(self, admin_user=None):
-        return promote_students_service(self.validated_data, admin_user)
+        try:
+            return promote_students_service(self.validated_data, admin_user)
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+
+class StudentGuardianManagementSerializer(serializers.ModelSerializer):
+    student = serializers.PrimaryKeyRelatedField(queryset=Student.objects.all(), write_only=True)
+    guardian_id = serializers.PrimaryKeyRelatedField(source='guardian', queryset=User.objects.filter(is_active=True), write_only=True)
+    guardian_details = UserSerializer(source='guardian', read_only=True)
+    relationship_display = serializers.CharField(source='get_relationship_type_display', read_only=True)
+
+    class Meta:
+        model = StudentGuardian
+        fields = [
+            'id', 'student', 'guardian_id', 'guardian_details',
+            'relationship_type', 'relationship_display', 'is_primary',
+            'is_emergency_contact', 'can_collect_student',
+            'receives_notifications', 'created_at'
+        ]
+        read_only_fields = ['id', 'created_at']
+        validators = []
+
+    def validate_guardian_id(self, value):
+        if not value.roles.filter(name='PARENT').exists():
+            raise serializers.ValidationError('The selected account must have the PARENT role.')
+        return value
+
+    def validate(self, attrs):
+        student = attrs.get('student', getattr(self.instance, 'student', None))
+        guardian = attrs.get('guardian', getattr(self.instance, 'guardian', None))
+        if student and guardian:
+            duplicate = StudentGuardian.objects.filter(student=student, guardian=guardian)
+            if self.instance:
+                duplicate = duplicate.exclude(pk=self.instance.pk)
+            if duplicate.exists():
+                raise serializers.ValidationError({'guardian_id': 'This parent is already linked to the selected student.'})
+        return attrs
+
+
+class StudentEnrollmentManagementSerializer(serializers.ModelSerializer):
+    student = serializers.PrimaryKeyRelatedField(queryset=Student.objects.all())
+    academic_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all())
+    academic_term = serializers.PrimaryKeyRelatedField(queryset=AcademicTerm.objects.all(), required=False, allow_null=True)
+    class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True))
+    class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
+    academic_session_details = AcademicSessionSerializer(source='academic_session', read_only=True)
+    class_details = ClassSerializer(source='class_obj', read_only=True)
+    class_arm_details = ClassArmSerializer(source='class_arm', read_only=True)
+
+    class Meta:
+        model = StudentEnrollment
+        fields = [
+            'id', 'student', 'academic_session', 'academic_session_details',
+            'academic_term', 'class_obj', 'class_details', 'class_arm',
+            'class_arm_details', 'enrollment_date', 'status',
+            'enrollment_type', 'remarks', 'created_at'
+        ]
+        read_only_fields = ['id', 'created_at']
+        validators = []
+
+    def validate(self, attrs):
+        instance = self.instance or StudentEnrollment()
+        for field, value in attrs.items():
+            setattr(instance, field, value)
+
+        if instance.class_arm_id and instance.class_obj_id and instance.class_arm.class_obj_id != instance.class_obj_id:
+            raise serializers.ValidationError({'class_arm': 'The selected class arm does not belong to the selected class.'})
+        if instance.academic_term_id and instance.academic_session_id and instance.academic_term.session_id != instance.academic_session_id:
+            raise serializers.ValidationError({'academic_term': 'The selected term does not belong to the selected academic session.'})
+
+        active_statuses = [StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING]
+        if instance.class_arm_id and instance.status in active_statuses:
+            capacity_query = StudentEnrollment.objects.filter(
+                academic_session=instance.academic_session,
+                class_arm=instance.class_arm,
+                status__in=active_statuses,
+            )
+            if self.instance:
+                capacity_query = capacity_query.exclude(pk=self.instance.pk)
+            if capacity_query.count() >= instance.class_arm.capacity:
+                raise serializers.ValidationError({'class_arm': 'The selected class arm has reached its enrolment capacity.'})
+
+        duplicate = StudentEnrollment.objects.filter(student=instance.student, academic_session=instance.academic_session)
+        if self.instance:
+            duplicate = duplicate.exclude(pk=self.instance.pk)
+        if duplicate.exists():
+            raise serializers.ValidationError({'academic_session': 'This student already has an enrollment for the selected academic session.'})
+        return attrs

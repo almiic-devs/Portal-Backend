@@ -22,7 +22,7 @@ class AuditLogSerializer(serializers.ModelSerializer):
             return f"{obj.actor.first_name} {obj.actor.last_name}".strip() or obj.actor_identifier
         return obj.actor_identifier or "SYSTEM"
 
-    def get_model_name(self, obj):
+    def get_model_name(self, obj) -> str | None:
         if obj.content_type:
             return obj.content_type.model
         return None

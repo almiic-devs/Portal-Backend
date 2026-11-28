@@ -1,5 +1,8 @@
 from rest_framework import serializers
 from django.contrib.auth import authenticate, get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
 from rest_framework_simplejwt.tokens import RefreshToken
 from .models import Role
 from django.utils.crypto import get_random_string
@@ -21,8 +24,8 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'roles', 'role_names']
-        read_only_fields = ['id', 'login_id', 'email', 'is_verified', 'roles', 'role_names']
+        fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'roles', 'role_names']
+        read_only_fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'roles', 'role_names']
 
 
 
@@ -79,24 +82,75 @@ class ChangePasswordSerializer(serializers.Serializer):
             raise serializers.ValidationError("Current password is incorrect.")
         return value
 
+    def validate_new_password(self, value):
+        user = self.context['request'].user
+        try:
+            validate_password(value, user=user)
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError(exc.messages) from exc
+        return value
+
+    @transaction.atomic
     def save(self):
         user = self.context['request'].user
         user.set_password(self.validated_data['new_password'])
         user.save()
+        from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+
+        for outstanding_token in OutstandingToken.objects.filter(user=user):
+            BlacklistedToken.objects.get_or_create(token=outstanding_token)
         return user
 
 
 
 
 class AccountProvisioningSerializer(serializers.Serializer):
-    role = serializers.ChoiceField(choices=Role.RoleChoices.choices, required=True)
+    role = serializers.ChoiceField(
+        choices=Role.RoleChoices.choices,
+        required=True,
+        help_text='Use PARENT, ADMIN or SUPER_ADMIN here. STUDENT and STAFF accounts must use their profile-specific provisioning endpoints.',
+    )
     first_name = serializers.CharField(max_length=150, required=True)
     last_name = serializers.CharField(max_length=150, required=True)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
 
     def validate(self, attrs):
         role_name = attrs.get('role')
-        email = attrs.get('email')
+        email = attrs.get('email') or None
+        attrs['email'] = email
+
+        # Student and staff accounts must be provisioned with their profile
+        # in one atomic operation. The generic account endpoint creates only
+        # a User and would otherwise leave an incomplete role account.
+        dedicated_provisioning_endpoints = {
+            Role.RoleChoices.STUDENT: '/api/v1/students/provision/',
+            Role.RoleChoices.STAFF: '/api/v1/staff/provision/',
+        }
+        if role_name in dedicated_provisioning_endpoints:
+            endpoint = dedicated_provisioning_endpoints[role_name]
+            raise serializers.ValidationError({
+                'role': f'Use POST {endpoint} to create the account and its profile together.'
+            })
+
+        # Only a SUPER_ADMIN may create accounts with administrative
+        # privileges. An ordinary ADMIN can provision operational accounts
+        # (students, staff and parents), but cannot create another ADMIN or
+        # SUPER_ADMIN account.
+        if role_name in {Role.RoleChoices.ADMIN, Role.RoleChoices.SUPER_ADMIN}:
+            request = self.context.get('request')
+            actor = getattr(request, 'user', None)
+            is_super_admin = bool(
+                actor
+                and actor.is_authenticated
+                and (
+                    actor.is_superuser
+                    or actor.roles.filter(name=Role.RoleChoices.SUPER_ADMIN).exists()
+                )
+            )
+            if not is_super_admin:
+                raise serializers.ValidationError({
+                    'role': 'Only a SUPER_ADMIN can provision administrative accounts.'
+                })
 
         # Parents and Admins require email
         if role_name in ['PARENT', 'ADMIN', 'SUPER_ADMIN'] and not email:
@@ -107,10 +161,12 @@ class AccountProvisioningSerializer(serializers.Serializer):
 
         return attrs
 
+    @transaction.atomic
     def save(self):
         data = self.validated_data
         role_name = data['role']
         email = data.get('email')
+        role_obj = Role.objects.get(name=role_name)
         
         # Generate login_id for students, staff, and admins; parents use email
         login_id = None
@@ -118,7 +174,7 @@ class AccountProvisioningSerializer(serializers.Serializer):
             login_id = generate_login_id(role_name)
 
         # Generate a secure random temporary password
-        temp_password = get_random_string(length=12)
+        temp_password = get_random_string(length=16)
 
         user = User.objects.create_user(
             login_id=login_id,
@@ -131,7 +187,6 @@ class AccountProvisioningSerializer(serializers.Serializer):
         )
 
         # Assign role
-        role_obj = Role.objects.get(name=role_name)
         user.roles.add(role_obj)
 
         return user, temp_password

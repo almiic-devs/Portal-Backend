@@ -49,8 +49,8 @@ class AcademicOverviewAPIView(APIView):
         description=(
             'Reuses Phase 3 academic models to return the current session/term, available sessions, '
             'classes, class arms, subjects, and class-subject relationships. '
-            'Admins and Staff see all active classes/subjects; Students and Parents see classes/subjects '
-            'scoped to their active or linked enrollments.'
+            'Administrators see all active academic structures; staff see only their assigned classes, '
+            'arms and subjects; students and parents see structures scoped to their own or linked enrollments.'
         ),
         parameters=[
             OpenApiParameter(
@@ -464,11 +464,13 @@ class ProfileMeAPIView(APIView):
     role-specific summary cards, and active school session/term context.
     """
     permission_classes = [permissions.IsAuthenticated]
+    serializer_class = AccountMeUpdateSerializer
 
     @extend_schema(
         tags=['Portal - Consolidated Profiles'],
         summary='Get current authenticated user profile & portal context',
         description='Returns account identity (including User.login_id), active roles, primary portal routing target, and role-specific profile summaries.',
+        responses={200: OpenApiTypes.OBJECT},
     )
     def get(self, request):
         payload = build_consolidated_me_payload(request.user)
@@ -572,10 +574,12 @@ class ParentSelfProfileAPIView(APIView):
     Returns the authenticated parent/guardian's profile and all linked children.
     """
     permission_classes = [permissions.IsAuthenticated, IsParentPortalUser]
+    serializer_class = ParentProfileUpdateSerializer
 
     @extend_schema(
         tags=['Portal - Consolidated Profiles'],
         summary='Get authenticated parent profile & linked children',
+        responses={200: OpenApiTypes.OBJECT},
     )
     def get(self, request):
         payload = build_parent_self_profile_payload(request.user)

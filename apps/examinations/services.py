@@ -52,6 +52,10 @@ def verify_teacher_subject_authority(user, academic_session, class_obj, subject,
     if class_arm:
         # Teacher can be assigned to the specific arm OR across the whole class (class_arm__isnull=True)
         assignment_qs = assignment_qs.filter(Q(class_arm=class_arm) | Q(class_arm__isnull=True))
+    else:
+        # A teacher assigned to one specific arm must not omit the arm filter
+        # to gain access to the entire class.
+        assignment_qs = assignment_qs.filter(class_arm__isnull=True)
 
     if not assignment_qs.exists():
         raise PermissionDenied(
@@ -119,7 +123,20 @@ def record_bulk_student_scores(validated_data, user):
     academic_term = AcademicTerm.objects.select_related('session').get(pk=validated_data['academic_term'])
     academic_session = academic_term.session
     class_obj = Class.objects.get(pk=validated_data['class_obj'])
-    class_arm = ClassArm.objects.get(pk=validated_data['class_arm']) if validated_data.get('class_arm') else None
+    if not class_obj.is_active:
+        raise ValidationError({'class_obj': 'Scores cannot be entered for an inactive class.'})
+    class_arm = None
+    if validated_data.get('class_arm'):
+        class_arm = ClassArm.objects.filter(
+            pk=validated_data['class_arm'],
+            class_obj=class_obj,
+        ).first()
+        if class_arm is None:
+            raise ValidationError({
+                'class_arm': 'The selected class arm does not belong to the specified class.'
+            })
+        if not class_arm.is_active:
+            raise ValidationError({'class_arm': 'Scores cannot be entered for an inactive class arm.'})
     subject = Subject.objects.get(pk=validated_data['subject'])
     component = AssessmentComponent.objects.get(pk=validated_data['assessment_component'])
     scores_payload = validated_data['scores']
@@ -130,11 +147,15 @@ def record_bulk_student_scores(validated_data, user):
     # 2. Verify component belongs to term and class scope
     if component.academic_term_id != academic_term.id:
         raise ValidationError({"assessment_component": "Component does not belong to the selected academic term."})
+    if component.academic_session_id != academic_session.id:
+        raise ValidationError({"assessment_component": "Component does not belong to the selected academic session."})
+    if not component.is_active:
+        raise ValidationError({"assessment_component": "The selected assessment component is inactive."})
     if component.class_obj_id and component.class_obj_id != class_obj.id:
         raise ValidationError({"assessment_component": "Component is restricted to a different class."})
 
     # 3. Verify subject is offered by the class
-    if not class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
+    if not subject.is_active or not class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
         raise ValidationError({"subject": f"Subject '{subject.name}' is not actively assigned to class '{class_obj.name}'."})
 
     # 4. Prevent modifications if results for this class/term/subject are locked or published
@@ -143,13 +164,24 @@ def record_bulk_student_scores(validated_data, user):
         ResultWorkflowStatus.PUBLISHED,
         ResultWorkflowStatus.LOCKED,
     ]
-    if StudentResult.objects.filter(
+    locked_results = StudentResult.objects.filter(
         student_enrollment__academic_session=academic_session,
         student_enrollment__class_obj=class_obj,
         academic_term=academic_term,
         subject=subject,
         status__in=locked_Statuses
-    ).exists():
+    )
+    if class_arm:
+        locked_results = locked_results.filter(student_enrollment__class_arm=class_arm)
+    locked_summaries = StudentTermSummary.objects.filter(
+        student_enrollment__academic_session=academic_session,
+        student_enrollment__class_obj=class_obj,
+        academic_term=academic_term,
+        status__in=locked_Statuses,
+    )
+    if class_arm:
+        locked_summaries = locked_summaries.filter(student_enrollment__class_arm=class_arm)
+    if locked_results.exists() or locked_summaries.exists():
         raise ValidationError(
             "Results for this subject and class have already been approved or published and cannot be modified without reopening."
         )
@@ -161,6 +193,10 @@ def record_bulk_student_scores(validated_data, user):
             pk=enrollment_id,
             academic_session=academic_session,
             class_obj=class_obj,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
         ).first()
 
         if not enrollment:
@@ -202,7 +238,10 @@ def record_bulk_student_scores(validated_data, user):
             }
         )
 
-        if not created:
+        if created:
+            score_obj.full_clean()
+            score_obj.save()
+        else:
             if score_obj.status == StudentScore.ScoreSubmissionStatus.SUBMITTED and not is_admin_user(user):
                 raise PermissionDenied(
                     f"Score for '{enrollment.student}' has already been submitted and can only be modified by an administrator."
@@ -238,39 +277,71 @@ def record_bulk_student_scores(validated_data, user):
 @transaction.atomic
 def submit_subject_scores(academic_term_id, class_id, subject_id, user, class_arm_id=None):
     """
-    Transitions all DRAFT scores for a subject/class/term to SUBMITTED and logs an audit entry.
+    Transitions DRAFT scores for a subject/class/term, optionally limited to a
+    class arm, to SUBMITTED and logs an audit entry.
     """
     academic_term = AcademicTerm.objects.select_related('session').get(pk=academic_term_id)
     academic_session = academic_term.session
     class_obj = Class.objects.get(pk=class_id)
-    class_arm = ClassArm.objects.get(pk=class_arm_id) if class_arm_id else None
+    class_arm = None
+    if class_arm_id:
+        class_arm = ClassArm.objects.filter(pk=class_arm_id, class_obj=class_obj).first()
+        if class_arm is None:
+            raise ValidationError("The selected class arm does not belong to the specified class.")
     subject = Subject.objects.get(pk=subject_id)
 
     verify_teacher_subject_authority(user, academic_session, class_obj, subject, class_arm)
+
+    if not class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
+        raise ValidationError(f"Subject '{subject.name}' is not actively assigned to class '{class_obj.name}'.")
+
+    locked_results = StudentResult.objects.filter(
+        student_enrollment__academic_session=academic_session,
+        student_enrollment__class_obj=class_obj,
+        academic_term=academic_term,
+        subject=subject,
+        status__in=[
+            ResultWorkflowStatus.APPROVED,
+            ResultWorkflowStatus.PUBLISHED,
+            ResultWorkflowStatus.LOCKED,
+        ],
+    )
+    if class_arm:
+        locked_results = locked_results.filter(student_enrollment__class_arm=class_arm)
+    locked_summaries = StudentTermSummary.objects.filter(
+        student_enrollment__academic_session=academic_session,
+        student_enrollment__class_obj=class_obj,
+        academic_term=academic_term,
+        status__in=[
+            ResultWorkflowStatus.APPROVED,
+            ResultWorkflowStatus.PUBLISHED,
+            ResultWorkflowStatus.LOCKED,
+        ],
+    )
+    if class_arm:
+        locked_summaries = locked_summaries.filter(student_enrollment__class_arm=class_arm)
+    if locked_results.exists() or locked_summaries.exists():
+        raise ValidationError(
+            "Results for this subject and class/arm are already approved or published. Reopen them before submitting additional scores."
+        )
 
     scores_qs = StudentScore.objects.filter(
         student_enrollment__academic_session=academic_session,
         student_enrollment__class_obj=class_obj,
         academic_term=academic_term,
         subject=subject,
+        status=StudentScore.ScoreSubmissionStatus.DRAFT,
     )
-
-    count = scores_qs.update(
-        status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
-        last_modified_by=user,
-    )
-
-    if count == 0:
-        raise ValidationError("No draft score records found to submit for this class and subject.")
 
     if class_arm:
         scores_qs = scores_qs.filter(student_enrollment__class_arm=class_arm)
 
-    if not scores_qs.exists():
-        raise ValidationError("No recorded scores found to submit for the specified class and subject.")
+    count = scores_qs.count()
+    if count == 0:
+        raise ValidationError("No draft score records found to submit for this class and subject.")
 
     now = timezone.now()
-    updated_count = scores_qs.filter(status=StudentScore.ScoreSubmissionStatus.DRAFT).update(
+    updated_count = scores_qs.update(
         status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
         submitted_at=now,
         last_modified_by=user,
@@ -326,9 +397,11 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     """
     Comprehensive Result Computation Engine:
     1. Validates assessment component weights equal 100%.
-    2. Computes subject-level CA totals, exam scores, normalized totals, and grades.
-    3. Calculates subject statistics (highest, lowest, average) and subject positions.
-    4. Aggregates StudentTermSummary (overall total, average, GPA, class/arm positions).
+    2. Requires existing score records to be submitted before computation.
+    3. Computes subject-level CA totals, exam scores, normalized totals, and grades.
+    4. Creates incomplete result records for active class subjects with missing scores.
+    5. Calculates subject statistics (highest, lowest, average) and subject positions.
+    6. Aggregates StudentTermSummary (overall total, average, GPA, class/arm positions).
     """
     if not is_admin_user(user):
         raise PermissionDenied("Only administrators can trigger full class result computations.")
@@ -336,7 +409,11 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     academic_term = AcademicTerm.objects.select_related('session').get(pk=academic_term_id)
     academic_session = academic_term.session
     class_obj = Class.objects.get(pk=class_id)
-    class_arm = ClassArm.objects.get(pk=class_arm_id) if class_arm_id else None
+    class_arm = None
+    if class_arm_id:
+        class_arm = ClassArm.objects.filter(pk=class_arm_id, class_obj=class_obj).first()
+        if class_arm is None:
+            raise ValidationError("The selected class arm does not belong to the specified class.")
 
     components = list(get_applicable_components(academic_session, academic_term, class_obj))
     if not components:
@@ -351,7 +428,10 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     enrollments_qs = StudentEnrollment.objects.filter(
         academic_session=academic_session,
         class_obj=class_obj,
-        status=StudentEnrollment.EnrollmentStatus.ENROLLED
+        status__in=[
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ],
     ).select_related('student')
 
     if class_arm:
@@ -360,6 +440,28 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     enrollments = list(enrollments_qs)
     if not enrollments:
         raise ValidationError("No active student enrollments found for the selected class/arm.")
+
+    class_subjects = list(
+        class_obj.class_subjects.filter(is_active=True)
+        .select_related('subject')
+        .order_by('display_order', 'subject__name')
+    )
+    if not class_subjects:
+        raise ValidationError(f"No active subjects are configured for '{class_obj.name}'.")
+    subjects = [class_subject.subject for class_subject in class_subjects]
+    subject_ids = [subject.id for subject in subjects]
+
+    # Result computation must not consume unsubmitted teacher entries. Missing
+    # records are still represented as incomplete results below, but any score
+    # that exists in DRAFT must first pass through the submission workflow.
+    if StudentScore.objects.filter(
+        student_enrollment__in=enrollments,
+        academic_term=academic_term,
+        status=StudentScore.ScoreSubmissionStatus.DRAFT,
+    ).exists():
+        raise ValidationError(
+            "Draft score records remain for this class/arm. Submit the entered scores before computing results."
+        )
 
     # Check if results are already locked or published
     if StudentTermSummary.objects.filter(
@@ -372,23 +474,25 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         )
 
     now = timezone.now()
-    subjects_affected = set()
 
     # Step A: Compute Subject-Level Results for each enrolled student
     for enrollment in enrollments:
         student_scores = StudentScore.objects.filter(
             student_enrollment=enrollment,
-            academic_term=academic_term
+            academic_term=academic_term,
+            subject_id__in=subject_ids,
         ).select_related('assessment_component', 'subject')
 
         # Group scores by subject_id
         scores_by_subject = {}
         for s in student_scores:
             scores_by_subject.setdefault(s.subject_id, {})[s.assessment_component_id] = s
-            subjects_affected.add(s.subject)
 
-        for subject_id, comp_map in scores_by_subject.items():
-            subject_obj = next(s for s in subjects_affected if s.id == subject_id)
+        # Iterate over every active subject offered by the class, not merely
+        # subjects for which a score row happens to exist. This ensures a
+        # student with no entered marks receives an explicit incomplete result.
+        for subject_obj in subjects:
+            comp_map = scores_by_subject.get(subject_obj.id, {})
             ca_sum = Decimal('0.00')
             exam_sum = Decimal('0.00')
             exempted_weight = Decimal('0.00')
@@ -438,7 +542,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
             )
 
     # Step B: Compute Subject Statistics (Highest, Lowest, Average, and Subject Rank)
-    for subject_obj in subjects_affected:
+    for subject_obj in subjects:
         subj_results = list(StudentResult.objects.filter(
             student_enrollment__in=enrollments,
             academic_term=academic_term,
@@ -551,7 +655,11 @@ def transition_class_result_workflow(academic_term_id, class_id, target_status, 
     academic_term = AcademicTerm.objects.select_related('session').get(pk=academic_term_id)
     academic_session = academic_term.session
     class_obj = Class.objects.get(pk=class_id)
-    class_arm = ClassArm.objects.get(pk=class_arm_id) if class_arm_id else None
+    class_arm = None
+    if class_arm_id:
+        class_arm = ClassArm.objects.filter(pk=class_arm_id, class_obj=class_obj).first()
+        if class_arm is None:
+            raise ValidationError("The selected class arm does not belong to the specified class.")
 
     summaries_qs = StudentTermSummary.objects.filter(
         student_enrollment__academic_session=academic_session,
@@ -570,7 +678,12 @@ def transition_class_result_workflow(academic_term_id, class_id, target_status, 
     if not summaries_qs.exists():
         raise ValidationError("No computed term summaries found for this class and term. Run result computation first.")
 
-    current_status = summaries_qs.first().status
+    current_statuses = set(summaries_qs.values_list('status', flat=True).distinct())
+    if len(current_statuses) != 1:
+        raise ValidationError(
+            "The selected class/arm contains summaries in different workflow states. Reconcile them before transitioning."
+        )
+    current_status = current_statuses.pop()
     now = timezone.now()
 
     valid_transitions = {

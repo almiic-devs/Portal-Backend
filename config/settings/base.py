@@ -82,10 +82,25 @@ TEMPLATES = [
 WSGI_APPLICATION = 'config.wsgi.application'
 ASGI_APPLICATION = 'config.asgi.application'
 
-# Database Configuration (PostgreSQL via django-environ)
-DATABASES = {
-    'default': env.db('DATABASE_URL', default='postgres://postgres:postgres@localhost:5432/school_db')
-}
+# Database configuration: prefer DATABASE_URL (managed hosting), otherwise
+# use the individual DB_* values supplied in the local development environment.
+DATABASE_URL = env('DATABASE_URL', default='').strip()
+if DATABASE_URL:
+    DATABASES = {'default': env.db_url('DATABASE_URL')}
+else:
+    DATABASES = {
+        'default': {
+            'ENGINE': 'django.db.backends.postgresql',
+            'NAME': env('DB_NAME', default='school_db'),
+            'USER': env('DB_USER', default='postgres'),
+            'PASSWORD': env('DB_PASSWORD', default='postgres'),
+            'HOST': env('DB_HOST', default='localhost'),
+            'PORT': env('DB_PORT', default='5432'),
+        }
+    }
+
+DATABASES['default']['CONN_MAX_AGE'] = 600
+DATABASES['default']['CONN_HEALTH_CHECKS'] = True
 
 # Password validation
 AUTH_PASSWORD_VALIDATORS = [
@@ -102,12 +117,20 @@ USE_I18N = True
 USE_TZ = True
 
 # Static and Media Files
-STATIC_URL = 'static/'
+STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
-STATICFILES_STORAGE = 'whitenoise.storage.CompressedManifestStaticFilesStorage'
+STORAGES = {
+    'default': {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    },
+    'staticfiles': {
+        'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage',
+    },
+}
 
-MEDIA_URL = 'media/'
-MEDIA_ROOT = BASE_DIR / 'media'
+MEDIA_URL = '/media/'
+# On platforms with persistent storage, set MEDIA_ROOT to the mounted path.
+MEDIA_ROOT = Path(env('MEDIA_ROOT', default=str(BASE_DIR / 'media')))
 
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
@@ -131,6 +154,9 @@ REST_FRAMEWORK = {
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
     'PAGE_SIZE': 20,
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
+    'DEFAULT_THROTTLE_RATES': {
+        'login': '30/minute',
+    },
 }
 
 
@@ -146,6 +172,26 @@ SPECTACULAR_SETTINGS = {
     'DESCRIPTION': 'Production-ready backend API for school portal and website',
     'VERSION': '1.0.0',
     'SERVE_INCLUDE_SCHEMA': False,
+    'ENUM_NAME_OVERRIDES': {
+        'RoleEnum': 'apps.accounts.models.Role.RoleChoices',
+        'StudentStatusEnum': 'apps.students.models.Student.StatusChoices',
+        'EnrollmentStatusEnum': 'apps.students.models.StudentEnrollment.EnrollmentStatus',
+        'EnrollmentTypeEnum': 'apps.students.models.StudentEnrollment.EnrollmentType',
+        'SubjectCategoryEnum': 'apps.academics.models.Subject.Category',
+        'DesignationCategoryEnum': 'apps.staff.models.Designation.Category',
+        'AssessmentCategoryEnum': 'apps.examinations.models.AssessmentCategory',
+        'AcademicTermNameEnum': 'apps.academics.models.AcademicTerm.TermChoices',
+        'EducationLevelEnum': 'apps.academics.models.Class.EducationLevel',
+        'StaffEmploymentTypeEnum': 'apps.staff.models.StaffEmployment.EmploymentType',
+        'StaffEmploymentStatusEnum': 'apps.staff.models.StaffEmployment.EmploymentStatus',
+        'TeacherAssignmentTypeEnum': 'apps.staff.models.TeacherAssignment.AssignmentType',
+        'ExaminationTypeEnum': 'apps.examinations.models.Examination.ExamType',
+        'ExaminationStatusEnum': 'apps.examinations.models.Examination.ExamStatus',
+        'ResultWorkflowStatusEnum': 'apps.examinations.models.ResultWorkflowStatus',
+        'ScoreSubmissionStatusEnum': 'apps.examinations.models.StudentScore.ScoreSubmissionStatus',
+        'AuditActionEnum': 'apps.audit.models.AuditAction',
+        'AuditCategoryEnum': 'apps.audit.models.AuditCategory',
+    },
 }
 
 
@@ -158,7 +204,3 @@ SIMPLE_JWT = {
 }
 
 
-
-# Admin setting
-ADMIN_EMAIL=env('ADMIN_EMAIL')
-ADMIN_PASSWORD=env('ADMIN_PASSWORD')

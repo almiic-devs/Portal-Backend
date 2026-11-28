@@ -4,6 +4,7 @@ import uuid
 from typing import Any, Dict, Optional, Union
 from django.contrib.contenttypes.models import ContentType
 from django.db import models, transaction
+from django.db.models.fields.files import FieldFile
 
 from .models import AuditLog, AuditAction, AuditCategory
 from .middleware import get_current_user, get_current_ip, get_current_user_agent
@@ -44,6 +45,11 @@ def sanitize_value(value: Any) -> Any:
         return value.isoformat()
     if isinstance(value, models.Model):
         return str(value.pk)
+    if isinstance(value, FieldFile):
+        # FileField/ImageField descriptors return FieldFile objects, including
+        # when the field is empty. Store only the relative storage name so the
+        # audit JSON payload remains serializable and does not read file bytes.
+        return value.name or None
     if isinstance(value, dict):
         return {str(k): sanitize_value(v) for k, v in value.items() if not any(pat in str(k).lower() for pat in SENSITIVE_FIELD_PATTERNS)}
     if isinstance(value, (list, tuple, set)):

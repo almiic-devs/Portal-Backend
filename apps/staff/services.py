@@ -45,6 +45,7 @@ def provision_staff_account(validated_data, admin_user=None):
     3. Creates Staff profile linked to User.
     4. Creates initial employment record if department and designation are provided.
     """
+    validated_data = dict(validated_data)
     employment_data = validated_data.pop('employment', None)
     
     # 1. Generate atomic staff ID
@@ -94,13 +95,18 @@ def provision_staff_account(validated_data, admin_user=None):
         
     # 6. Create Initial Employment Record if provided
     if employment_data:
-        dept_id = employment_data.get('department')
-        desig_id = employment_data.get('designation')
-        
-        department = Department.objects.get(pk=dept_id)
-        designation = Designation.objects.get(pk=desig_id)
-        
-        StaffEmployment.objects.create(
+        department_value = employment_data.get('department')
+        designation_value = employment_data.get('designation')
+        department = (
+            department_value if isinstance(department_value, Department)
+            else Department.objects.get(pk=department_value)
+        )
+        designation = (
+            designation_value if isinstance(designation_value, Designation)
+            else Designation.objects.get(pk=designation_value)
+        )
+
+        employment = StaffEmployment(
             staff=staff,
             department=department,
             designation=designation,
@@ -109,5 +115,7 @@ def provision_staff_account(validated_data, admin_user=None):
             status=StaffEmployment.EmploymentStatus.ACTIVE,
             remarks=employment_data.get('remarks', 'Initial staff employment record.')
         )
+        employment.full_clean()
+        employment.save()
         
     return staff, temp_password

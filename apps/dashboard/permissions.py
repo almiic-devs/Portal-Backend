@@ -1,5 +1,4 @@
 from rest_framework import permissions
-from .services.dashboard_services import get_parent_guardian_links_queryset
 
 class IsAdminPortalUser(permissions.BasePermission):
     """
@@ -51,7 +50,7 @@ class IsStudentPortalUser(permissions.BasePermission):
 
 class IsParentPortalUser(permissions.BasePermission):
     """
-    Allows access to authenticated users with the PARENT role or linked children via StudentGuardian.
+    Allows access only to authenticated users with the PARENT role.
     """
     message = "A valid parent/guardian account is required to access this endpoint."
 
@@ -59,6 +58,4 @@ class IsParentPortalUser(permissions.BasePermission):
         user = request.user
         if not user or not user.is_authenticated:
             return False
-        if user.roles.filter(name='PARENT').exists():
-            return True
-        return get_parent_guardian_links_queryset(user).exists()
+        return user.roles.filter(name='PARENT').exists()

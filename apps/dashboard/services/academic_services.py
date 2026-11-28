@@ -21,7 +21,7 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
     is_admin = user.is_superuser or bool(role_names.intersection({'SUPER_ADMIN', 'ADMIN'}))
     is_staff = 'STAFF' in role_names and hasattr(user, 'staff_profile') and user.staff_profile is not None
     is_student = 'STUDENT' in role_names and hasattr(user, 'student_profile') and user.student_profile is not None
-    is_parent = 'PARENT' in role_names or get_parent_guardian_links_queryset(user).exists()
+    is_parent = 'PARENT' in role_names
 
     # 1. Resolve Target & Available Sessions / Terms
     sessions_qs = AcademicSession.objects.prefetch_related(
@@ -59,14 +59,17 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
         })
 
     # 2. Determine Class Scope Based on User Role
-    allowed_class_ids = None  # None means full visibility (Admin / Staff)
+    allowed_class_ids = set()  # Empty means no class visibility for unassigned/general accounts.
     staff_assigned_class_ids = set()
     staff_assigned_subject_ids = set()
+    staff_all_arm_class_ids = set()
+    staff_assigned_arm_ids = set()
+    staff_classwide_subject_class_ids = set()
+    staff_subject_class_pairs = set()
 
     if is_admin:
         allowed_class_ids = None
     elif is_staff:
-        allowed_class_ids = None
         if target_session:
             ta_qs = TeacherAssignment.objects.filter(
                 staff=user.staff_profile,
@@ -75,8 +78,16 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
             )
             for ta in ta_qs:
                 staff_assigned_class_ids.add(ta.class_obj_id)
+                if ta.class_arm_id:
+                    staff_assigned_arm_ids.add(ta.class_arm_id)
+                else:
+                    staff_all_arm_class_ids.add(ta.class_obj_id)
                 if ta.subject_id:
                     staff_assigned_subject_ids.add(ta.subject_id)
+                    staff_subject_class_pairs.add((ta.class_obj_id, ta.subject_id))
+                else:
+                    staff_classwide_subject_class_ids.add(ta.class_obj_id)
+        allowed_class_ids = staff_assigned_class_ids
     elif is_student or is_parent:
         scoped_ids = set()
         if is_student:
@@ -104,6 +115,10 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
     arms_qs = ClassArm.objects.select_related('class_obj').order_by('name')
     if hasattr(ClassArm, 'is_active'):
         arms_qs = arms_qs.filter(is_active=True)
+    if is_staff:
+        arms_qs = arms_qs.filter(
+            Q(class_obj_id__in=staff_all_arm_class_ids) | Q(id__in=staff_assigned_arm_ids)
+        )
 
     classes_qs = classes_qs.prefetch_related(
         Prefetch('arms' if hasattr(Class, 'arms') else 'classarm_set', queryset=arms_qs, to_attr='prefetched_arms')
@@ -139,12 +154,20 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
 
     # 4. Fetch Class-Subject Relationships & Subjects
     class_subjects_qs = (
-        ClassSubject.objects.filter(is_active=True)
+        ClassSubject.objects.filter(is_active=True, subject__is_active=True)
         .select_related('class_obj', 'subject')
         .order_by('class_obj__name', 'subject__name')
     )
     if allowed_class_ids is not None:
         class_subjects_qs = class_subjects_qs.filter(class_obj_id__in=allowed_class_ids)
+    if is_staff:
+        subject_assignment_filter = Q(pk__in=[])
+        for class_id, subject_id in staff_subject_class_pairs:
+            subject_assignment_filter |= Q(class_obj_id=class_id, subject_id=subject_id)
+        class_subjects_qs = class_subjects_qs.filter(
+            Q(class_obj_id__in=staff_classwide_subject_class_ids)
+            | subject_assignment_filter
+        )
 
     class_subject_mappings = []
     visible_subject_ids = set()
@@ -222,17 +245,20 @@ def build_enrollment_analytics_payload(session_id=None) -> dict:
 
     summary = qs.aggregate(
         total_enrollments=Count('id'),
-        enrolled_active=Count('id', filter=Q(status='ENROLLED')),
+        enrolled_active=Count('id', filter=Q(status__in=[
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ])),
         completed=Count('id', filter=Q(status='COMPLETED')),
         graduated=Count('id', filter=Q(status='GRADUATED')),
         withdrawn=Count('id', filter=Q(status='WITHDRAWN')),
-        male_enrolled=Count('id', filter=Q(status='ENROLLED', student__gender__iexact='MALE')),
-        female_enrolled=Count('id', filter=Q(status='ENROLLED', student__gender__iexact='FEMALE')),
+        male_enrolled=Count('id', filter=Q(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING], student__gender__iexact='MALE')),
+        female_enrolled=Count('id', filter=Q(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING], student__gender__iexact='FEMALE')),
     )
 
     # Breakdown by Education Level (active enrollments)
     level_rows = (
-        qs.filter(status='ENROLLED')
+        qs.filter(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING])
         .values('class_obj__education_level')
         .annotate(
             total=Count('id'),
@@ -255,9 +281,9 @@ def build_enrollment_analytics_payload(session_id=None) -> dict:
     class_rows = (
         qs.values('class_obj__id', 'class_obj__name', 'class_obj__education_level')
         .annotate(
-            enrolled=Count('id', filter=Q(status='ENROLLED')),
-            male=Count('id', filter=Q(status='ENROLLED', student__gender__iexact='MALE')),
-            female=Count('id', filter=Q(status='ENROLLED', student__gender__iexact='FEMALE')),
+            enrolled=Count('id', filter=Q(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING])),
+            male=Count('id', filter=Q(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING], student__gender__iexact='MALE')),
+            female=Count('id', filter=Q(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING], student__gender__iexact='FEMALE')),
             withdrawn=Count('id', filter=Q(status='WITHDRAWN')),
             graduated=Count('id', filter=Q(status='GRADUATED')),
         )
@@ -279,7 +305,7 @@ def build_enrollment_analytics_payload(session_id=None) -> dict:
 
     # Breakdown by Class Arm
     arm_rows = (
-        qs.filter(status='ENROLLED', class_arm__isnull=False)
+        qs.filter(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING], class_arm__isnull=False)
         .values('class_obj__id', 'class_obj__name', 'class_arm__id', 'class_arm__name')
         .annotate(
             total=Count('id'),
@@ -311,7 +337,7 @@ def build_enrollment_analytics_payload(session_id=None) -> dict:
         )
         .annotate(
             total_enrollments=Count('id'),
-            active_enrolled=Count('id', filter=Q(status='ENROLLED')),
+            active_enrolled=Count('id', filter=Q(status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING])),
             graduated=Count('id', filter=Q(status='GRADUATED')),
         )
         .order_by('academic_session__start_date')

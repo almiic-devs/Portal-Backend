@@ -53,10 +53,22 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
     current_enrollment = None
     if target_session:
         current_enrollment = next(
-            (e for e in all_enrollments if e.academic_session_id == target_session.id),
+            (
+                e for e in all_enrollments
+                if e.academic_session_id == target_session.id
+                and e.status in [
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ]
+            ),
             None
         )
-    if not current_enrollment and all_enrollments:
+        if not current_enrollment:
+            current_enrollment = next(
+                (e for e in all_enrollments if e.academic_session_id == target_session.id),
+                None,
+            )
+    if not current_enrollment and not session_id and all_enrollments:
         current_enrollment = all_enrollments[0]
 
     # 3. Resolve Assigned Class Teacher & Offered Subjects for Current Enrollment
@@ -73,7 +85,10 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
         classmates_qs = StudentEnrollment.objects.filter(
             academic_session=enr_session,
             class_obj=enr_class,
-            status='ENROLLED',
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
         )
         if enr_arm:
             classmates_qs = classmates_qs.filter(class_arm=enr_arm)
@@ -116,7 +131,7 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
 
         # Fetch subjects offered by the student's class
         class_subjects = (
-            ClassSubject.objects.filter(class_obj=enr_class, is_active=True)
+            ClassSubject.objects.filter(class_obj=enr_class, is_active=True, subject__is_active=True)
             .select_related('subject')
             .order_by('subject__name')
         )

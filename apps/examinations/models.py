@@ -76,7 +76,7 @@ class Examination(TimeStampedUUIDModel):
         ordering = ['-academic_session__start_date', 'start_date']
         unique_together = ('academic_session', 'academic_term', 'name')
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.name} ({self.academic_session.name} - {self.academic_term.get_name_display()})"
 
     def clean(self):
@@ -145,7 +145,7 @@ class AssessmentComponent(TimeStampedUUIDModel):
         unique_together = ('academic_session', 'academic_term', 'class_obj', 'code')
         ordering = ['academic_session', 'academic_term', 'display_order', 'code']
 
-    def __str__(self):
+    def __str__(self) -> str:
         scope = f"[{self.class_obj.name}]" if self.class_obj else "[All Classes]"
         return f"{self.name} ({self.code}: Max {self.maximum_score}, Weight {self.weight_percentage}%) {scope}"
 
@@ -219,7 +219,7 @@ class GradingScale(TimeStampedUUIDModel):
         verbose_name_plural = 'Grading Scales'
         ordering = ['-min_score']
 
-    def __str__(self):
+    def __str__(self) -> str:
         level = f" [{self.education_level}]" if self.education_level else ""
         return f"{self.grade_letter} ({self.min_score} - {self.max_score}) -> {self.remark}{level}"
 
@@ -329,7 +329,7 @@ class StudentScore(TimeStampedUUIDModel):
         unique_together = ('student_enrollment', 'academic_term', 'subject', 'assessment_component')
         ordering = ['student_enrollment__student__last_name', 'subject__name', 'assessment_component__display_order']
 
-    def __str__(self):
+    def __str__(self) -> str:
         val = "ABS" if self.is_absent else ("EXM" if self.is_exempted else f"{self.score}/{self.max_score_snapshot}")
         return f"{self.student_enrollment.student} | {self.subject.code} | {self.assessment_component.code}: {val}"
 
@@ -345,6 +345,9 @@ class StudentScore(TimeStampedUUIDModel):
 
     def clean(self):
         super().clean()
+        if self.is_absent and self.is_exempted:
+            raise ValidationError({"is_exempted": "A score cannot be marked both absent and exempted."})
+
         if self.academic_term_id and self.student_enrollment_id:
             if self.academic_term.session_id != self.student_enrollment.academic_session_id:
                 raise ValidationError({"academic_term": "Term does not match the student enrollment's academic session."})
@@ -352,6 +355,23 @@ class StudentScore(TimeStampedUUIDModel):
         if self.assessment_component_id:
             if self.academic_term_id and self.assessment_component.academic_term_id != self.academic_term_id:
                 raise ValidationError({"assessment_component": "Assessment component does not belong to the selected term."})
+            if (
+                self.academic_term_id
+                and self.assessment_component.academic_session_id != self.academic_term.session_id
+            ):
+                raise ValidationError({"assessment_component": "Assessment component does not belong to the selected academic session."})
+
+        if self.examination_id and self.academic_term_id and self.student_enrollment_id:
+            examination = self.examination
+            if (
+                examination.academic_session_id != self.academic_term.session_id
+                or examination.academic_term_id != self.academic_term_id
+            ):
+                raise ValidationError({"examination": "Examination does not belong to the selected academic term and session."})
+            if examination.applicable_classes.exists() and not examination.applicable_classes.filter(
+                pk=self.student_enrollment.class_obj_id
+            ).exists():
+                raise ValidationError({"examination": "Examination is not applicable to the student's class."})
 
             if (
                 self.assessment_component.class_obj_id
@@ -425,7 +445,7 @@ class StudentResult(TimeStampedUUIDModel):
         unique_together = ('student_enrollment', 'academic_term', 'subject')
         ordering = ['student_enrollment__student__last_name', 'subject__name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.student_enrollment.student} | {self.subject.code} | {self.total_score}% ({self.grade})"
 
 
@@ -486,7 +506,7 @@ class StudentTermSummary(TimeStampedUUIDModel):
         unique_together = ('student_enrollment', 'academic_term')
         ordering = ['-academic_term__start_date', '-average_score']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return (
             f"{self.student_enrollment.student} | {self.academic_term} | "
             f"Avg: {self.average_score}% [{self.get_status_display()}]"
@@ -514,6 +534,6 @@ class ResultWorkflowAudit(TimeStampedUUIDModel):
         verbose_name_plural = 'Result Workflow Audits'
         ordering = ['-created_at']
 
-    def __str__(self):
+    def __str__(self) -> str:
         subj = f" ({self.subject.code})" if self.subject else ""
         return f"{self.class_obj.name}{subj}: {self.previous_status} -> {self.new_status} by {self.performed_by}"

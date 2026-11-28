@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import models, transaction
 from django.core.exceptions import ValidationError
 from apps.core.models import TimeStampedUUIDModel
 
@@ -18,7 +18,7 @@ class AcademicSession(TimeStampedUUIDModel):
         ordering = ['-start_date']
 
 
-    def __str__(self):
+    def __str__(self) -> str:
         status = " (Current)" if self.is_current else ""
         return f"{self.name}{status}"
 
@@ -27,14 +27,32 @@ class AcademicSession(TimeStampedUUIDModel):
         super().clean()
         if self.start_date and self.end_date and self.start_date >= self.end_date:
             raise ValidationError("Session start date must be earlier than the end date.")
+        if self.pk and self.start_date and self.end_date:
+            if self.terms.filter(start_date__lt=self.start_date).exists() or self.terms.filter(end_date__gt=self.end_date).exists():
+                raise ValidationError({
+                    'start_date': 'Session dates cannot exclude dates already assigned to one of its academic terms.'
+                })
 
 
     def save(self, *args, **kwargs):
         self.full_clean()
-        # Ensure only one session is marked as current
-        if self.is_current:
-            AcademicSession.objects.filter(is_current=True).exclude(pk=self.pk).update(is_current=False)
-        super().save(*args, **kwargs)
+        with transaction.atomic():
+            # Ensure only one session is marked as current.
+            if self.is_current:
+                AcademicSession.objects.filter(is_current=True).exclude(pk=self.pk).update(is_current=False)
+            super().save(*args, **kwargs)
+
+            settings_obj = SchoolSettings.objects.first()
+            if settings_obj:
+                if self.is_current:
+                    settings_obj.current_session = self
+                    if settings_obj.current_term_id and settings_obj.current_term.session_id != self.pk:
+                        settings_obj.current_term = None
+                    settings_obj.save()
+                elif settings_obj.current_session_id == self.pk:
+                    settings_obj.current_session = None
+                    settings_obj.current_term = None
+                    settings_obj.save()
 
 
 
@@ -60,7 +78,7 @@ class AcademicTerm(TimeStampedUUIDModel):
         ordering = ['session', 'name']
 
 
-    def __str__(self):
+    def __str__(self) -> str:
         status = " (Current)" if self.is_current else ""
         return f"{self.get_name_display()} - {self.session.name}{status}"
 
@@ -77,10 +95,21 @@ class AcademicTerm(TimeStampedUUIDModel):
 
     def save(self, *args, **kwargs):
         self.full_clean()
-        # Ensure only one term is marked as current across the entire school
-        if self.is_current:
-            AcademicTerm.objects.filter(is_current=True).exclude(pk=self.pk).update(is_current=False)
-        super().save(*args, **kwargs)
+        with transaction.atomic():
+            # Ensure only one term is marked as current across the entire school.
+            if self.is_current:
+                AcademicTerm.objects.filter(is_current=True).exclude(pk=self.pk).update(is_current=False)
+            super().save(*args, **kwargs)
+
+            settings_obj = SchoolSettings.objects.first()
+            if settings_obj:
+                if self.is_current:
+                    settings_obj.current_session = self.session
+                    settings_obj.current_term = self
+                    settings_obj.save()
+                elif settings_obj.current_term_id == self.pk:
+                    settings_obj.current_term = None
+                    settings_obj.save()
 
 
 
@@ -104,19 +133,48 @@ class SchoolSettings(TimeStampedUUIDModel):
         verbose_name = 'School Settings'
         verbose_name_plural = 'School Settings'
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.school_name
+
+    def clean(self):
+        super().clean()
+        if self.current_term_id and not self.current_session_id:
+            raise ValidationError({'current_session': 'A current academic session is required when a current term is selected.'})
+        if self.current_term_id and self.current_session_id:
+            if self.current_term.session_id != self.current_session_id:
+                raise ValidationError({'current_term': 'The current term must belong to the current academic session.'})
 
     def save(self, *args, **kwargs):
         # Enforce Singleton pattern: ensure only one record ever exists
-        if not self.pk and SchoolSettings.objects.exists():
+        if self._state.adding and SchoolSettings.objects.exclude(pk=self.pk).exists():
             raise ValidationError("There can only be one SchoolSettings instance. Edit the existing record.")
-        super().save(*args, **kwargs)
+        self.full_clean()
+        with transaction.atomic():
+            super().save(*args, **kwargs)
+
+            if self.current_session_id:
+                AcademicSession.objects.exclude(pk=self.current_session_id).update(is_current=False)
+                AcademicSession.objects.filter(pk=self.current_session_id).update(is_current=True)
+            else:
+                AcademicSession.objects.filter(is_current=True).update(is_current=False)
+
+            if self.current_term_id:
+                AcademicTerm.objects.exclude(pk=self.current_term_id).update(is_current=False)
+                AcademicTerm.objects.filter(pk=self.current_term_id).update(is_current=True)
+            else:
+                AcademicTerm.objects.filter(is_current=True).update(is_current=False)
 
     @classmethod
     def load(cls):
-        obj, _ = cls.objects.get_or_create(pk=cls.objects.first().pk if cls.objects.exists() else None)
-        return obj
+        obj = cls.objects.first()
+        if obj:
+            return obj
+
+        current_session = AcademicSession.objects.filter(is_current=True).first()
+        current_term = AcademicTerm.objects.filter(is_current=True).first()
+        if current_term and (not current_session or current_term.session_id != current_session.id):
+            current_term = None
+        return cls.objects.create(current_session=current_session, current_term=current_term)
 
 
 
@@ -142,7 +200,7 @@ class Class(TimeStampedUUIDModel):
         verbose_name_plural = 'Classes'
         ordering = ['display_order', 'name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.name
 
 
@@ -162,7 +220,32 @@ class ClassArm(TimeStampedUUIDModel):
         unique_together = ('class_obj', 'name')
         ordering = ['class_obj', 'name']
 
-    def __str__(self):
+    def clean(self):
+        super().clean()
+        if self.capacity < 1:
+            raise ValidationError({'capacity': 'Class arm capacity must be at least one student.'})
+        if self.class_obj_id and self.is_active and not self.class_obj.is_active:
+            raise ValidationError({'class_obj': 'An active class arm must belong to an active class.'})
+        if self.pk and self.capacity is not None:
+            settings_obj = SchoolSettings.objects.first()
+            if settings_obj and settings_obj.current_session_id:
+                active_count = self.arm_enrollments.filter(
+                    academic_session_id=settings_obj.current_session_id,
+                    status__in=['ENROLLED', 'REPEATING'],
+                ).count()
+                if self.capacity < active_count:
+                    raise ValidationError({
+                        'capacity': f'Capacity cannot be lower than the {active_count} active students already enrolled in this arm.'
+                    })
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if self.pk and not self._state.adding:
+                ClassArm.objects.select_for_update().filter(pk=self.pk).exists()
+            self.full_clean()
+            super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
         return f"{self.class_obj.name} - {self.name}"
 
 
@@ -187,7 +270,7 @@ class Subject(TimeStampedUUIDModel):
         verbose_name_plural = 'Subjects'
         ordering = ['name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.name} ({self.code})"
 
 
@@ -208,6 +291,6 @@ class ClassSubject(TimeStampedUUIDModel):
         unique_together = ('class_obj', 'subject')
         ordering = ['class_obj', 'display_order']
 
-    def __str__(self):
+    def __str__(self) -> str:
         compulsory_str = "Compulsory" if self.is_compulsory else "Elective"
         return f"{self.class_obj.name} -> {self.subject.name} ({compulsory_str})"

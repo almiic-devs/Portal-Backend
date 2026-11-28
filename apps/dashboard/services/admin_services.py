@@ -63,7 +63,10 @@ def build_admin_dashboard_payload(session_id=None, term_id=None) -> dict:
         enrollment_qs = enrollment_qs.filter(academic_session=target_session)
 
     enrollment_stats = enrollment_qs.aggregate(
-        active_enrolled=Count('id', filter=Q(status='ENROLLED')),
+        active_enrolled=Count('id', filter=Q(status__in=[
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ])),
         completed_session=Count('id', filter=Q(status='COMPLETED')),
         graduated=Count('id', filter=Q(status='GRADUATED')),
         withdrawn=Count('id', filter=Q(status='WITHDRAWN')),
@@ -115,7 +118,10 @@ def build_admin_dashboard_payload(session_id=None, term_id=None) -> dict:
         class_rows = (
             StudentEnrollment.objects.filter(
                 academic_session=target_session,
-                status='ENROLLED',
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
             )
             .values(
                 'class_obj__id',
@@ -145,7 +151,10 @@ def build_admin_dashboard_payload(session_id=None, term_id=None) -> dict:
         arm_rows = (
             StudentEnrollment.objects.filter(
                 academic_session=target_session,
-                status='ENROLLED',
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
                 class_arm__isnull=False,
             )
             .values(

@@ -12,10 +12,12 @@ from .serializers import (
 )
 
 from .permissions import IsAdminOrSuperAdmin
+from .throttles import LoginRateThrottle
 
 
 class LoginView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [LoginRateThrottle]
     serializer_class = LoginSerializer
 
     @extend_schema(
@@ -54,7 +56,10 @@ class LogoutView(APIView):
         responses={200: {"description": "Successfully logged out."}}
     )
     def post(self, request):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=request.data,
+            context={'request': request},
+        )
         if serializer.is_valid():
             serializer.save()
             return Response({
@@ -117,11 +122,14 @@ class AccountProvisioningView(APIView):
 
     @extend_schema(
         summary="Provision User Account",
-        description="Admin-only endpoint to create student, staff, parent, or admin accounts with auto-generated credentials.",
+        description="Admin-only endpoint for generic parent and administrator accounts with auto-generated credentials. Students and staff must use their profile-specific provisioning endpoints.",
         responses={201: UserSerializer}
     )
     def post(self, request):
-        serializer = self.serializer_class(data=request.data)
+        serializer = self.serializer_class(
+            data=request.data,
+            context={'request': request},
+        )
         if serializer.is_valid():
             user, temp_password = serializer.save()
             user_data = UserSerializer(user).data

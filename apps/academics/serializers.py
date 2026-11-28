@@ -1,5 +1,6 @@
 # apps/academics/serializers.py
 from rest_framework import serializers
+from django.core.exceptions import ValidationError as DjangoValidationError
 from .models import (
     SchoolSettings,
     AcademicSession,
@@ -20,17 +21,14 @@ class AcademicTermSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def validate(self, attrs):
-        session = attrs.get('session', self.instance.session if self.instance else None)
-        start_date = attrs.get('start_date', self.instance.start_date if self.instance else None)
-        end_date = attrs.get('end_date', self.instance.end_date if self.instance else None)
-
-        if start_date and end_date and start_date >= end_date:
-            raise serializers.ValidationError({"end_date": "Term start date must be earlier than the end date."})
-
-        if session and start_date and end_date:
-            if start_date < session.start_date or end_date > session.end_date:
-                raise serializers.ValidationError({"start_date": "Term dates must fall strictly within the parent session's dates."})
-
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else AcademicTerm()
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+        try:
+            instance.clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
         return attrs
 
 
@@ -43,11 +41,14 @@ class AcademicSessionSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def validate(self, attrs):
-        start_date = attrs.get('start_date', self.instance.start_date if self.instance else None)
-        end_date = attrs.get('end_date', self.instance.end_date if self.instance else None)
-
-        if start_date and end_date and start_date >= end_date:
-            raise serializers.ValidationError({"end_date": "Session start date must be earlier than the end date."})
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else AcademicSession()
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+        try:
+            instance.clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
         return attrs
 
 
@@ -66,8 +67,31 @@ class SchoolSettingsSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
 
+    def validate(self, attrs):
+        current_session = attrs.get(
+            'current_session',
+            self.instance.current_session if self.instance else None,
+        )
+        current_term = attrs.get(
+            'current_term',
+            self.instance.current_term if self.instance else None,
+        )
+
+        if current_term and not current_session:
+            raise serializers.ValidationError({
+                'current_session': 'A current academic session is required when a current term is selected.'
+            })
+        if current_term and current_term.session_id != current_session.id:
+            raise serializers.ValidationError({
+                'current_term': 'The selected current term must belong to the selected current academic session.'
+            })
+
+        return attrs
+
 
 class ClassArmSerializer(serializers.ModelSerializer):
+    class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True))
+    capacity = serializers.IntegerField(min_value=1)
     class_name = serializers.ReadOnlyField(source='class_obj.name')
 
     class Meta:
@@ -75,8 +99,21 @@ class ClassArmSerializer(serializers.ModelSerializer):
         fields = ['id', 'class_obj', 'class_name', 'name', 'code', 'capacity', 'is_active', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
 
+    def validate(self, attrs):
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else ClassArm()
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+        try:
+            instance.clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+        return attrs
+
 
 class ClassSubjectSerializer(serializers.ModelSerializer):
+    class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True))
+    subject = serializers.PrimaryKeyRelatedField(queryset=Subject.objects.filter(is_active=True))
     subject_name = serializers.ReadOnlyField(source='subject.name')
     subject_code = serializers.ReadOnlyField(source='subject.code')
     subject_category = serializers.ReadOnlyField(source='subject.category')

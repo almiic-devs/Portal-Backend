@@ -54,6 +54,7 @@ def provision_student_account(validated_data, admin_user=None):
     4. Links parents/guardians if provided.
     5. Creates initial session enrollment if class info is provided.
     """
+    validated_data = dict(validated_data)
     guardians_data = validated_data.pop('guardians', [])
     enrollment_data = validated_data.pop('enrollment', None)
     
@@ -102,29 +103,62 @@ def provision_student_account(validated_data, admin_user=None):
         
     # 6. Link Guardians if provided
     for guardian_info in guardians_data:
-        StudentGuardian.objects.create(
+        guardian = guardian_info['guardian']
+        if not hasattr(guardian, 'roles'):
+            guardian = User.objects.get(pk=guardian)
+        if not guardian.is_active or not guardian.roles.filter(name='PARENT').exists():
+            raise ValidationError("Each linked guardian must be an active account with the PARENT role.")
+
+        guardian_link = StudentGuardian(
             student=student,
-            guardian=guardian_info['guardian'],
+            guardian=guardian,
             relationship_type=guardian_info.get('relationship_type', StudentGuardian.RelationshipChoices.FATHER),
             is_primary=guardian_info.get('is_primary', False),
             is_emergency_contact=guardian_info.get('is_emergency_contact', False),
             can_collect_student=guardian_info.get('can_collect_student', True),
             receives_notifications=guardian_info.get('receives_notifications', True)
         )
+        guardian_link.full_clean()
+        guardian_link.save()
         
     # 7. Establish Initial Student Enrollment (Resolving UUID strings to model instances)
-    settings_obj = SchoolSettings.load()
-    session = settings_obj.current_session
-    term = settings_obj.current_term
-    
-    if enrollment_data and session:
-        class_obj_id = enrollment_data.get('class_obj')
-        class_arm_id = enrollment_data.get('class_arm')
-        
-        class_instance = Class.objects.get(pk=class_obj_id)
-        class_arm_instance = ClassArm.objects.filter(pk=class_arm_id).first() if class_arm_id else None
-        
-        StudentEnrollment.objects.create(
+    if enrollment_data:
+        settings_obj = SchoolSettings.load()
+        session = settings_obj.current_session
+        term = settings_obj.current_term
+        if not session:
+            raise ValidationError("Cannot create an initial enrollment until a current academic session is configured.")
+        if term and term.session_id != session.id:
+            raise ValidationError("The current academic term does not belong to the current academic session.")
+
+        class_value = enrollment_data.get('class_obj')
+        class_instance = class_value if isinstance(class_value, Class) else Class.objects.get(pk=class_value)
+        if not class_instance.is_active:
+            raise ValidationError({'class_obj': 'The selected class is inactive.'})
+        arm_value = enrollment_data.get('class_arm')
+        class_arm_instance = (
+            ClassArm.objects.select_for_update().get(pk=arm_value.pk if isinstance(arm_value, ClassArm) else arm_value)
+            if arm_value else None
+        )
+        if class_arm_instance and class_arm_instance.class_obj_id != class_instance.id:
+            raise ValidationError("The selected class arm does not belong to the selected class.")
+        if class_arm_instance and not class_arm_instance.is_active:
+            raise ValidationError({'class_arm': 'The selected class arm is inactive.'})
+        if class_arm_instance:
+            active_count = StudentEnrollment.objects.filter(
+                academic_session=session,
+                class_arm=class_arm_instance,
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
+            ).count()
+            if active_count >= class_arm_instance.capacity:
+                raise ValidationError({
+                    'class_arm': 'The selected class arm has reached its enrolment capacity.'
+                })
+
+        enrollment = StudentEnrollment(
             student=student,
             academic_session=session,
             academic_term=term,
@@ -135,6 +169,8 @@ def provision_student_account(validated_data, admin_user=None):
             enrollment_type='NEW_ADMISSION',
             remarks=enrollment_data.get('remarks', 'Initial admission enrollment.')
         )
+        enrollment.full_clean()
+        enrollment.save()
         
     return student, temp_password
 
@@ -151,38 +187,92 @@ def promote_students_service(validated_data, admin_user=None):
     4. Creates new StudentEnrollment records with type 'PROMOTION'.
     5. Creates a StudentPromotionLog audit record.
     """
-    source_session_id = validated_data['source_session']
-    destination_session_id = validated_data['destination_session']
-    student_ids = validated_data['student_ids']
-    destination_class_id = validated_data['destination_class']
-    destination_class_arm_id = validated_data.get('destination_class_arm')
+    source_session_value = validated_data['source_session']
+    destination_session_value = validated_data['destination_session']
+    student_values = validated_data['student_ids']
+    destination_class_value = validated_data['destination_class']
+    destination_arm_value = validated_data.get('destination_class_arm')
     remarks = validated_data.get('remarks', 'Promoted to new academic session.')
 
     # 1. Fetch related objects
-    source_session = AcademicSession.objects.get(pk=source_session_id)
-    destination_session = AcademicSession.objects.get(pk=destination_session_id)
-    destination_class = Class.objects.get(pk=destination_class_id)
+    source_session = (
+        source_session_value if isinstance(source_session_value, AcademicSession)
+        else AcademicSession.objects.get(pk=source_session_value)
+    )
+    destination_session = (
+        destination_session_value if isinstance(destination_session_value, AcademicSession)
+        else AcademicSession.objects.get(pk=destination_session_value)
+    )
+    destination_class = (
+        destination_class_value if isinstance(destination_class_value, Class)
+        else Class.objects.get(pk=destination_class_value)
+    )
+
+    if source_session.id == destination_session.id:
+        raise ValidationError('Source and destination academic sessions cannot be the same.')
+    if not destination_class.is_active:
+        raise ValidationError('The destination class is inactive.')
+
+    student_ids_for_request = [
+        student_value.pk if isinstance(student_value, Student) else student_value
+        for student_value in student_values
+    ]
+    if len(student_ids_for_request) != len(set(student_ids_for_request)):
+        raise ValidationError({'student_ids': 'A student can only be included once in a promotion request.'})
     
     destination_arm = None
-    if destination_class_arm_id:
-        destination_arm = ClassArm.objects.get(pk=destination_class_arm_id)
+    if destination_arm_value:
+        destination_arm = (
+            ClassArm.objects.select_for_update().get(
+                pk=destination_arm_value.pk if isinstance(destination_arm_value, ClassArm) else destination_arm_value
+            )
+        )
         if destination_arm.class_obj != destination_class:
             raise ValidationError("The selected class arm does not belong to the destination class.")
+        if not destination_arm.is_active:
+            raise ValidationError('The destination class arm is inactive.')
+
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        current_arm_count = StudentEnrollment.objects.filter(
+            academic_session=destination_session,
+            class_arm=destination_arm,
+            status__in=active_statuses,
+        ).count()
+        already_in_destination_arm = StudentEnrollment.objects.filter(
+            academic_session=destination_session,
+            class_arm=destination_arm,
+            student_id__in=student_ids_for_request,
+            status__in=active_statuses,
+        ).count()
+        projected_count = current_arm_count + len(student_ids_for_request) - already_in_destination_arm
+        if projected_count > destination_arm.capacity:
+            raise ValidationError("The selected destination class arm does not have enough remaining capacity for this promotion.")
 
     promoted_count = 0
     today = datetime.date.today()
 
-    for student_id in student_ids:
-        student = Student.objects.get(pk=student_id)
+    for student_value in student_values:
+        student = student_value if isinstance(student_value, Student) else Student.objects.get(pk=student_value)
+        if student.status != Student.StatusChoices.ACTIVE:
+            raise ValidationError({
+                'student_ids': f'Student {student} is not active and cannot be promoted.'
+            })
 
         # Verify student was enrolled in the source session
         source_enrollment = StudentEnrollment.objects.filter(
             student=student,
-            academic_session=source_session
+            academic_session=source_session,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
         ).first()
 
         if not source_enrollment:
-            raise ValidationError(f"Student {student} is not enrolled in the source session ({source_session.name}).")
+            raise ValidationError(f"Student {student} does not have an active enrollment in the source session ({source_session.name}).")
 
         # Mark source enrollment as completed
         source_enrollment.status = StudentEnrollment.EnrollmentStatus.COMPLETED
@@ -210,7 +300,9 @@ def promote_students_service(validated_data, admin_user=None):
             dest_enrollment.status = StudentEnrollment.EnrollmentStatus.ENROLLED
             dest_enrollment.enrollment_type = StudentEnrollment.EnrollmentType.PROMOTION
             dest_enrollment.remarks = remarks
-            dest_enrollment.save()
+
+        dest_enrollment.full_clean()
+        dest_enrollment.save()
 
         promoted_count += 1
 

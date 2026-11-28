@@ -103,10 +103,8 @@ class Command(BaseCommand):
         ]
 
         created_count = 0
-        updated_count = 0
-
         for item in default_grades:
-            obj, created = GradingScale.objects.update_or_create(
+            obj, created = GradingScale.objects.get_or_create(
                 academic_session=None,
                 education_level=None,
                 grade_letter=item["grade_letter"],
@@ -120,12 +118,10 @@ class Command(BaseCommand):
             )
             if created:
                 created_count += 1
-            else:
-                updated_count += 1
 
         self.stdout.write(
             self.style.SUCCESS(
-                f"  [GradingScale] {created_count} created, {updated_count} updated (Global A-F scale)."
+                f"  [GradingScale] {created_count} missing defaults created; existing grading rules preserved."
             )
         )
 
@@ -190,10 +186,8 @@ class Command(BaseCommand):
         ]
 
         created_count = 0
-        updated_count = 0
-
         for comp in default_components:
-            obj, created = AssessmentComponent.objects.update_or_create(
+            obj, created = AssessmentComponent.objects.get_or_create(
                 academic_session=session,
                 academic_term=term,
                 class_obj=None,
@@ -209,12 +203,10 @@ class Command(BaseCommand):
             )
             if created:
                 created_count += 1
-            else:
-                updated_count += 1
 
         self.stdout.write(
             self.style.SUCCESS(
                 f"  [AssessmentComponent] {session.name} ({term.get_name_display()}): "
-                f"{created_count} created, {updated_count} updated (Total weight = 100%)."
+                f"{created_count} missing defaults created; existing assessment settings preserved."
             )
         )

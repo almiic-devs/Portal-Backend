@@ -1,9 +1,11 @@
 # apps/examinations/views.py
 from rest_framework import viewsets, permissions, status
+from rest_framework.exceptions import ValidationError
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
+from django.db.models import Q
 from drf_spectacular.utils import (
     extend_schema,
     extend_schema_view,
@@ -228,19 +230,90 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
     ]
     ordering_fields = ['score', 'created_at']
 
+    def perform_create(self, serializer):
+        self._assert_score_context_editable(
+            serializer.validated_data['student_enrollment'],
+            serializer.validated_data['academic_term'],
+            serializer.validated_data['subject'],
+        )
+        serializer.save(entered_by=self.request.user, last_modified_by=self.request.user)
+
+    def perform_update(self, serializer):
+        instance = serializer.instance
+        self._assert_score_context_editable(
+            instance.student_enrollment,
+            instance.academic_term,
+            instance.subject,
+        )
+        self._assert_score_context_editable(
+            serializer.validated_data.get('student_enrollment', instance.student_enrollment),
+            serializer.validated_data.get('academic_term', instance.academic_term),
+            serializer.validated_data.get('subject', instance.subject),
+        )
+        serializer.save(last_modified_by=self.request.user)
+
+    def perform_destroy(self, instance):
+        self._assert_score_context_editable(
+            instance.student_enrollment,
+            instance.academic_term,
+            instance.subject,
+        )
+        instance.delete()
+
+    @staticmethod
+    def _assert_score_context_editable(enrollment, academic_term, subject):
+        locked_statuses = [
+            ResultWorkflowStatus.APPROVED,
+            ResultWorkflowStatus.PUBLISHED,
+            ResultWorkflowStatus.LOCKED,
+        ]
+        if StudentResult.objects.filter(
+            student_enrollment=enrollment,
+            academic_term=academic_term,
+            subject=subject,
+            status__in=locked_statuses,
+        ).exists():
+            raise ValidationError(
+                'Scores cannot be changed while the corresponding result is approved, published or locked. Reopen the result first.'
+            )
+        if StudentTermSummary.objects.filter(
+            student_enrollment=enrollment,
+            academic_term=academic_term,
+            status__in=locked_statuses,
+        ).exists():
+            raise ValidationError(
+                'Scores cannot be changed while the student term summary is approved, published or locked. Reopen the result first.'
+            )
+
     def get_queryset(self):
         user = self.request.user
         qs = super().get_queryset()
         if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
             return qs
         if hasattr(user, 'staff_profile'):
-            assigned = TeacherAssignment.objects.filter(staff=user.staff_profile, is_active=True)
-            class_ids = assigned.values_list('class_obj_id', flat=True)
-            subject_ids = assigned.values_list('subject_id', flat=True)
-            return qs.filter(
-                student_enrollment__class_obj_id__in=class_ids,
-                subject_id__in=subject_ids
+            # Keep each assignment's session/class/subject/arm tuple intact.
+            # Separate IN filters create a cross-product and can expose scores
+            # for class/subject combinations the teacher was never assigned.
+            assignments = TeacherAssignment.objects.filter(
+                staff=user.staff_profile,
+                is_active=True,
+                subject__isnull=False,
+            ).values_list(
+                'academic_session_id', 'class_obj_id', 'class_arm_id', 'subject_id'
             )
+
+            assignment_scope = Q(pk__in=[])
+            for session_id, class_id, class_arm_id, subject_id in assignments:
+                scope = Q(
+                    student_enrollment__academic_session_id=session_id,
+                    student_enrollment__class_obj_id=class_id,
+                    subject_id=subject_id,
+                )
+                if class_arm_id:
+                    scope &= Q(student_enrollment__class_arm_id=class_arm_id)
+                assignment_scope |= scope
+
+            return qs.filter(assignment_scope)
         return qs.none()
 
     @extend_schema(
@@ -271,7 +344,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
     @extend_schema(
         tags=['Examinations - Score Entry'],
         summary='Submit subject scores for administrative review',
-        description='Transitions all DRAFT scores for the specified term, class, and subject to SUBMITTED and records a workflow audit entry.',
+        description='Transitions DRAFT scores for the specified term, class, subject, and optional class arm to SUBMITTED and records a workflow audit entry.',
         request=SubjectScoreSubmitSerializer,
         responses={
             200: SubjectScoreSubmitResponseSerializer,
@@ -341,10 +414,27 @@ class StudentResultViewSet(viewsets.ReadOnlyModelViewSet):
             return qs
 
         if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
-            assigned_classes = TeacherAssignment.objects.filter(
-                staff=user.staff_profile, is_active=True
-            ).values_list('class_obj_id', flat=True)
-            return qs.filter(student_enrollment__class_obj_id__in=assigned_classes)
+            assignments = TeacherAssignment.objects.filter(
+                staff=user.staff_profile,
+                is_active=True,
+            ).values_list(
+                'academic_session_id', 'class_obj_id', 'class_arm_id', 'subject_id'
+            )
+            assignment_scope = Q(pk__in=[])
+            for session_id, class_id, class_arm_id, subject_id in assignments:
+                scope = Q(
+                    student_enrollment__academic_session_id=session_id,
+                    student_enrollment__class_obj_id=class_id,
+                )
+                if class_arm_id:
+                    scope &= Q(student_enrollment__class_arm_id=class_arm_id)
+                # A subject-specific assignment grants access only to that
+                # subject. A class-level assignment (subject=None) grants
+                # access to the class's subject results.
+                if subject_id:
+                    scope &= Q(subject_id=subject_id)
+                assignment_scope |= scope
+            return qs.filter(assignment_scope)
 
         if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
             return qs.filter(
@@ -412,10 +502,20 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             return qs
 
         if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
-            assigned_classes = TeacherAssignment.objects.filter(
-                staff=user.staff_profile, is_active=True
-            ).values_list('class_obj_id', flat=True)
-            return qs.filter(student_enrollment__class_obj_id__in=assigned_classes)
+            assignments = TeacherAssignment.objects.filter(
+                staff=user.staff_profile,
+                is_active=True,
+            ).values_list('academic_session_id', 'class_obj_id', 'class_arm_id')
+            assignment_scope = Q(pk__in=[])
+            for session_id, class_id, class_arm_id in assignments:
+                scope = Q(
+                    student_enrollment__academic_session_id=session_id,
+                    student_enrollment__class_obj_id=class_id,
+                )
+                if class_arm_id:
+                    scope &= Q(student_enrollment__class_arm_id=class_arm_id)
+                assignment_scope |= scope
+            return qs.filter(assignment_scope)
 
         if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
             return qs.filter(
@@ -437,6 +537,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
         summary='Compute class term results, grades, and rankings (Admin only)',
         description=(
             'Executes the backend result computation engine for a class and term: normalizes component scores, '
+            'requires existing score records to be submitted, creates incomplete records for subjects with missing scores, '
             'applies grading scales, computes subject highest/lowest/average statistics, and calculates standard competition rankings.'
         ),
         request=ClassResultComputeSerializer,

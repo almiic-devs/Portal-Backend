@@ -1,4 +1,5 @@
 from rest_framework import serializers
+from django.core.exceptions import ValidationError as DjangoValidationError
 from .models import (
     Examination,
     AssessmentComponent,
@@ -9,6 +10,14 @@ from .models import (
     ResultWorkflowAudit,
     ResultWorkflowStatus,
 )
+
+
+def _validate_model_clean(instance):
+    try:
+        instance.clean()
+    except DjangoValidationError as exc:
+        detail = getattr(exc, 'message_dict', None) or exc.messages
+        raise serializers.ValidationError(detail) from exc
 
 
 class ExaminationSerializer(serializers.ModelSerializer):
@@ -26,13 +35,10 @@ class ExaminationSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def validate(self, attrs):
-        instance = Examination(**attrs)
-        if self.instance:
-            for attr, value in attrs.items():
-                setattr(self.instance, attr, value)
-            self.instance.clean()
-        else:
-            instance.clean()
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else Examination()
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+        _validate_model_clean(instance)
         return attrs
 
 
@@ -52,12 +58,10 @@ class AssessmentComponentSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def validate(self, attrs):
-        if self.instance:
-            for attr, value in attrs.items():
-                setattr(self.instance, attr, value)
-            self.instance.clean()
-        else:
-            AssessmentComponent(**attrs).clean()
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else AssessmentComponent()
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+        _validate_model_clean(instance)
         return attrs
 
 
@@ -72,12 +76,10 @@ class GradingScaleSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at', 'updated_at']
 
     def validate(self, attrs):
-        if self.instance:
-            for attr, value in attrs.items():
-                setattr(self.instance, attr, value)
-            self.instance.clean()
-        else:
-            GradingScale(**attrs).clean()
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else GradingScale()
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+        _validate_model_clean(instance)
         return attrs
 
 
@@ -106,6 +108,71 @@ class StudentScoreSerializer(serializers.ModelSerializer):
             'created_at', 'updated_at',
         ]
 
+    def validate(self, attrs):
+        """Validate cross-model score relationships for the admin CRUD path.
+
+        Teacher score entry is handled by the stricter bulk-entry service. The
+        generic serializer remains available to administrators, so it must
+        enforce the same basic term, class, component and score constraints.
+        """
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else StudentScore()
+        for field, value in attrs.items():
+            setattr(instance, field, value)
+
+        enrollment = instance.student_enrollment
+        academic_term = instance.academic_term
+        subject = instance.subject
+        component = instance.assessment_component
+
+        if self.instance is None:
+            if not enrollment.class_obj.is_active:
+                raise serializers.ValidationError({'student_enrollment': 'Scores cannot be created for an inactive class.'})
+            if enrollment.class_arm_id and not enrollment.class_arm.is_active:
+                raise serializers.ValidationError({'student_enrollment': 'Scores cannot be created for an inactive class arm.'})
+
+        if academic_term.session_id != enrollment.academic_session_id:
+            raise serializers.ValidationError({
+                'academic_term': "Term does not match the student's enrollment session."
+            })
+
+        if component.academic_term_id != academic_term.id:
+            raise serializers.ValidationError({
+                'assessment_component': 'Assessment component does not belong to the selected term.'
+            })
+
+        if component.academic_session_id != academic_term.session_id:
+            raise serializers.ValidationError({
+                'assessment_component': 'Assessment component does not belong to the selected academic session.'
+            })
+
+        if component.class_obj_id and component.class_obj_id != enrollment.class_obj_id:
+            raise serializers.ValidationError({
+                'assessment_component': 'Assessment component is restricted to a different class.'
+            })
+
+        if (not subject.is_active and self.instance is None) or not enrollment.class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
+            raise serializers.ValidationError({
+                'subject': 'The selected subject is not active for the student\'s class.'
+            })
+
+        if instance.examination_id:
+            examination = instance.examination
+            if (
+                examination.academic_session_id != academic_term.session_id
+                or examination.academic_term_id != academic_term.id
+            ):
+                raise serializers.ValidationError({
+                    'examination': 'Examination does not belong to the selected academic term and session.'
+                })
+
+        try:
+            instance.clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+
+        return attrs
+
     def get_student_name(self, obj) -> str:
         s = obj.student_enrollment.student
         return f"{s.last_name}, {s.first_name} {s.middle_name or ''}".strip()
@@ -118,6 +185,13 @@ class SingleScoreEntryInputSerializer(serializers.Serializer):
     is_exempted = serializers.BooleanField(default=False)
     remarks = serializers.CharField(max_length=255, required=False, allow_blank=True)
 
+    def validate(self, attrs):
+        if attrs.get('is_absent') and attrs.get('is_exempted'):
+            raise serializers.ValidationError('A student cannot be marked both absent and exempted for the same assessment.')
+        if not attrs.get('is_absent') and not attrs.get('is_exempted') and attrs.get('score') is None:
+            raise serializers.ValidationError({'score': 'A numeric score is required unless the student is absent or exempted.'})
+        return attrs
+
 
 class BulkScoreEntrySerializer(serializers.Serializer):
     academic_term = serializers.UUIDField(required=True)
@@ -126,6 +200,12 @@ class BulkScoreEntrySerializer(serializers.Serializer):
     subject = serializers.UUIDField(required=True)
     assessment_component = serializers.UUIDField(required=True)
     scores = SingleScoreEntryInputSerializer(many=True, min_length=1)
+
+    def validate_scores(self, scores):
+        enrollment_ids = [entry['student_enrollment'] for entry in scores]
+        if len(enrollment_ids) != len(set(enrollment_ids)):
+            raise serializers.ValidationError('Each student enrollment can appear only once in a bulk-entry request.')
+        return scores
 
 
 class SubjectScoreSubmitSerializer(serializers.Serializer):
@@ -203,7 +283,7 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
         s = obj.student_enrollment.student
         return f"{s.last_name}, {s.first_name} {s.middle_name or ''}".strip()
 
-    def get_subject_results(self, obj):
+    def get_subject_results(self, obj) -> list[dict]:
         results = StudentResult.objects.filter(
             student_enrollment=obj.student_enrollment,
             academic_term=obj.academic_term

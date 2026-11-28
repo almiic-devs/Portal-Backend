@@ -127,16 +127,32 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
         current_enr = None
         if target_session:
             current_enr = next(
-                (e for e in student_enrollments if e.academic_session_id == target_session.id),
+                (
+                    e for e in student_enrollments
+                    if e.academic_session_id == target_session.id
+                    and e.status in [
+                        StudentEnrollment.EnrollmentStatus.ENROLLED,
+                        StudentEnrollment.EnrollmentStatus.REPEATING,
+                    ]
+                ),
                 None
             )
-        if not current_enr and student_enrollments:
+            if not current_enr:
+                current_enr = next(
+                    (e for e in student_enrollments if e.academic_session_id == target_session.id),
+                    None,
+                )
+        if not current_enr and not session_id and student_enrollments:
             current_enr = student_enrollments[0]
 
         # Resolve Form Master / Class Teacher for current enrollment
         class_teacher_data = None
         if current_enr:
-            candidates = class_teachers_by_class.get(current_enr.class_obj_id, [])
+            candidates = [
+                candidate
+                for candidate in class_teachers_by_class.get(current_enr.class_obj_id, [])
+                if candidate.class_arm_id is None or candidate.class_arm_id == current_enr.class_arm_id
+            ]
             candidates.sort(
                 key=lambda x: 0 if (current_enr.class_arm_id and x.class_arm_id == current_enr.class_arm_id) else 1
             )

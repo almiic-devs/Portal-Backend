@@ -24,7 +24,7 @@ class Role(TimeStampedUUIDModel):
         verbose_name_plural = 'Roles'
         ordering = ['name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.get_name_display()
 
 
@@ -106,11 +106,14 @@ class User(AbstractUser, TimeStampedUUIDModel):
             models.Index(fields=['email']),
         ]
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.login_id or self.email or str(self.id)
 
+    def get_full_name(self) -> str:
+        return f"{self.first_name} {self.last_name}".strip()
+
     @property
-    def role_names(self):
+    def role_names(self) -> list[str]:
         return list(self.roles.values_list('name', flat=True))
 
 
@@ -126,5 +129,5 @@ class UserRole(TimeStampedUUIDModel):
         verbose_name_plural = 'User Roles'
         unique_together = ('user', 'role')
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.user} -> {self.role.name}"

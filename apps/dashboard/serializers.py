@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from rest_framework import serializers
 
+from apps.academics.models import AcademicSession, AcademicTerm
 from apps.staff.models import Staff
 from apps.staff.serializers import (
     StaffEmploymentSerializer,
@@ -23,6 +24,24 @@ class DashboardContextFilterSerializer(serializers.Serializer):
     class_id = serializers.UUIDField(required=False)
     refresh = serializers.BooleanField(required=False, default=False)
 
+    def validate(self, attrs):
+        session_id = attrs.get('session_id')
+        term_id = attrs.get('term_id')
+
+        if session_id and not AcademicSession.objects.filter(pk=session_id).exists():
+            raise serializers.ValidationError({'session_id': 'The selected academic session does not exist.'})
+
+        if term_id:
+            term = AcademicTerm.objects.filter(pk=term_id).first()
+            if not term:
+                raise serializers.ValidationError({'term_id': 'The selected academic term does not exist.'})
+            if session_id and term.session_id != session_id:
+                raise serializers.ValidationError({'term_id': 'The selected term does not belong to the selected academic session.'})
+            if not session_id:
+                attrs['session_id'] = term.session_id
+
+        return attrs
+
 
 class AccountMeUpdateSerializer(serializers.ModelSerializer):
     """
@@ -34,10 +53,11 @@ class AccountMeUpdateSerializer(serializers.ModelSerializer):
         fields = ['first_name', 'last_name', 'email']
 
     def validate_email(self, value):
-        if value:
-            qs = User.objects.filter(email__iexact=value).exclude(pk=self.instance.pk)
-            if qs.exists():
-                raise serializers.ValidationError("A user with this email address already exists.")
+        if not value:
+            return None
+        qs = User.objects.filter(email__iexact=value).exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A user with this email address already exists.")
         return value
 
 
@@ -72,7 +92,7 @@ class StaffSelfProfileSerializer(serializers.ModelSerializer):
             'qualifications', 'created_at', 'updated_at',
         ]
 
-    def get_headed_departments(self, obj):
+    def get_headed_departments(self, obj) -> list[dict[str, str]]:
         return [
             {"id": str(dept.id), "name": dept.name, "code": dept.code}
             for dept in obj.headed_departments.filter(is_active=True)
@@ -130,15 +150,15 @@ class StudentGuardianSummarySerializer(serializers.ModelSerializer):
             return f"{user.first_name} {user.last_name}".strip()
         return str(guardian or "")
 
-    def get_guardian_email(self, obj):
+    def get_guardian_email(self, obj) -> str | None:
         user = self._get_guardian_user(obj)
         return getattr(user, 'email', None)
 
-    def get_guardian_login_id(self, obj):
+    def get_guardian_login_id(self, obj) -> str | None:
         user = self._get_guardian_user(obj)
         return getattr(user, 'login_id', None)
 
-    def get_relationship(self, obj):
+    def get_relationship(self, obj) -> str:
         return (
             getattr(obj, 'relationship', None)
             or getattr(obj, 'relationship_type', None)
@@ -180,3 +200,11 @@ class ParentProfileUpdateSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = ['first_name', 'last_name', 'email']
+
+    def validate_email(self, value):
+        if not value:
+            return None
+        qs = User.objects.filter(email__iexact=value).exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError("A user with this email address already exists.")
+        return value

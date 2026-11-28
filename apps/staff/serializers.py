@@ -1,6 +1,12 @@
+import json
+
 from rest_framework import serializers
+from drf_spectacular.utils import extend_schema_field
+from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError as DjangoValidationError
 from apps.accounts.serializers import UserSerializer
 from apps.academics.serializers import AcademicSessionSerializer, ClassSerializer, ClassArmSerializer, SubjectSerializer
+from apps.academics.models import AcademicSession, Class, ClassArm, Subject
 from .models import (
     Department,
     Designation,
@@ -12,13 +18,22 @@ from .models import (
 )
 from .services import provision_staff_account
 
+User = get_user_model()
+
 
 class DepartmentSerializer(serializers.ModelSerializer):
-    head_name = serializers.ReadOnlyField(source='head.__str__')
+    head_name = serializers.SerializerMethodField()
+    head_staff_id = serializers.CharField(source='head.user.login_id', read_only=True, allow_null=True)
+
+    @extend_schema_field(serializers.CharField(allow_null=True))
+    def get_head_name(self, obj):
+        if not obj.head_id:
+            return None
+        return f'{obj.head.first_name} {obj.head.last_name}'.strip()
 
     class Meta:
         model = Department
-        fields = ['id', 'name', 'code', 'description', 'head', 'head_name', 'is_active', 'created_at', 'updated_at']
+        fields = ['id', 'name', 'code', 'description', 'head', 'head_name', 'head_staff_id', 'is_active', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
 
 
@@ -50,16 +65,17 @@ class StaffEmploymentSerializer(serializers.ModelSerializer):
 
 
 class TeacherAssignmentSerializer(serializers.ModelSerializer):
+    staff = serializers.PrimaryKeyRelatedField(queryset=Staff.objects.filter(user__is_active=True))
     academic_session_details = AcademicSessionSerializer(source='academic_session', read_only=True)
     class_details = ClassSerializer(source='class_obj', read_only=True)
     class_arm_details = ClassArmSerializer(source='class_arm', read_only=True)
     subject_details = SubjectSerializer(source='subject', read_only=True)
     staff_name = serializers.ReadOnlyField(source='staff.__str__')
 
-    academic_session = serializers.UUIDField(write_only=True)
-    class_obj = serializers.UUIDField(write_only=True)
-    class_arm = serializers.UUIDField(write_only=True, required=False, allow_null=True)
-    subject = serializers.UUIDField(write_only=True, required=False, allow_null=True)
+    academic_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), write_only=True)
+    class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), write_only=True)
+    class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), write_only=True, required=False, allow_null=True)
+    subject = serializers.PrimaryKeyRelatedField(queryset=Subject.objects.filter(is_active=True), write_only=True, required=False, allow_null=True)
 
     class Meta:
         model = TeacherAssignment
@@ -70,6 +86,24 @@ class TeacherAssignmentSerializer(serializers.ModelSerializer):
             'is_active', 'remarks', 'created_at'
         ]
         read_only_fields = ['id', 'created_at']
+
+    def validate(self, attrs):
+        instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else TeacherAssignment()
+        for field, value in attrs.items():
+            setattr(instance, field, value)
+
+        if instance.assignment_type == TeacherAssignment.AssignmentType.SUBJECT_TEACHER and not instance.subject:
+            raise serializers.ValidationError({
+                'subject': 'A subject is required for a subject-teacher assignment.'
+            })
+
+        try:
+            instance.clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+
+        return attrs
 
 
 class StaffQualificationSerializer(serializers.ModelSerializer):
@@ -121,10 +155,18 @@ class StaffSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'user', 'staff_id', 'email', 'created_at', 'updated_at']
 
 
+class StaffReadSerializer(StaffSerializer):
+    """Read serializer for staff self-access; excludes internal admin notes."""
+
+    class Meta(StaffSerializer.Meta):
+        fields = [field for field in StaffSerializer.Meta.fields if field != 'administrative_notes']
+        read_only_fields = fields
+
+
 class InitialEmploymentInputSerializer(serializers.Serializer):
-    department = serializers.UUIDField(required=True)
-    designation = serializers.UUIDField(required=True)
-    employment_type = serializers.CharField(default='FULL_TIME', required=False)
+    department = serializers.PrimaryKeyRelatedField(queryset=Department.objects.filter(is_active=True), required=True)
+    designation = serializers.PrimaryKeyRelatedField(queryset=Designation.objects.filter(is_active=True), required=True)
+    employment_type = serializers.ChoiceField(choices=StaffEmployment.EmploymentType.choices, default=StaffEmployment.EmploymentType.FULL_TIME, required=False)
     start_date = serializers.DateField(required=False)
     remarks = serializers.CharField(required=False, allow_blank=True)
 
@@ -150,6 +192,45 @@ class StaffProvisioningSerializer(serializers.Serializer):
     
     employment = InitialEmploymentInputSerializer(required=False, allow_null=True)
 
+    def to_internal_value(self, data):
+        # Multipart/form-data represents nested values as strings. Accept a
+        # JSON-encoded `employment` part so a client can upload a photograph
+        # and submit the initial employment record in the same request.
+        raw_employment = data.get('employment') if hasattr(data, 'get') else None
+        if isinstance(raw_employment, str):
+            if not raw_employment.strip():
+                parsed_employment = None
+            else:
+                try:
+                    parsed_employment = json.loads(raw_employment)
+                except (TypeError, ValueError) as exc:
+                    raise serializers.ValidationError({
+                        'employment': 'Provide a valid JSON object for the employment field.'
+                    }) from exc
+                if parsed_employment is not None and not isinstance(parsed_employment, dict):
+                    raise serializers.ValidationError({
+                        'employment': 'The employment field must be a JSON object or null.'
+                    })
+
+            # Convert QueryDict/MultiValueDict into a regular mapping so the
+            # nested dictionary is preserved as an object rather than being
+            # coerced back into a string by QueryDict.__setitem__.
+            data = dict(data.items())
+            data['employment'] = parsed_employment
+
+        return super().to_internal_value(data)
+
+    def validate_email(self, value):
+        if not value:
+            return None
+        if value and User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError('A user with this email already exists.')
+        return value
+
     def save(self, admin_user=None):
-        staff, temp_password = provision_staff_account(self.validated_data, admin_user)
+        try:
+            staff, temp_password = provision_staff_account(dict(self.validated_data), admin_user)
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
         return staff, temp_password

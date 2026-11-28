@@ -15,15 +15,26 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         self.stdout.write(self.style.NOTICE("Seeding initial academic data..."))
 
+        settings_obj = SchoolSettings.load()
+        existing_session = AcademicSession.objects.filter(name="2026/2027").first()
+        if settings_obj.current_session_id:
+            seed_session_is_current = bool(existing_session and settings_obj.current_session_id == existing_session.id)
+        else:
+            current_session = AcademicSession.objects.filter(is_current=True).first()
+            seed_session_is_current = current_session is None or bool(existing_session and current_session.id == existing_session.id)
+
         # 1. Seed Academic Session (2026/2027)
         session, created = AcademicSession.objects.get_or_create(
             name="2026/2027",
             defaults={
                 'start_date': date(2026, 9, 1),
                 'end_date': date(2027, 7, 31),
-                'is_current': True
+                'is_current': seed_session_is_current,
             }
         )
+        if session.is_current != seed_session_is_current:
+            session.is_current = seed_session_is_current
+            session.save()
         if created:
             self.stdout.write(self.style.SUCCESS(f"Created Academic Session: {session.name}"))
         else:
@@ -35,7 +46,7 @@ class Command(BaseCommand):
                 'name': AcademicTerm.TermChoices.FIRST,
                 'start_date': date(2026, 9, 1),
                 'end_date': date(2026, 12, 18),
-                'is_current': True
+                'is_current': False
             },
             {
                 'name': AcademicTerm.TermChoices.SECOND,
@@ -62,17 +73,49 @@ class Command(BaseCommand):
                     'is_current': term_info['is_current']
                 }
             )
+            if not seed_session_is_current and term.is_current:
+                term.is_current = False
+                term.save()
             if term.is_current:
                 current_term_obj = term
             if t_created:
                 self.stdout.write(self.style.SUCCESS(f"  - Created Term: {term.get_name_display()}"))
 
-        # 3. Initialize SchoolSettings Singleton
-        settings_obj = SchoolSettings.load()
-        settings_obj.current_session = session
-        settings_obj.current_term = current_term_obj
-        settings_obj.save()
-        self.stdout.write(self.style.SUCCESS("Initialized SchoolSettings with current session and term."))
+        # 3. Initialise missing current context without overwriting an
+        # administrator's existing academic session or term configuration.
+        settings_changed = False
+        if not settings_obj.current_session_id:
+            current_session = AcademicSession.objects.filter(is_current=True).first()
+            if current_session:
+                settings_obj.current_session = current_session
+                settings_changed = True
+
+        if (
+            settings_obj.current_session_id == session.id
+            and not settings_obj.current_term_id
+        ):
+            first_term = current_term_obj or session.terms.order_by('start_date').first()
+            if first_term:
+                if not first_term.is_current:
+                    first_term.is_current = True
+                    first_term.save()
+                settings_obj.current_term = first_term
+                settings_changed = True
+
+        if (
+            settings_obj.current_session_id
+            and settings_obj.current_term_id
+            and settings_obj.current_term.session_id != settings_obj.current_session_id
+        ):
+            self.stdout.write(self.style.WARNING(
+                "Existing SchoolSettings has a current term from a different session. It was left unchanged; review it in the admin portal."
+            ))
+        elif settings_changed:
+            settings_obj.full_clean()
+            settings_obj.save()
+            self.stdout.write(self.style.SUCCESS("Initialised missing SchoolSettings academic context."))
+        else:
+            self.stdout.write("Preserved the existing SchoolSettings academic context.")
 
         # 4. Seed Standard School Classes & Arms
         classes_data = [

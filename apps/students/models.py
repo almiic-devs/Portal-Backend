@@ -1,5 +1,7 @@
-from django.db import models
+from django.db import models, transaction
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.utils import timezone
 from apps.core.models import TimeStampedUUIDModel
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm
 
@@ -49,7 +51,18 @@ class Student(TimeStampedUUIDModel):
         verbose_name_plural = 'Students'
         ordering = ['last_name', 'first_name']
 
-    def __str__(self):
+    def clean(self):
+        super().clean()
+        if self.date_of_birth and self.date_of_birth > timezone.localdate():
+            raise ValidationError({'date_of_birth': 'Date of birth cannot be in the future.'})
+        if self.date_of_birth and self.admission_date and self.admission_date < self.date_of_birth:
+            raise ValidationError({'admission_date': 'Admission date cannot be earlier than the date of birth.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
         admission_no = self.user.login_id if self.user else "No ID"
         return f"{self.last_name}, {self.first_name} ({admission_no})"
 
@@ -84,7 +97,16 @@ class StudentGuardian(TimeStampedUUIDModel):
         verbose_name_plural = 'Student Guardians'
         unique_together = ('student', 'guardian')
 
-    def __str__(self):
+    def clean(self):
+        super().clean()
+        if self.guardian_id:
+            guardian = self.guardian
+            if not guardian.is_active:
+                raise ValidationError({'guardian': 'The selected guardian account is inactive.'})
+            if not guardian.roles.filter(name='PARENT').exists():
+                raise ValidationError({'guardian': 'The selected account must have the PARENT role.'})
+
+    def __str__(self) -> str:
         return f"{self.guardian} -> {self.student} ({self.get_relationship_type_display()})"
 
 
@@ -121,7 +143,46 @@ class StudentEnrollment(TimeStampedUUIDModel):
         unique_together = ('student', 'academic_session')
         ordering = ['-academic_session__start_date', 'class_obj__display_order']
 
-    def __str__(self):
+    def clean(self):
+        super().clean()
+        if self.status in [self.EnrollmentStatus.ENROLLED, self.EnrollmentStatus.REPEATING]:
+            if self.class_obj_id and not self.class_obj.is_active:
+                raise ValidationError({'class_obj': 'An active enrollment must belong to an active class.'})
+            if self.class_arm_id and not self.class_arm.is_active:
+                raise ValidationError({'class_arm': 'An active enrollment must belong to an active class arm.'})
+        if self.class_arm_id and self.class_obj_id and self.class_arm.class_obj_id != self.class_obj_id:
+            raise ValidationError({'class_arm': 'The selected class arm does not belong to the selected class.'})
+        if self.academic_term_id and self.academic_session_id:
+            if self.academic_term.session_id != self.academic_session_id:
+                raise ValidationError({'academic_term': 'The selected term does not belong to the selected academic session.'})
+        if self.class_arm_id and self.status in [
+            self.EnrollmentStatus.ENROLLED,
+            self.EnrollmentStatus.REPEATING,
+        ]:
+            active_count = StudentEnrollment.objects.filter(
+                academic_session_id=self.academic_session_id,
+                class_arm_id=self.class_arm_id,
+                status__in=[
+                    self.EnrollmentStatus.ENROLLED,
+                    self.EnrollmentStatus.REPEATING,
+                ],
+            ).exclude(pk=self.pk).count()
+            if active_count >= self.class_arm.capacity:
+                raise ValidationError({
+                    'class_arm': 'The selected class arm has reached its enrolment capacity.'
+                })
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            if (
+                self.class_arm_id
+                and self.status in [self.EnrollmentStatus.ENROLLED, self.EnrollmentStatus.REPEATING]
+            ):
+                ClassArm.objects.select_for_update().get(pk=self.class_arm_id)
+            self.full_clean()
+            super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
         arm_name = f" - {self.class_arm.name}" if self.class_arm else ""
         return f"{self.student} | {self.class_obj.name}{arm_name} ({self.academic_session.name})"
 
@@ -149,7 +210,7 @@ class StudentDocument(TimeStampedUUIDModel):
         verbose_name_plural = 'Student Documents'
         ordering = ['-created_at']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.get_document_type_display()} - {self.student}"
 
 
@@ -171,5 +232,5 @@ class StudentPromotionLog(TimeStampedUUIDModel):
         verbose_name_plural = 'Student Promotion Logs'
         ordering = ['-created_at']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"Promotion: {self.source_session.name} -> {self.destination_session.name} ({self.promoted_students_count} students)"

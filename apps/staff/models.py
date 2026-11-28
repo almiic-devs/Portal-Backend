@@ -1,4 +1,4 @@
-from django.db import models
+from django.db import models, transaction
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from apps.core.models import TimeStampedUUIDModel
@@ -27,7 +27,7 @@ class Department(TimeStampedUUIDModel):
         verbose_name_plural = 'Departments'
         ordering = ['name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return self.name
 
 
@@ -53,7 +53,7 @@ class Designation(TimeStampedUUIDModel):
         verbose_name_plural = 'Designations'
         ordering = ['name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.name} ({self.get_category_display()})"
 
 
@@ -93,7 +93,7 @@ class Staff(TimeStampedUUIDModel):
         verbose_name_plural = 'Staff'
         ordering = ['last_name', 'first_name']
 
-    def __str__(self):
+    def __str__(self) -> str:
         staff_id = self.user.login_id if self.user else "No ID"
         return f"{self.last_name}, {self.first_name} ({staff_id})"
 
@@ -131,13 +131,32 @@ class StaffEmployment(TimeStampedUUIDModel):
         verbose_name_plural = 'Staff Employment Records'
         ordering = ['-start_date']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.staff} - {self.designation.name} ({self.department.name}) [{self.get_status_display()}]"
 
     def clean(self):
         super().clean()
         if self.start_date and self.end_date and self.start_date > self.end_date:
             raise ValidationError("Employment start date cannot be later than the end date.")
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            self.full_clean()
+            super().save(*args, **kwargs)
+            terminal_statuses = [
+                self.EmploymentStatus.SUSPENDED,
+                self.EmploymentStatus.RESIGNED,
+                self.EmploymentStatus.TERMINATED,
+                self.EmploymentStatus.RETIRED,
+            ]
+            if (
+                self.status in terminal_statuses
+                and not StaffEmployment.objects.filter(
+                    staff=self.staff,
+                    status=self.EmploymentStatus.ACTIVE,
+                ).exists()
+            ):
+                TeacherAssignment.objects.filter(staff=self.staff, is_active=True).update(is_active=False)
 
 
 class TeacherAssignment(TimeStampedUUIDModel):
@@ -165,21 +184,72 @@ class TeacherAssignment(TimeStampedUUIDModel):
         verbose_name_plural = 'Teacher Assignments'
         ordering = ['academic_session', 'class_obj', 'class_arm']
 
-    def __str__(self):
+    def __str__(self) -> str:
         subj_str = f" teaching {self.subject.name}" if self.subject else ""
         arm_str = f" - {self.class_arm.name}" if self.class_arm else ""
         return f"{self.staff}{subj_str} in {self.class_obj.name}{arm_str} ({self.academic_session.name})"
 
     def clean(self):
         super().clean()
+        if self.is_active and self.staff_id and self.staff.user_id and not self.staff.user.is_active:
+            raise ValidationError({'staff': 'An inactive user account cannot receive an active teaching assignment.'})
+        if self.is_active and self.class_obj_id and not self.class_obj.is_active:
+            raise ValidationError({'class_obj': 'An active teaching assignment must belong to an active class.'})
         # Validate that class_arm belongs to class_obj if specified
         if self.class_arm and self.class_arm.class_obj != self.class_obj:
             raise ValidationError("The selected class arm does not belong to the specified class.")
+        if self.is_active and self.class_arm_id and not self.class_arm.is_active:
+            raise ValidationError({'class_arm': 'An active teaching assignment cannot use an inactive class arm.'})
+        if self.is_active and self.subject_id and not self.subject.is_active:
+            raise ValidationError({'subject': 'An active teaching assignment cannot use an inactive subject.'})
+
+        if self.assignment_type == self.AssignmentType.SUBJECT_TEACHER and not self.subject:
+            raise ValidationError({'subject': 'A subject is required for a subject-teacher assignment.'})
 
         # If subject teacher, validate that subject is offered by the class
         if self.assignment_type == self.AssignmentType.SUBJECT_TEACHER and self.subject:
             if not self.class_obj.class_subjects.filter(subject=self.subject, is_active=True).exists():
                 raise ValidationError(f"Subject '{self.subject.name}' is not assigned as active for class '{self.class_obj.name}'.")
+
+        if self.is_active and self.staff_id:
+            employment_records = StaffEmployment.objects.filter(staff=self.staff)
+            if employment_records.exists() and not employment_records.filter(
+                status=StaffEmployment.EmploymentStatus.ACTIVE,
+            ).exists():
+                raise ValidationError({
+                    'staff': 'An active employment record is required before assigning this staff member to a class.'
+                })
+
+        if self.is_active:
+            duplicate_assignment = TeacherAssignment.objects.filter(
+                staff=self.staff,
+                academic_session=self.academic_session,
+                class_obj=self.class_obj,
+                class_arm=self.class_arm,
+                subject=self.subject,
+                assignment_type=self.assignment_type,
+                is_active=True,
+            ).exclude(pk=self.pk)
+            if duplicate_assignment.exists():
+                raise ValidationError('This staff member already has an active assignment with the same academic scope.')
+
+            if self.is_class_teacher:
+                existing_class_teacher = TeacherAssignment.objects.filter(
+                    academic_session=self.academic_session,
+                    class_obj=self.class_obj,
+                    class_arm=self.class_arm,
+                    is_class_teacher=True,
+                    is_active=True,
+                ).exclude(pk=self.pk)
+                if existing_class_teacher.exists():
+                    raise ValidationError({
+                        'is_class_teacher': 'An active class teacher is already assigned to this class and arm for the selected session.'
+                    })
+
+    def save(self, *args, **kwargs):
+        with transaction.atomic():
+            self.full_clean()
+            super().save(*args, **kwargs)
 
 
 class StaffQualification(TimeStampedUUIDModel):
@@ -200,7 +270,7 @@ class StaffQualification(TimeStampedUUIDModel):
         verbose_name_plural = 'Staff Qualifications'
         ordering = ['-completion_year']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.qualification_name} - {self.staff} ({self.completion_year})"
 
 
@@ -226,5 +296,5 @@ class StaffDocument(TimeStampedUUIDModel):
         verbose_name_plural = 'Staff Documents'
         ordering = ['-created_at']
 
-    def __str__(self):
+    def __str__(self) -> str:
         return f"{self.get_document_type_display()} - {self.staff}"
