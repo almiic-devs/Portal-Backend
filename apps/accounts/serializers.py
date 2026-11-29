@@ -108,7 +108,7 @@ class AccountProvisioningSerializer(serializers.Serializer):
     role = serializers.ChoiceField(
         choices=Role.RoleChoices.choices,
         required=True,
-        help_text='Use PARENT, ADMIN or SUPER_ADMIN here. STUDENT and STAFF accounts must use their profile-specific provisioning endpoints.',
+        help_text='Use ADMIN or SUPER_ADMIN here. STUDENT, STAFF and PARENT accounts must use their profile-specific provisioning endpoints.',
     )
     first_name = serializers.CharField(max_length=150, required=True)
     last_name = serializers.CharField(max_length=150, required=True)
@@ -119,23 +119,24 @@ class AccountProvisioningSerializer(serializers.Serializer):
         email = attrs.get('email') or None
         attrs['email'] = email
 
-        # Student and staff accounts must be provisioned with their profile
-        # in one atomic operation. The generic account endpoint creates only
-        # a User and would otherwise leave an incomplete role account.
+        # Profile-bearing accounts and parent/guardian accounts use their
+        # dedicated endpoints. Parent provisioning also handles guardian links
+        # in the same transaction, preventing duplicate or incomplete workflows.
         dedicated_provisioning_endpoints = {
             Role.RoleChoices.STUDENT: '/api/v1/students/provision/',
             Role.RoleChoices.STAFF: '/api/v1/staff/provision/',
+            Role.RoleChoices.PARENT: '/api/v1/parents/provision/',
         }
         if role_name in dedicated_provisioning_endpoints:
             endpoint = dedicated_provisioning_endpoints[role_name]
-            raise serializers.ValidationError({
-                'role': f'Use POST {endpoint} to create the account and its profile together.'
-            })
+            detail = (
+                'Use this endpoint to provision the parent account and optional student/guardian links atomically.'
+                if role_name == Role.RoleChoices.PARENT
+                else 'Use this endpoint to create the account and its profile together.'
+            )
+            raise serializers.ValidationError({'role': f'Use POST {endpoint}. {detail}'})
 
-        # Only a SUPER_ADMIN may create accounts with administrative
-        # privileges. An ordinary ADMIN can provision operational accounts
-        # (students, staff and parents), but cannot create another ADMIN or
-        # SUPER_ADMIN account.
+        # Only a SUPER_ADMIN may create accounts with administrative privileges.
         if role_name in {Role.RoleChoices.ADMIN, Role.RoleChoices.SUPER_ADMIN}:
             request = self.context.get('request')
             actor = getattr(request, 'user', None)
@@ -152,8 +153,8 @@ class AccountProvisioningSerializer(serializers.Serializer):
                     'role': 'Only a SUPER_ADMIN can provision administrative accounts.'
                 })
 
-        # Parents and Admins require email
-        if role_name in ['PARENT', 'ADMIN', 'SUPER_ADMIN'] and not email:
+        # Administrative accounts require email. Parent accounts were handled above.
+        if role_name in ['ADMIN', 'SUPER_ADMIN'] and not email:
             raise serializers.ValidationError({"email": "Email is required for Parents and Administrators."})
         
         if email and User.objects.filter(email__iexact=email).exists():

@@ -25,6 +25,7 @@ class AccountProvisioningSecurityTests(SimpleTestCase):
         for role, endpoint in (
             (Role.RoleChoices.STUDENT, 'students/provision/'),
             (Role.RoleChoices.STAFF, 'staff/provision/'),
+            (Role.RoleChoices.PARENT, 'parents/provision/'),
         ):
             serializer = AccountProvisioningSerializer(
                 data={

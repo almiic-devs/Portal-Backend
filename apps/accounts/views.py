@@ -122,7 +122,7 @@ class AccountProvisioningView(APIView):
 
     @extend_schema(
         summary="Provision User Account",
-        description="Admin-only endpoint for generic parent and administrator accounts with auto-generated credentials. Students and staff must use their profile-specific provisioning endpoints.",
+        description="Admin-only endpoint for generic administrator accounts with auto-generated credentials. Parent, student and staff accounts must use their profile-specific provisioning endpoints.",
         responses={201: UserSerializer}
     )
     def post(self, request):

@@ -42,6 +42,7 @@ INSTALLED_APPS = [
     'apps.accounts',
     'apps.academics',
     'apps.students',
+    'apps.parents',
     'apps.staff',
     'apps.examinations',
     'apps.dashboard',
@@ -174,6 +175,7 @@ SPECTACULAR_SETTINGS = {
     'SERVE_INCLUDE_SCHEMA': False,
     'ENUM_NAME_OVERRIDES': {
         'RoleEnum': 'apps.accounts.models.Role.RoleChoices',
+        'ParentRelationshipEnum': 'apps.students.models.StudentGuardian.RelationshipChoices',
         'StudentStatusEnum': 'apps.students.models.Student.StatusChoices',
         'EnrollmentStatusEnum': 'apps.students.models.StudentEnrollment.EnrollmentStatus',
         'EnrollmentTypeEnum': 'apps.students.models.StudentEnrollment.EnrollmentType',
