@@ -4,8 +4,11 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import OrderingFilter
+from django.contrib.auth import get_user_model
 from django.contrib.contenttypes.models import ContentType
-from django.db.models import Count
+from django.db.models import Count, Q
+
+from apps.students.models import StudentGuardian
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
 from .models import AuditLog
@@ -57,6 +60,44 @@ class AuditLogViewSet(viewsets.ReadOnlyModelViewSet):
 
         serializer = self.get_serializer(logs, many=True)
         return Response({"success": True, "data": serializer.data}, status=status.HTTP_200_OK)
+
+    @action(detail=False, methods=['get'], url_path='account-history')
+    def account_history(self, request):
+        """
+        Returns User account history, role changes and guardian relationship events.
+        GET /api/v1/audit/logs/account-history/?user_id=<uuid>
+        """
+        user_id = request.query_params.get('user_id')
+        if not user_id:
+            return Response(
+                {"success": False, "error": "The 'user_id' query parameter is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        User = get_user_model()
+        user_content_type = ContentType.objects.get_for_model(User)
+        guardian_content_type = ContentType.objects.get_for_model(StudentGuardian)
+        queryset = self.get_queryset().filter(
+            Q(content_type=user_content_type, object_id=str(user_id))
+            | (
+                Q(content_type=guardian_content_type)
+                & (
+                    Q(previous_values__guardian=str(user_id))
+                    | Q(new_values__guardian=str(user_id))
+                )
+            )
+        ).order_by('-created_at')
+
+        page = self.paginate_queryset(queryset)
+        if page is not None:
+            serializer = self.get_serializer(page, many=True)
+            return self.get_paginated_response(serializer.data)
+
+        serializer = self.get_serializer(queryset, many=True)
+        return Response(
+            {"success": True, "data": serializer.data},
+            status=status.HTTP_200_OK,
+        )
 
     @action(detail=False, methods=['get'], url_path='summary')
     def summary(self, request):
