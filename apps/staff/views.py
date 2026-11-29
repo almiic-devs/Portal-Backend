@@ -152,7 +152,7 @@ class StaffViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin])
     def provision(self, request):
-        serializer = StaffProvisioningSerializer(data=request.data)
+        serializer = StaffProvisioningSerializer(data=request.data, context={'request': request})
         if serializer.is_valid():
             staff, temp_password = serializer.save(admin_user=request.user)
             staff_data = StaffSerializer(staff, context={'request': request}).data

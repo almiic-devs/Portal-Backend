@@ -47,44 +47,76 @@ def generate_admission_number():
 @transaction.atomic
 def provision_student_account(validated_data, admin_user=None):
     """
-    Atomic operation to provision a student account:
-    1. Generates unique admission number (stored in User.login_id).
-    2. Creates User account with STUDENT role and temporary password.
-    3. Creates Student profile linked to User.
-    4. Links parents/guardians if provided.
-    5. Creates initial session enrollment if class info is provided.
+    Atomically creates a Student profile and STUDENT role.
+
+    If an existing User is supplied, it is reused. Its login_id is preserved
+    (a student admission number is generated only if the account has no login_id).
+    Guardian links and initial enrollment are committed in the same transaction.
     """
     validated_data = dict(validated_data)
     guardians_data = validated_data.pop('guardians', [])
     enrollment_data = validated_data.pop('enrollment', None)
-    
-    # 1. Generate atomic admission number
-    admission_number = generate_admission_number()
-    
-    # 2. Generate secure temporary password
-    temp_password = get_random_string(length=12)
-    
-    # 3. Create User account
-    user = User.objects.create_user(
-        login_id=admission_number,
-        email=validated_data.get('email'),
-        password=temp_password,
-        first_name=validated_data['first_name'],
-        last_name=validated_data['last_name'],
-        is_active=True,
-        is_verified=True if validated_data.get('email') else False
+    existing_user = validated_data.pop('existing_user', None)
+
+    if existing_user is not None:
+        user = User.objects.select_for_update().get(pk=existing_user.pk)
+        if not user.is_active:
+            raise ValidationError({'existing_user_id': 'The selected account is inactive.'})
+        if hasattr(user, 'student_profile'):
+            raise ValidationError({
+                'existing_user_id': 'This account already has a Student profile. Restore its STUDENT role through role management instead.'
+            })
+
+        updates = []
+        if not user.login_id:
+            user.login_id = generate_admission_number()
+            updates.append('login_id')
+
+        email = validated_data.get('email')
+        if email:
+            if user.email and user.email.casefold() != email.casefold():
+                raise ValidationError({'email': 'The supplied email does not match the existing account.'})
+            if not user.email:
+                user.email = email
+                updates.append('email')
+
+        first_name = validated_data.get('first_name') or user.first_name
+        last_name = validated_data.get('last_name') or user.last_name
+        if not first_name or not last_name:
+            raise ValidationError('First name and last name are required to create a Student profile.')
+        if user.first_name != first_name:
+            user.first_name = first_name
+            updates.append('first_name')
+        if user.last_name != last_name:
+            user.last_name = last_name
+            updates.append('last_name')
+        if updates:
+            user.save(update_fields=list(dict.fromkeys(updates + ['updated_at'])))
+        temp_password = None
+    else:
+        admission_number = generate_admission_number()
+        temp_password = get_random_string(length=12)
+        user = User.objects.create_user(
+            login_id=admission_number,
+            email=validated_data.get('email'),
+            password=temp_password,
+            first_name=validated_data['first_name'],
+            last_name=validated_data['last_name'],
+            is_active=True,
+            is_verified=True if validated_data.get('email') else False
+        )
+
+    student_role, _ = Role.objects.get_or_create(
+        name=Role.RoleChoices.STUDENT,
+        defaults={'description': 'Student with access to the student portal.'},
     )
-    
-    # 4. Assign STUDENT role
-    student_role = Role.objects.get(name=Role.RoleChoices.STUDENT)
     user.roles.add(student_role)
-    
-    # 5. Create Student Profile
+
     student = Student.objects.create(
         user=user,
-        first_name=validated_data['first_name'],
+        first_name=validated_data.get('first_name') or user.first_name,
         middle_name=validated_data.get('middle_name', ''),
-        last_name=validated_data['last_name'],
+        last_name=validated_data.get('last_name') or user.last_name,
         date_of_birth=validated_data['date_of_birth'],
         gender=validated_data['gender'],
         nationality=validated_data.get('nationality', 'Nigerian'),
@@ -96,12 +128,11 @@ def provision_student_account(validated_data, admin_user=None):
         medical_info=validated_data.get('medical_info', ''),
         administrative_notes=validated_data.get('administrative_notes', '')
     )
-    
-    if 'passport_photograph' in validated_data and validated_data['passport_photograph']:
+
+    if validated_data.get('passport_photograph'):
         student.passport_photograph = validated_data['passport_photograph']
-        student.save(update_fields=['passport_photograph'])
-        
-    # 6. Link Guardians if provided
+        student.save(update_fields=['passport_photograph', 'updated_at'])
+
     for guardian_info in guardians_data:
         guardian = guardian_info['guardian']
         if not hasattr(guardian, 'roles'):
@@ -120,8 +151,7 @@ def provision_student_account(validated_data, admin_user=None):
         )
         guardian_link.full_clean()
         guardian_link.save()
-        
-    # 7. Establish Initial Student Enrollment (Resolving UUID strings to model instances)
+
     if enrollment_data:
         settings_obj = SchoolSettings.load()
         session = settings_obj.current_session
@@ -171,10 +201,8 @@ def provision_student_account(validated_data, admin_user=None):
         )
         enrollment.full_clean()
         enrollment.save()
-        
+
     return student, temp_password
-
-
 
 
 @transaction.atomic

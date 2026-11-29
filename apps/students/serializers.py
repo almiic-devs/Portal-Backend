@@ -125,9 +125,15 @@ class GuardianInputSerializer(serializers.Serializer):
 
 
 class StudentProvisioningSerializer(serializers.Serializer):
-    first_name = serializers.CharField(max_length=150, required=True)
+    existing_user_id = serializers.PrimaryKeyRelatedField(
+        source='existing_user',
+        queryset=User.objects.all(),
+        required=False,
+        write_only=True,
+    )
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     middle_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
-    last_name = serializers.CharField(max_length=150, required=True)
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     date_of_birth = serializers.DateField(required=True)
     gender = serializers.ChoiceField(choices=Student.GenderChoices.choices, required=True)
@@ -139,12 +145,11 @@ class StudentProvisioningSerializer(serializers.Serializer):
     admission_date = serializers.DateField(required=False)
     medical_info = serializers.CharField(required=False, allow_blank=True)
     administrative_notes = serializers.CharField(required=False, allow_blank=True)
-    
+
     guardians = GuardianInputSerializer(many=True, required=False)
     enrollment = InitialEnrollmentInputSerializer(required=False, allow_null=True)
 
     def to_internal_value(self, data):
-        # Multipart uploads encode nested guardian/enrollment payloads as JSON strings.
         parsed = None
         if hasattr(data, 'items'):
             parsed = dict(data.items())
@@ -161,11 +166,41 @@ class StudentProvisioningSerializer(serializers.Serializer):
     def validate_email(self, value):
         if not value:
             return None
-        if value and User.objects.filter(email__iexact=value).exists():
-            raise serializers.ValidationError('A user with this email already exists.')
+        existing_id = self.initial_data.get('existing_user_id') if hasattr(self.initial_data, 'get') else None
+        existing = User.objects.filter(pk=existing_id).first() if existing_id else None
+        if existing:
+            if existing.email and existing.email.casefold() != value.casefold():
+                raise serializers.ValidationError('The email must match the selected existing account.')
+            if User.objects.filter(email__iexact=value).exclude(pk=existing.pk).exists():
+                raise serializers.ValidationError('A user with this email address already exists.')
+            return value
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError('A user with this email address already exists.')
         return value
 
     def validate(self, attrs):
+        existing = attrs.get('existing_user')
+        if existing:
+            from apps.accounts.profile_permissions import assert_can_edit_user_profile
+            request = self.context.get('request')
+            if request:
+                assert_can_edit_user_profile(request.user, existing)
+            if not existing.is_active:
+                raise serializers.ValidationError({'existing_user_id': 'The selected account is inactive.'})
+            if hasattr(existing, 'student_profile'):
+                raise serializers.ValidationError({
+                    'existing_user_id': 'This account already has a Student profile. Use role management to restore its STUDENT role.'
+                })
+            attrs.setdefault('first_name', existing.first_name)
+            attrs.setdefault('last_name', existing.last_name)
+            if attrs.get('email') and existing.email and attrs['email'].casefold() != existing.email.casefold():
+                raise serializers.ValidationError({'email': 'The email must match the selected existing account.'})
+
+        if not attrs.get('first_name'):
+            raise serializers.ValidationError({'first_name': 'First name is required.'})
+        if not attrs.get('last_name'):
+            raise serializers.ValidationError({'last_name': 'Last name is required.'})
+
         guardians = attrs.get('guardians', [])
         guardian_ids = [guardian['guardian'].pk for guardian in guardians]
         if len(guardian_ids) != len(set(guardian_ids)):
@@ -179,7 +214,6 @@ class StudentProvisioningSerializer(serializers.Serializer):
                 raise serializers.ValidationError({
                     'enrollment': {'class_arm': 'The selected class arm does not belong to the selected class.'}
                 })
-
             settings_obj = SchoolSettings.load()
             if not settings_obj.current_session:
                 raise serializers.ValidationError({
@@ -202,18 +236,15 @@ class StudentProvisioningSerializer(serializers.Serializer):
                     raise serializers.ValidationError({
                         'enrollment': {'class_arm': 'The selected class arm has reached its enrolment capacity.'}
                     })
-
         return attrs
 
     def save(self, admin_user=None):
-        # Calls our atomic provisioning service
         try:
             student, temp_password = provision_student_account(self.validated_data, admin_user)
         except DjangoValidationError as exc:
             detail = getattr(exc, 'message_dict', None) or exc.messages
             raise serializers.ValidationError(detail) from exc
         return student, temp_password
-
 
 
 class StudentPromotionSerializer(serializers.Serializer):

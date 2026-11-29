@@ -123,11 +123,11 @@ class ParentProvisionSerializer(serializers.Serializer):
             if not existing.is_active:
                 raise serializers.ValidationError({'existing_user_id': 'The selected account is inactive.'})
             if not email:
-                raise serializers.ValidationError({'email': 'Supply the existing account email to confirm the account being linked.'})
-            if (existing.email or '').casefold() != email.casefold():
+                raise serializers.ValidationError({'email': 'An email address is required when assigning the PARENT role.'})
+            if existing.email and existing.email.casefold() != email.casefold():
                 raise serializers.ValidationError({'email': 'The email must match the selected existing account.'})
-            if not existing.email:
-                raise serializers.ValidationError({'existing_user_id': 'The selected account must have an email address.'})
+            if not existing.email and User.objects.filter(email__iexact=email).exclude(pk=existing.pk).exists():
+                raise serializers.ValidationError({'email': 'Another account already uses this email address.'})
         else:
             if not attrs.get('first_name'):
                 raise serializers.ValidationError({'first_name': 'This field is required for a new parent account.'})
@@ -166,6 +166,10 @@ class ParentProvisionSerializer(serializers.Serializer):
 
         if existing:
             parent = existing
+            if not parent.email:
+                parent.email = data['email']
+                parent.is_verified = False
+                parent.save(update_fields=['email', 'is_verified', 'updated_at'])
             parent.roles.add(parent_role)
         else:
             temporary_password = get_random_string(length=18)

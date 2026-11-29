@@ -83,7 +83,7 @@ class StudentViewSet(viewsets.ModelViewSet):
 
     @action(detail=False, methods=['post'], permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin])
     def provision(self, request):
-        serializer = StudentProvisioningSerializer(data=request.data)
+        serializer = StudentProvisioningSerializer(data=request.data, context={'request': request})
         if serializer.is_valid():
             student, temp_password = serializer.save(admin_user=request.user)
             student_data = StudentSerializer(student, context={'request': request}).data

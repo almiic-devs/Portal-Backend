@@ -172,9 +172,17 @@ class InitialEmploymentInputSerializer(serializers.Serializer):
 
 
 class StaffProvisioningSerializer(serializers.Serializer):
-    first_name = serializers.CharField(max_length=150, required=True)
+    # When present, provision the Staff profile against this existing User.
+    # When absent, retain the existing new-account provisioning behaviour.
+    existing_user_id = serializers.PrimaryKeyRelatedField(
+        source='existing_user',
+        queryset=User.objects.all(),
+        required=False,
+        write_only=True,
+    )
+    first_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     middle_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
-    last_name = serializers.CharField(max_length=150, required=True)
+    last_name = serializers.CharField(max_length=150, required=False, allow_blank=True)
     email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     date_of_birth = serializers.DateField(required=False, allow_null=True)
     gender = serializers.ChoiceField(choices=[('MALE', 'Male'), ('FEMALE', 'Female')], required=True)
@@ -189,13 +197,10 @@ class StaffProvisioningSerializer(serializers.Serializer):
     emergency_contact_relationship = serializers.CharField(max_length=100, required=False, allow_blank=True)
     bio = serializers.CharField(required=False, allow_blank=True)
     administrative_notes = serializers.CharField(required=False, allow_blank=True)
-    
+
     employment = InitialEmploymentInputSerializer(required=False, allow_null=True)
 
     def to_internal_value(self, data):
-        # Multipart/form-data represents nested values as strings. Accept a
-        # JSON-encoded `employment` part so a client can upload a photograph
-        # and submit the initial employment record in the same request.
         raw_employment = data.get('employment') if hasattr(data, 'get') else None
         if isinstance(raw_employment, str):
             if not raw_employment.strip():
@@ -211,21 +216,47 @@ class StaffProvisioningSerializer(serializers.Serializer):
                     raise serializers.ValidationError({
                         'employment': 'The employment field must be a JSON object or null.'
                     })
-
-            # Convert QueryDict/MultiValueDict into a regular mapping so the
-            # nested dictionary is preserved as an object rather than being
-            # coerced back into a string by QueryDict.__setitem__.
             data = dict(data.items())
             data['employment'] = parsed_employment
-
         return super().to_internal_value(data)
 
     def validate_email(self, value):
         if not value:
             return None
-        if value and User.objects.filter(email__iexact=value).exists():
-            raise serializers.ValidationError('A user with this email already exists.')
+        existing_id = self.initial_data.get('existing_user_id') if hasattr(self.initial_data, 'get') else None
+        existing = User.objects.filter(pk=existing_id).first() if existing_id else None
+        if existing:
+            if existing.email and existing.email.casefold() != value.casefold():
+                raise serializers.ValidationError('The email must match the selected existing account.')
+            if User.objects.filter(email__iexact=value).exclude(pk=existing.pk).exists():
+                raise serializers.ValidationError('A user with this email address already exists.')
+            return value
+        if User.objects.filter(email__iexact=value).exists():
+            raise serializers.ValidationError('A user with this email address already exists.')
         return value
+
+    def validate(self, attrs):
+        existing = attrs.get('existing_user')
+        if existing:
+            from apps.accounts.profile_permissions import assert_can_edit_user_profile
+            request = self.context.get('request')
+            if request:
+                assert_can_edit_user_profile(request.user, existing)
+            if not existing.is_active:
+                raise serializers.ValidationError({'existing_user_id': 'The selected account is inactive.'})
+            if hasattr(existing, 'staff_profile'):
+                raise serializers.ValidationError({
+                    'existing_user_id': 'This account already has a Staff profile. Use role management to restore its STAFF role.'
+                })
+            attrs.setdefault('first_name', existing.first_name)
+            attrs.setdefault('last_name', existing.last_name)
+            if attrs.get('email') and existing.email and attrs['email'].casefold() != existing.email.casefold():
+                raise serializers.ValidationError({'email': 'The email must match the selected existing account.'})
+        if not attrs.get('first_name'):
+            raise serializers.ValidationError({'first_name': 'First name is required.'})
+        if not attrs.get('last_name'):
+            raise serializers.ValidationError({'last_name': 'Last name is required.'})
+        return attrs
 
     def save(self, admin_user=None):
         try:
@@ -234,3 +265,4 @@ class StaffProvisioningSerializer(serializers.Serializer):
             detail = getattr(exc, 'message_dict', None) or exc.messages
             raise serializers.ValidationError(detail) from exc
         return staff, temp_password
+

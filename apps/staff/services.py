@@ -2,6 +2,7 @@ import datetime
 from django.db import transaction
 from django.contrib.auth import get_user_model
 from django.utils.crypto import get_random_string
+from django.core.exceptions import ValidationError
 from apps.accounts.models import Role
 from .models import Staff, StaffEmployment, Department, Designation
 
@@ -39,42 +40,74 @@ def generate_staff_identifier():
 @transaction.atomic
 def provision_staff_account(validated_data, admin_user=None):
     """
-    Atomic operation to provision a staff account:
-    1. Generates unique staff identifier (stored in User.login_id).
-    2. Creates User account with STAFF role and temporary password.
-    3. Creates Staff profile linked to User.
-    4. Creates initial employment record if department and designation are provided.
+    Atomically creates a Staff profile and STAFF role.
+
+    When `existing_user` is supplied, the existing identity is reused.
+    Its login_id is preserved; one is generated only when the account has none.
     """
     validated_data = dict(validated_data)
     employment_data = validated_data.pop('employment', None)
-    
-    # 1. Generate atomic staff ID
-    staff_id = generate_staff_identifier()
-    
-    # 2. Generate secure temporary password
-    temp_password = get_random_string(length=12)
-    
-    # 3. Create User account
-    user = User.objects.create_user(
-        login_id=staff_id,
-        email=validated_data.get('email'),
-        password=temp_password,
-        first_name=validated_data['first_name'],
-        last_name=validated_data['last_name'],
-        is_active=True,
-        is_verified=True if validated_data.get('email') else False
+    existing_user = validated_data.pop('existing_user', None)
+
+    if existing_user is not None:
+        user = User.objects.select_for_update().get(pk=existing_user.pk)
+        if not user.is_active:
+            raise ValidationError({'existing_user_id': 'The selected account is inactive.'})
+        if hasattr(user, 'staff_profile'):
+            raise ValidationError({
+                'existing_user_id': 'This account already has a Staff profile. Restore its STAFF role through role management instead.'
+            })
+
+        updates = []
+        if not user.login_id:
+            user.login_id = generate_staff_identifier()
+            updates.append('login_id')
+
+        email = validated_data.get('email')
+        if email:
+            if user.email and user.email.casefold() != email.casefold():
+                raise ValidationError({'email': 'The supplied email does not match the existing account.'})
+            if not user.email:
+                user.email = email
+                updates.append('email')
+
+        first_name = validated_data.get('first_name') or user.first_name
+        last_name = validated_data.get('last_name') or user.last_name
+        if not first_name or not last_name:
+            raise ValidationError('First name and last name are required to create a Staff profile.')
+        if user.first_name != first_name:
+            user.first_name = first_name
+            updates.append('first_name')
+        if user.last_name != last_name:
+            user.last_name = last_name
+            updates.append('last_name')
+        if updates:
+            user.save(update_fields=list(dict.fromkeys(updates + ['updated_at'])))
+        temp_password = None
+    else:
+        staff_id = generate_staff_identifier()
+        temp_password = get_random_string(length=12)
+        user = User.objects.create_user(
+            login_id=staff_id,
+            email=validated_data.get('email'),
+            password=temp_password,
+            first_name=validated_data['first_name'],
+            last_name=validated_data['last_name'],
+            is_active=True,
+            is_verified=True if validated_data.get('email') else False
+        )
+
+    staff_role, _ = Role.objects.get_or_create(
+        name=Role.RoleChoices.STAFF,
+        defaults={'description': 'Staff member with access to the staff portal.'},
     )
-    
-    # 4. Assign STAFF role
-    staff_role = Role.objects.get(name=Role.RoleChoices.STAFF)
     user.roles.add(staff_role)
-    
-    # 5. Create Staff Profile
+
     staff = Staff.objects.create(
         user=user,
-        first_name=validated_data['first_name'],
+        first_name=validated_data.get('first_name') or user.first_name,
         middle_name=validated_data.get('middle_name', ''),
-        last_name=validated_data['last_name'],
+        last_name=validated_data.get('last_name') or user.last_name,
         date_of_birth=validated_data.get('date_of_birth'),
         gender=validated_data['gender'],
         nationality=validated_data.get('nationality', 'Nigerian'),
@@ -88,12 +121,11 @@ def provision_staff_account(validated_data, admin_user=None):
         bio=validated_data.get('bio', ''),
         administrative_notes=validated_data.get('administrative_notes', '')
     )
-    
-    if 'passport_photograph' in validated_data and validated_data['passport_photograph']:
+
+    if validated_data.get('passport_photograph'):
         staff.passport_photograph = validated_data['passport_photograph']
-        staff.save(update_fields=['passport_photograph'])
-        
-    # 6. Create Initial Employment Record if provided
+        staff.save(update_fields=['passport_photograph', 'updated_at'])
+
     if employment_data:
         department_value = employment_data.get('department')
         designation_value = employment_data.get('designation')
@@ -105,7 +137,6 @@ def provision_staff_account(validated_data, admin_user=None):
             designation_value if isinstance(designation_value, Designation)
             else Designation.objects.get(pk=designation_value)
         )
-
         employment = StaffEmployment(
             staff=staff,
             department=department,
@@ -117,5 +148,6 @@ def provision_staff_account(validated_data, admin_user=None):
         )
         employment.full_clean()
         employment.save()
-        
+
     return staff, temp_password
+
