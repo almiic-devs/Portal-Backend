@@ -180,7 +180,12 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
             "subject_id": str(cs.subject_id),
             "subject_name": cs.subject.name,
             "subject_code": cs.subject.code,
-            "is_compulsory": getattr(cs, 'is_compulsory', getattr(cs.subject, 'is_compulsory', True)),
+            "is_compulsory": cs.is_compulsory,
+            "required_for_tracks": cs.required_for_tracks or [],
+            "available_tracks": cs.available_tracks or [],
+            "choice_group": cs.choice_group,
+            "choice_group_min_select": cs.choice_group_min_select,
+            "choice_group_max_select": cs.choice_group_max_select,
         })
 
     subjects_qs = Subject.objects.all()

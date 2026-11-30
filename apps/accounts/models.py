@@ -66,6 +66,10 @@ class User(AbstractUser, TimeStampedUUIDModel):
         default=True,
         help_text="Designates whether this user has verified their email address."
     )
+    must_change_password = models.BooleanField(
+        default=False,
+        help_text='Require the user to replace an initial or administrator-reset password before accessing the rest of the portal.'
+    )
     
     # Roles M2M through UserRole
     roles = models.ManyToManyField(

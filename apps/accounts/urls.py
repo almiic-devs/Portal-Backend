@@ -7,7 +7,8 @@ from .views import (
     LoginView,
     LogoutView,
     UserProfileView,
-    ChangePasswordView
+    ChangePasswordView,
+    AdminSetPasswordView,
 )
 
 app_name = 'accounts'
@@ -24,5 +25,6 @@ urlpatterns = [
     path('users/', UserDirectoryListView.as_view(), name='user_directory'),
     path('users/<uuid:pk>/roles/', UserRoleManagementView.as_view(), name='user_role_management'),
     path('users/<uuid:pk>/roles/<str:role_name>/', UserRoleRemovalView.as_view(), name='user_role_removal'),
+    path('users/<uuid:pk>/password/', AdminSetPasswordView.as_view(), name='admin_set_user_password'),
     path('users/<uuid:pk>/', UserDirectoryDetailView.as_view(), name='user_directory_detail'),
 ]

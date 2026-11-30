@@ -81,7 +81,9 @@ class ParentAPITests(APITestCase):
         parent_data = response.data['data']['parent']
         parent = User.objects.get(pk=parent_data['id'])
         self.assertTrue(parent.roles.filter(name='PARENT').exists())
-        self.assertTrue(parent.check_password(response.data['data']['temporary_password']))
+        self.assertEqual(response.data['data']['temporary_password'], parent.email)
+        self.assertTrue(parent.check_password(parent.email))
+        self.assertTrue(parent.must_change_password)
         self.assertEqual(parent.wards.count(), 1)
         self.assertEqual(parent_data['wards_count'], 1)
         self.assertEqual(parent_data['wards'][0]['admission_number'], 'STU-PARENT-TEST-001')

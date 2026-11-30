@@ -128,6 +128,21 @@ class TeacherAssignmentValidationTests(TestCase):
         self.assertEqual(assignment.class_obj, self.class_one)
         self.assertEqual(assignment.subject, self.subject)
 
+    def test_assignment_read_payload_includes_relation_ids_for_staff_score_entry(self):
+        serializer = TeacherAssignmentSerializer(data=self.assignment_payload())
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        assignment = serializer.save()
+
+        payload = TeacherAssignmentSerializer(assignment).data
+
+        self.assertEqual(payload['academic_session'], str(self.session.id))
+        self.assertEqual(payload['class_obj'], str(self.class_one.id))
+        self.assertEqual(payload['subject'], str(self.subject.id))
+        self.assertIsNone(payload['class_arm'])
+        self.assertEqual(payload['academic_session_details']['id'], str(self.session.id))
+        self.assertEqual(payload['class_details']['id'], str(self.class_one.id))
+        self.assertEqual(payload['subject_details']['id'], str(self.subject.id))
+
     def test_duplicate_active_assignment_for_same_staff_and_scope_is_rejected(self):
         first = TeacherAssignmentSerializer(data=self.assignment_payload())
         self.assertTrue(first.is_valid(), first.errors)
@@ -221,8 +236,11 @@ class StaffProvisioningValidationTests(TestCase):
         })
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
-        staff, _temporary_password = serializer.save()
+        staff, temporary_password = serializer.save()
         employment = StaffEmployment.objects.get(staff=staff)
+        self.assertEqual(temporary_password, staff.user.login_id)
+        self.assertTrue(staff.user.check_password(staff.user.login_id))
+        self.assertTrue(staff.user.must_change_password)
 
         self.assertEqual(employment.department, self.department)
         self.assertEqual(employment.designation, self.designation)

@@ -97,85 +97,369 @@ def build_report_card_payload(summary: StudentTermSummary) -> dict:
 
 def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     """
-    Generates a clean downloadable PDF report card.
-    Uses reportlab if installed; otherwise falls back to a formatted plain-text/HTML stream.
+    Generate a paginated, printable report card using ReportLab Platypus.
+
+    The PDF includes school/student details, academic context, term summary,
+    subject grades and assessment-component breakdowns. ReportLab is listed in
+    the backend requirements; an invalid text file is never returned as PDF.
     """
-    admission_no = report_data['student_info']['admission_number']
-    term_label = report_data['academic_context']['term'].replace(' ', '_')
-    filename = f"ReportCard_{admission_no}_{term_label}.pdf"
+    import re
+    from xml.sax.saxutils import escape
 
     try:
+        from reportlab.lib import colors
+        from reportlab.lib.enums import TA_CENTER, TA_LEFT
         from reportlab.lib.pagesizes import A4
-        from reportlab.pdfgen import canvas
-
-        buffer = io.BytesIO()
-        p = canvas.Canvas(buffer, pagesize=A4)
-        width, height = A4
-
-        # Header
-        p.setFont("Helvetica-Bold", 16)
-        p.drawCentredString(width / 2, height - 50, report_data['school_info']['school_name'])
-        p.setFont("Helvetica", 11)
-        p.drawCentredString(
-            width / 2,
-            height - 70,
-            f"STUDENT TERM REPORT CARD — {report_data['academic_context']['session']} ({report_data['academic_context']['term']})"
+        from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (
+            SimpleDocTemplate,
+            Paragraph,
+            Spacer,
+            Table,
+            TableStyle,
+            KeepTogether,
         )
+    except ImportError as exc:
+        raise RuntimeError(
+            "ReportLab is required for report-card PDF generation. Install the backend requirements."
+        ) from exc
 
-        # Student Metadata
-        y = height - 110
-        p.setFont("Helvetica-Bold", 10)
-        p.drawString(40, y, f"Name: {report_data['student_info']['full_name']}")
-        p.drawString(350, y, f"Admission No: {admission_no}")
-        y -= 18
-        p.drawString(40, y, f"Class: {report_data['academic_context']['class']} {report_data['academic_context']['class_arm'] or ''}")
-        perf = report_data['performance_summary']
-        p.drawString(350, y, f"Average: {perf['average_score']}% | GPA: {perf['gpa']}")
+    student_info = report_data['student_info']
+    academic_context = report_data['academic_context']
+    performance = report_data['performance_summary']
+    school_info = report_data['school_info']
+    remarks = report_data['remarks_and_approval']
 
-        # Table Header
-        y -= 30
-        p.setFont("Helvetica-Bold", 9)
-        p.drawString(40, y, "Subject")
-        p.drawString(220, y, "CA")
-        p.drawString(270, y, "Exam")
-        p.drawString(320, y, "Total")
-        p.drawString(370, y, "Grade")
-        p.drawString(420, y, "Remark")
-        p.line(40, y - 4, width - 40, y - 4)
+    def safe(value, fallback="—"):
+        if value is None or str(value).strip() == "":
+            return fallback
+        return escape(str(value)).replace("\n", "<br/>")
 
-        # Subject Rows
-        p.setFont("Helvetica", 9)
-        y -= 20
-        for subj in report_data['subjects']:
-            if y < 100:
-                p.showPage()
-                y = height - 60
-            p.drawString(40, y, subj['subject_name'][:30])
-            p.drawString(220, y, subj['ca_total'])
-            p.drawString(270, y, subj['exam_score'])
-            p.drawString(320, y, subj['total_score'])
-            p.drawString(370, y, str(subj['grade'] or '-'))
-            p.drawString(420, y, str(subj['remark'] or '-'))
-            y -= 16
+    def paragraph(value, style):
+        return Paragraph(safe(value), style)
 
-        # Remarks Footer
-        y -= 20
-        p.line(40, y, width - 40, y)
-        y -= 18
-        p.setFont("Helvetica-Oblique", 9)
-        p.drawString(40, y, f"Teacher's Remark: {report_data['remarks_and_approval']['teacher_remarks']}")
-        y -= 16
-        p.drawString(40, y, f"Principal's Remark: {report_data['remarks_and_approval']['principal_remarks']}")
+    admission_no = re.sub(r"[^A-Za-z0-9_-]", "_", str(student_info.get("admission_number", "student")))
+    term_label = re.sub(r"[^A-Za-z0-9_-]", "_", str(academic_context.get("term", "term")).replace(" ", "_"))
+    filename = f"MIIC_ReportCard_{admission_no}_{term_label}.pdf"
 
-        p.showPage()
-        p.save()
-        buffer.seek(0)
-        response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
-        response['Content-Disposition'] = f'attachment; filename="{filename}"'
-        return response
-    except ImportError:
-        # Fallback if reportlab is not yet installed in virtualenv
-        content = f"REPORT CARD: {report_data['student_info']['full_name']} ({admission_no})\n"
-        response = HttpResponse(content, content_type='application/pdf')
-        response['Content-Disposition'] = f'attachment; filename="{filename}"'
-        return response
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        rightMargin=16 * mm,
+        leftMargin=16 * mm,
+        topMargin=17 * mm,
+        bottomMargin=17 * mm,
+        title=f"Report Card - {student_info.get('full_name', admission_no)}",
+        author=school_info.get("school_name", "MIIC"),
+    )
+
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name="MIICSchool",
+        parent=styles["Title"],
+        fontName="Helvetica-Bold",
+        fontSize=17,
+        leading=21,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#123B5D"),
+        spaceAfter=3,
+    ))
+    styles.add(ParagraphStyle(
+        name="MIICSubtitle",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.5,
+        leading=12,
+        alignment=TA_CENTER,
+        textColor=colors.HexColor("#526477"),
+    ))
+    styles.add(ParagraphStyle(
+        name="MIICSection",
+        parent=styles["Heading2"],
+        fontName="Helvetica-Bold",
+        fontSize=10,
+        leading=13,
+        textColor=colors.HexColor("#123B5D"),
+        spaceBefore=9,
+        spaceAfter=5,
+    ))
+    styles.add(ParagraphStyle(
+        name="MIICBody",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=8,
+        leading=11,
+        textColor=colors.HexColor("#25364A"),
+    ))
+    styles.add(ParagraphStyle(
+        name="MIICSmall",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=7,
+        leading=9,
+        textColor=colors.HexColor("#526477"),
+    ))
+    styles.add(ParagraphStyle(
+        name="MIICTable",
+        parent=styles["BodyText"],
+        fontName="Helvetica",
+        fontSize=7,
+        leading=9,
+        textColor=colors.HexColor("#25364A"),
+    ))
+    styles.add(ParagraphStyle(
+        name="MIICTableHeader",
+        parent=styles["BodyText"],
+        fontName="Helvetica-Bold",
+        fontSize=7,
+        leading=9,
+        textColor=colors.white,
+    ))
+
+    story = [
+        Paragraph(safe(school_info.get("school_name"), "Al-MIIC"), styles["MIICSchool"]),
+    ]
+    motto = school_info.get("school_motto")
+    address = school_info.get("school_address")
+    if motto:
+        story.append(Paragraph(safe(motto), styles["MIICSubtitle"]))
+    if address:
+        story.append(Paragraph(safe(address), styles["MIICSmall"]))
+    story.extend([
+        Spacer(1, 5 * mm),
+        Paragraph(
+            f"STUDENT TERM REPORT CARD · {safe(academic_context.get('session'))} · "
+            f"{safe(academic_context.get('term'))}",
+            ParagraphStyle(
+                "MIICReportHeading",
+                parent=styles["Heading1"],
+                fontName="Helvetica-Bold",
+                fontSize=11,
+                leading=14,
+                alignment=TA_CENTER,
+                textColor=colors.HexColor("#E76E43"),
+                spaceAfter=8,
+            ),
+        ),
+    ])
+
+    student_rows = [
+        [
+            paragraph("Student", styles["MIICSmall"]),
+            paragraph(student_info.get("full_name"), styles["MIICBody"]),
+            paragraph("Admission No.", styles["MIICSmall"]),
+            paragraph(student_info.get("admission_number"), styles["MIICBody"]),
+        ],
+        [
+            paragraph("Class", styles["MIICSmall"]),
+            paragraph(
+                f"{academic_context.get('class', '')} {academic_context.get('class_arm') or ''}".strip(),
+                styles["MIICBody"],
+            ),
+            paragraph("Gender", styles["MIICSmall"]),
+            paragraph(student_info.get("gender"), styles["MIICBody"]),
+        ],
+        [
+            paragraph("Session", styles["MIICSmall"]),
+            paragraph(academic_context.get("session"), styles["MIICBody"]),
+            paragraph("Term", styles["MIICSmall"]),
+            paragraph(academic_context.get("term"), styles["MIICBody"]),
+        ],
+    ]
+    student_table = Table(student_rows, colWidths=[22*mm, 66*mm, 25*mm, 57*mm])
+    student_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#EEF5FA")),
+        ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#EEF5FA")),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#D8E2EA")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D8E2EA")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.extend([
+        Paragraph("STUDENT INFORMATION", styles["MIICSection"]),
+        student_table,
+        Paragraph("TERM PERFORMANCE SUMMARY", styles["MIICSection"]),
+    ])
+
+    summary_cells = [
+        ("Subjects offered", performance.get("subjects_offered", 0)),
+        ("Subjects passed", performance.get("subjects_passed", 0)),
+        ("Total score", performance.get("total_score", "0")),
+        ("Average", f"{performance.get('average_score', '0')}%"),
+        ("GPA", performance.get("gpa", "0")),
+        ("Class position", (
+            f"{performance.get('class_position')}/{performance.get('total_students_in_class')}"
+            if performance.get("class_position") else "—"
+        )),
+    ]
+    summary_rows = [
+        [paragraph(label, styles["MIICSmall"]) for label, _ in summary_cells],
+        [paragraph(value, styles["MIICBody"]) for _, value in summary_cells],
+    ]
+    summary_table = Table(summary_rows, colWidths=[29.67*mm] * 6)
+    summary_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#EEF5FA")),
+        ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F8FAFC")),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#D8E2EA")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D8E2EA")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.extend([summary_table, Paragraph("SUBJECT PERFORMANCE", styles["MIICSection"])])
+
+    subject_header = [
+        paragraph("Subject", styles["MIICTableHeader"]),
+        paragraph("CA", styles["MIICTableHeader"]),
+        paragraph("Exam", styles["MIICTableHeader"]),
+        paragraph("Total", styles["MIICTableHeader"]),
+        paragraph("Grade", styles["MIICTableHeader"]),
+        paragraph("Remark", styles["MIICTableHeader"]),
+    ]
+    subject_rows = [subject_header]
+    for subject in report_data.get("subjects", []):
+        subject_rows.append([
+            paragraph(subject.get("subject_name"), styles["MIICTable"]),
+            paragraph(subject.get("ca_total"), styles["MIICTable"]),
+            paragraph(subject.get("exam_score"), styles["MIICTable"]),
+            paragraph(subject.get("total_score"), styles["MIICTable"]),
+            paragraph(subject.get("grade"), styles["MIICTable"]),
+            paragraph(subject.get("remark"), styles["MIICTable"]),
+        ])
+    subject_table = Table(
+        subject_rows,
+        colWidths=[50*mm, 18*mm, 18*mm, 18*mm, 14*mm, 60*mm],
+        repeatRows=1,
+        hAlign="LEFT",
+    )
+    subject_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#123B5D")),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
+            colors.white, colors.HexColor("#F7FAFC")
+        ]),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#D8E2EA")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D8E2EA")),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (1, 1), (4, -1), "RIGHT"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+    ]))
+    story.append(subject_table)
+
+    component_rows = []
+    for subject in report_data.get("subjects", []):
+        for component in subject.get("components", []):
+            state = (
+                "Absent" if component.get("is_absent")
+                else "Exempted" if component.get("is_exempted")
+                else "Recorded"
+            )
+            component_rows.append([
+                paragraph(subject.get("subject_name"), styles["MIICTable"]),
+                paragraph(component.get("component_name") or component.get("component_code"), styles["MIICTable"]),
+                paragraph(component.get("raw_score"), styles["MIICTable"]),
+                paragraph(component.get("max_score"), styles["MIICTable"]),
+                paragraph(component.get("weighted_score"), styles["MIICTable"]),
+                paragraph(state, styles["MIICTable"]),
+            ])
+
+    if component_rows:
+        story.append(Paragraph("ASSESSMENT COMPONENT BREAKDOWN", styles["MIICSection"]))
+        component_table = Table(
+            [[
+                paragraph("Subject", styles["MIICTableHeader"]),
+                paragraph("Component", styles["MIICTableHeader"]),
+                paragraph("Raw", styles["MIICTableHeader"]),
+                paragraph("Maximum", styles["MIICTableHeader"]),
+                paragraph("Weighted", styles["MIICTableHeader"]),
+                paragraph("Status", styles["MIICTableHeader"]),
+            ]] + component_rows,
+            colWidths=[36*mm, 44*mm, 18*mm, 22*mm, 24*mm, 34*mm],
+            repeatRows=1,
+        )
+        component_table.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#177EAE")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [
+                colors.white, colors.HexColor("#F7FAFC")
+            ]),
+            ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#D8E2EA")),
+            ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D8E2EA")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ]))
+        story.append(component_table)
+
+    story.append(Paragraph("TEACHER AND PRINCIPAL REMARKS", styles["MIICSection"]))
+    remarks_rows = [
+        [
+            paragraph("Teacher's remarks", styles["MIICSmall"]),
+            paragraph(remarks.get("teacher_remarks") or "No remarks recorded.", styles["MIICBody"]),
+        ],
+        [
+            paragraph("Principal's remarks", styles["MIICSmall"]),
+            paragraph(remarks.get("principal_remarks") or "No remarks recorded.", styles["MIICBody"]),
+        ],
+    ]
+    remarks_table = Table(remarks_rows, colWidths=[38*mm, 140*mm])
+    remarks_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#EEF5FA")),
+        ("BOX", (0, 0), (-1, -1), 0.5, colors.HexColor("#D8E2EA")),
+        ("INNERGRID", (0, 0), (-1, -1), 0.35, colors.HexColor("#D8E2EA")),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+        ("TOPPADDING", (0, 0), (-1, -1), 7),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+    ]))
+    story.extend([
+        remarks_table,
+        Spacer(1, 7 * mm),
+        Paragraph(
+            f"Result status: <b>{safe(remarks.get('status'))}</b> &nbsp;&nbsp; "
+            f"Publication date: <b>{safe(remarks.get('published_at'))}</b>",
+            styles["MIICSmall"],
+        ),
+        Spacer(1, 12 * mm),
+        Table(
+            [[
+                Paragraph("____________________________<br/>Class Teacher", styles["MIICSmall"]),
+                Paragraph("____________________________<br/>Principal", styles["MIICSmall"]),
+                Paragraph("____________________________<br/>Parent / Guardian", styles["MIICSmall"]),
+            ]],
+            colWidths=[59.3*mm] * 3,
+            style=TableStyle([
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+            ]),
+        ),
+    ])
+
+    def draw_page(canvas, document):
+        canvas.saveState()
+        canvas.setStrokeColor(colors.HexColor("#D8E2EA"))
+        canvas.setLineWidth(0.5)
+        canvas.line(16 * mm, 12 * mm, A4[0] - 16 * mm, 12 * mm)
+        canvas.setFont("Helvetica", 7)
+        canvas.setFillColor(colors.HexColor("#718096"))
+        canvas.drawString(16 * mm, 8 * mm, "Al-MIIC School Management Information System")
+        canvas.drawRightString(A4[0] - 16 * mm, 8 * mm, f"Page {document.page}")
+        canvas.restoreState()
+
+    doc.build(story, onFirstPage=draw_page, onLaterPages=draw_page)
+    buffer.seek(0)
+    response = HttpResponse(buffer.getvalue(), content_type="application/pdf")
+    response["Content-Disposition"] = f'attachment; filename="{filename}"'
+    response["X-Content-Type-Options"] = "nosniff"
+    return response
+

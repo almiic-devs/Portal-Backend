@@ -120,8 +120,19 @@ class ClassSubjectSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ClassSubject
-        fields = ['id', 'class_obj', 'subject', 'subject_name', 'subject_code', 'subject_category', 'is_compulsory', 'display_order', 'is_active', 'created_at', 'updated_at']
+        fields = ['id', 'class_obj', 'subject', 'subject_name', 'subject_code', 'subject_category', 'is_compulsory', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'available_tracks', 'required_for_tracks', 'display_order', 'is_active', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        instance = self.instance or ClassSubject()
+        for field, value in attrs.items():
+            setattr(instance, field, value)
+        try:
+            instance.full_clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+        return attrs
 
 
 class ClassSerializer(serializers.ModelSerializer):
@@ -131,8 +142,19 @@ class ClassSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Class
-        fields = ['id', 'name', 'code', 'education_level', 'education_level_display', 'description', 'display_order', 'is_active', 'arms', 'class_subjects', 'created_at', 'updated_at']
+        fields = ['id', 'name', 'code', 'education_level', 'education_level_display', 'description', 'display_order', 'minimum_subject_count', 'minimum_subjects_by_track', 'is_active', 'arms', 'class_subjects', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        instance = self.instance or Class()
+        for field, value in attrs.items():
+            setattr(instance, field, value)
+        try:
+            instance.full_clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+        return attrs
 
 
 class SubjectSerializer(serializers.ModelSerializer):

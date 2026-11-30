@@ -126,6 +126,12 @@ class StudentEnrollment(TimeStampedUUIDModel):
         PROMOTION = 'PROMOTION', 'Promotion'
         TRANSFER = 'TRANSFER', 'Transfer'
 
+    class AcademicTrack(models.TextChoices):
+        SCIENCE = 'SCIENCE', 'Science'
+        ARTS = 'ARTS', 'Arts'
+        COMMERCIAL = 'COMMERCIAL', 'Commercial'
+        GENERAL = 'GENERAL', 'General / Not specified'
+
     student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='enrollments')
     academic_session = models.ForeignKey(AcademicSession, on_delete=models.CASCADE, related_name='session_enrollments')
     academic_term = models.ForeignKey(AcademicTerm, on_delete=models.SET_NULL, null=True, blank=True, related_name='term_enrollments')
@@ -135,7 +141,20 @@ class StudentEnrollment(TimeStampedUUIDModel):
     enrollment_date = models.DateField()
     status = models.CharField(max_length=20, choices=EnrollmentStatus.choices, default=EnrollmentStatus.ENROLLED)
     enrollment_type = models.CharField(max_length=30, choices=EnrollmentType.choices, default=EnrollmentType.NEW_ADMISSION)
+    academic_track = models.CharField(
+        max_length=20, choices=AcademicTrack.choices, default=AcademicTrack.GENERAL,
+        help_text='Student academic track for track-specific subject availability and requirements.'
+    )
     remarks = models.TextField(blank=True, null=True)
+    subjects_submitted = models.BooleanField(
+        default=False,
+        help_text='Whether the student or linked parent has submitted the subject registration for administrator review.'
+    )
+    subjects_submitted_at = models.DateTimeField(null=True, blank=True)
+    subjects_confirmed = models.BooleanField(
+        default=False,
+        help_text='Whether an administrator has confirmed this enrollment’s subject combination for the academic session.'
+    )
 
     class Meta:
         verbose_name = 'Student Enrollment'
@@ -179,13 +198,92 @@ class StudentEnrollment(TimeStampedUUIDModel):
                 and self.status in [self.EnrollmentStatus.ENROLLED, self.EnrollmentStatus.REPEATING]
             ):
                 ClassArm.objects.select_for_update().get(pk=self.class_arm_id)
+            created = self._state.adding
             self.full_clean()
             super().save(*args, **kwargs)
+            if created:
+                # Automatically register subjects that are compulsory for this
+                # student's academic track. Optional subjects remain self-service.
+                class_subjects = list(self.class_obj.class_subjects.filter(
+                    is_active=True, subject__is_active=True
+                ).select_related('subject'))
+                applicable_links = [
+                    link for link in class_subjects
+                    if link.is_available_for_track(self.academic_track)
+                ]
+                required_links = [
+                    link for link in applicable_links
+                    if link.is_required_for_track(self.academic_track)
+                ]
+                StudentEnrollmentSubject.objects.bulk_create(
+                    [
+                        StudentEnrollmentSubject(
+                            student_enrollment=self,
+                            class_subject=link,
+                        )
+                        for link in required_links
+                    ],
+                    ignore_conflicts=True,
+                )
+                minimum_count = self.class_obj.get_minimum_subject_count(self.academic_track)
+                optional_count = len([link for link in applicable_links if not link.is_required_for_track(self.academic_track)])
+                has_required_choice = any(
+                    link.choice_group and link.choice_group_min_select > 0
+                    for link in applicable_links
+                )
+                needs_student_selection = optional_count > 0 or has_required_choice or len(required_links) < minimum_count
+                if not needs_student_selection:
+                    submitted_at = timezone.now()
+                    type(self).objects.filter(pk=self.pk).update(
+                        subjects_confirmed=True,
+                        subjects_submitted=True,
+                        subjects_submitted_at=submitted_at,
+                    )
+                    self.subjects_confirmed = True
+                    self.subjects_submitted = True
+                    self.subjects_submitted_at = submitted_at
 
     def __str__(self) -> str:
         arm_name = f" - {self.class_arm.name}" if self.class_arm else ""
         return f"{self.student} | {self.class_obj.name}{arm_name} ({self.academic_session.name})"
 
+
+class StudentEnrollmentSubject(TimeStampedUUIDModel):
+    """A subject selected by a student for one academic-session enrollment."""
+    student_enrollment = models.ForeignKey(
+        StudentEnrollment, on_delete=models.CASCADE, related_name='subject_registrations'
+    )
+    class_subject = models.ForeignKey(
+        'academics.ClassSubject', on_delete=models.PROTECT, related_name='student_registrations'
+    )
+
+    class Meta:
+        verbose_name = 'Student Enrollment Subject'
+        verbose_name_plural = 'Student Enrollment Subjects'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['student_enrollment', 'class_subject'],
+                name='unique_enrollment_class_subject',
+            )
+        ]
+        ordering = ['class_subject__display_order', 'class_subject__subject__name']
+
+    def clean(self):
+        super().clean()
+        if self.student_enrollment_id and self.class_subject_id:
+            if self.class_subject.class_obj_id != self.student_enrollment.class_obj_id:
+                raise ValidationError({
+                    'class_subject': 'The selected subject is not assigned to the student’s enrolled class.'
+                })
+            if not self.class_subject.is_active or not self.class_subject.subject.is_active:
+                raise ValidationError({'class_subject': 'Only active class subjects can be registered.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self) -> str:
+        return f"{self.student_enrollment} -> {self.class_subject.subject.name}"
 
 
 class StudentDocument(TimeStampedUUIDModel):

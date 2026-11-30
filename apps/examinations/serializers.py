@@ -37,6 +37,13 @@ class ExaminationSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else Examination()
         for attr, value in attrs.items():
+            # Many-to-many fields cannot be assigned directly to a model
+            # instance before it has been saved. ModelSerializer.create/update
+            # applies these values with the related manager's .set() after
+            # saving the Examination instance.
+            model_field = Examination._meta.get_field(attr)
+            if model_field.many_to_many:
+                continue
             setattr(instance, attr, value)
         _validate_model_clean(instance)
         return attrs
@@ -150,9 +157,29 @@ class StudentScoreSerializer(serializers.ModelSerializer):
                 'assessment_component': 'Assessment component is restricted to a different class.'
             })
 
-        if (not subject.is_active and self.instance is None) or not enrollment.class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
+        if (not subject.is_active and self.instance is None) or not enrollment.class_obj.class_subjects.filter(subject=subject, subject__is_active=True, is_active=True).exists():
             raise serializers.ValidationError({
                 'subject': 'The selected subject is not active for the student\'s class.'
+            })
+        if not enrollment.subjects_confirmed or not enrollment.subject_registrations.filter(
+            class_subject__subject=subject,
+            class_subject__is_active=True,
+            class_subject__subject__is_active=True,
+        ).exists():
+            raise serializers.ValidationError({
+                'subject': 'The student is not confirmed as offering this subject in the current academic-session enrollment.'
+            })
+
+        if instance.score is not None:
+            maximum_allowed = instance.max_score_snapshot or component.maximum_score
+            if instance.score > maximum_allowed:
+                raise serializers.ValidationError({
+                    'score': f'Entered score cannot exceed the maximum score ({maximum_allowed}).'
+                })
+
+        if self.instance is None and not component.is_active:
+            raise serializers.ValidationError({
+                'assessment_component': 'Scores cannot be created for an inactive assessment component.'
             })
 
         if instance.examination_id:
@@ -304,3 +331,11 @@ class ResultWorkflowAuditSerializer(serializers.ModelSerializer):
             'performed_by', 'performed_by_name', 'reason', 'created_at',
         ]
         read_only_fields = fields
+
+class ScoreSheetQuerySerializer(serializers.Serializer):
+    """Query parameters for the assignment-scoped score sheet endpoint."""
+    academic_term = serializers.UUIDField(required=True)
+    class_obj = serializers.UUIDField(required=True)
+    class_arm = serializers.UUIDField(required=False, allow_null=True)
+    subject = serializers.UUIDField(required=True)
+    assessment_component = serializers.UUIDField(required=True)

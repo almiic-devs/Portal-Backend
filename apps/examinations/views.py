@@ -6,6 +6,7 @@ from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.db.models import Q
+from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import (
     extend_schema,
     extend_schema_view,
@@ -15,7 +16,8 @@ from drf_spectacular.utils import (
 from drf_spectacular.types import OpenApiTypes
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
-from apps.students.models import StudentGuardian
+from apps.academics.models import AcademicTerm, Class, ClassArm, Subject
+from apps.students.models import StudentGuardian, StudentEnrollment
 from apps.staff.models import TeacherAssignment
 from .models import (
     Examination,
@@ -39,6 +41,7 @@ from .serializers import (
     StudentResultSerializer,
     StudentTermSummarySerializer,
     ResultWorkflowAuditSerializer,
+    ScoreSheetQuerySerializer,
 )
 from .schemas import (
     BulkScoreEntryResponseSerializer,
@@ -65,6 +68,9 @@ from .services import (
     submit_subject_scores,
     compute_class_term_results,
     transition_class_result_workflow,
+    verify_teacher_subject_authority,
+    get_applicable_components,
+    invalidate_results_after_score_change,
 )
 from .reports import build_report_card_payload, generate_report_card_pdf_response
 
@@ -230,27 +236,183 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
     ]
     ordering_fields = ['score', 'created_at']
 
-    def perform_create(self, serializer):
-        self._assert_score_context_editable(
-            serializer.validated_data['student_enrollment'],
-            serializer.validated_data['academic_term'],
-            serializer.validated_data['subject'],
+    @extend_schema(
+        tags=['Examinations - Score Entry'],
+        summary='Retrieve an assignment-scoped student score sheet',
+        description=(
+            'Returns the active enrolled/repeating students and their saved score for the selected '
+            'assessment component. Teachers must provide the exact class arm when their assignment '
+            'is arm-specific. The endpoint is scoped by the authenticated teaching assignment.'
+        ),
+        responses={200: OpenApiResponse(description='Score sheet and enrolled student rows.')},
+    )
+    @action(detail=False, methods=['get'], url_path='score-sheet')
+    def score_sheet(self, request):
+        query = ScoreSheetQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        data = query.validated_data
+
+        academic_term = get_object_or_404(
+            AcademicTerm.objects.select_related('session'),
+            pk=data['academic_term'],
         )
-        serializer.save(entered_by=self.request.user, last_modified_by=self.request.user)
+        class_obj = get_object_or_404(Class, pk=data['class_obj'])
+        subject = get_object_or_404(Subject, pk=data['subject'])
+        component = get_object_or_404(
+            AssessmentComponent.objects.select_related('academic_session', 'academic_term'),
+            pk=data['assessment_component'],
+        )
+        class_arm = (
+            get_object_or_404(ClassArm, pk=data['class_arm'])
+            if data.get('class_arm') else None
+        )
+
+        if class_arm and class_arm.class_obj_id != class_obj.id:
+            raise ValidationError({"class_arm": "The selected class arm does not belong to this class."})
+        if component.academic_term_id != academic_term.id:
+            raise ValidationError({"assessment_component": "Component does not belong to this term."})
+        if component.academic_session_id != academic_term.session_id:
+            raise ValidationError({"assessment_component": "Component does not belong to this academic session."})
+        if component.class_obj_id and component.class_obj_id != class_obj.id:
+            raise ValidationError({"assessment_component": "Component is restricted to a different class."})
+        if not component.is_active or not get_applicable_components(
+            academic_term.session, academic_term, class_obj
+        ).filter(pk=component.pk).exists():
+            raise ValidationError({"assessment_component": "Component is not active for this class and term."})
+        if not class_obj.class_subjects.filter(subject=subject, subject__is_active=True, is_active=True).exists():
+            raise ValidationError({"subject": "The selected subject is not active for this class."})
+
+        verify_teacher_subject_authority(
+            request.user, academic_term.session, class_obj, subject, class_arm
+        )
+
+        enrollment_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        enrollments = StudentEnrollment.objects.filter(
+            academic_session=academic_term.session,
+            class_obj=class_obj,
+            status__in=enrollment_statuses,
+        ).select_related('student__user', 'class_arm').order_by(
+            'student__last_name', 'student__first_name'
+        )
+        if class_arm:
+            enrollments = enrollments.filter(class_arm=class_arm)
+
+        unconfirmed_count = enrollments.filter(subjects_confirmed=False).count()
+        if unconfirmed_count:
+            raise ValidationError(
+                f"Subject combinations are not confirmed for {unconfirmed_count} active student(s). Ask an administrator to confirm student subject registrations before score entry."
+            )
+        enrollments = enrollments.filter(
+            subject_registrations__class_subject__subject=subject,
+            subject_registrations__class_subject__is_active=True,
+            subject_registrations__class_subject__subject__is_active=True,
+        ).distinct()
+        enrollment_rows = list(enrollments)
+        if not enrollment_rows:
+            raise ValidationError(
+                f"No active students are registered to offer {subject.name} in the selected class/arm."
+            )
+        existing_scores = StudentScore.objects.filter(
+            student_enrollment__in=enrollment_rows,
+            academic_term=academic_term,
+            subject=subject,
+            assessment_component=component,
+        ).select_related('assessment_component')
+        score_by_enrollment = {
+            score.student_enrollment_id: score for score in existing_scores
+        }
+
+        rows = []
+        for enrollment in enrollment_rows:
+            student = enrollment.student
+            score = score_by_enrollment.get(enrollment.id)
+            rows.append({
+                "student_enrollment": str(enrollment.id),
+                "student_id": str(student.id),
+                "admission_number": student.user.login_id,
+                "student_name": (
+                    f"{student.last_name}, {student.first_name} {student.middle_name or ''}"
+                ).strip(),
+                "class_arm_id": str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
+                "class_arm_name": enrollment.class_arm.name if enrollment.class_arm else None,
+                "score_id": str(score.id) if score else None,
+                "score": str(score.score) if score and score.score is not None else None,
+                "is_absent": score.is_absent if score else False,
+                "is_exempted": score.is_exempted if score else False,
+                "remarks": score.remarks or "" if score else "",
+                "status": score.status if score else None,
+                "submitted_at": score.submitted_at.isoformat() if score and score.submitted_at else None,
+            })
+
+        return Response({
+            "success": True,
+            "data": {
+                "academic_term": str(academic_term.id),
+                "session_name": academic_term.session.name,
+                "class_obj": str(class_obj.id),
+                "class_name": class_obj.name,
+                "class_arm": str(class_arm.id) if class_arm else None,
+                "class_arm_name": class_arm.name if class_arm else None,
+                "subject": str(subject.id),
+                "subject_name": subject.name,
+                "assessment_component": {
+                    "id": str(component.id),
+                    "name": component.name,
+                    "code": component.code,
+                    "category": component.category,
+                    "maximum_score": str(component.maximum_score),
+                    "weight_percentage": str(component.weight_percentage),
+                },
+                "rows": rows,
+            },
+        }, status=status.HTTP_200_OK)
+
+    def perform_create(self, serializer):
+        enrollment = serializer.validated_data['student_enrollment']
+        academic_term = serializer.validated_data['academic_term']
+        subject = serializer.validated_data['subject']
+        self._assert_score_context_editable(enrollment, academic_term, subject)
+        score = serializer.save(
+            entered_by=self.request.user,
+            last_modified_by=self.request.user,
+        )
+        invalidate_results_after_score_change(
+            score.student_enrollment, score.academic_term, self.request.user
+        )
 
     def perform_update(self, serializer):
         instance = serializer.instance
+        old_enrollment = instance.student_enrollment
+        old_term = instance.academic_term
+
         self._assert_score_context_editable(
-            instance.student_enrollment,
-            instance.academic_term,
-            instance.subject,
+            old_enrollment, old_term, instance.subject
         )
+        new_enrollment = serializer.validated_data.get(
+            'student_enrollment', old_enrollment
+        )
+        new_term = serializer.validated_data.get('academic_term', old_term)
+        new_subject = serializer.validated_data.get('subject', instance.subject)
         self._assert_score_context_editable(
-            serializer.validated_data.get('student_enrollment', instance.student_enrollment),
-            serializer.validated_data.get('academic_term', instance.academic_term),
-            serializer.validated_data.get('subject', instance.subject),
+            new_enrollment, new_term, new_subject
         )
-        serializer.save(last_modified_by=self.request.user)
+
+        score = serializer.save(last_modified_by=self.request.user)
+        invalidate_results_after_score_change(
+            old_enrollment, old_term, self.request.user
+        )
+        if (
+            new_enrollment.id != old_enrollment.id
+            or new_term.id != old_term.id
+            or new_enrollment.class_obj_id != old_enrollment.class_obj_id
+            or new_enrollment.academic_session_id != old_enrollment.academic_session_id
+        ):
+            invalidate_results_after_score_change(
+                score.student_enrollment, score.academic_term, self.request.user
+            )
 
     def perform_destroy(self, instance):
         self._assert_score_context_editable(
@@ -258,7 +420,12 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             instance.academic_term,
             instance.subject,
         )
+        enrollment = instance.student_enrollment
+        academic_term = instance.academic_term
         instance.delete()
+        invalidate_results_after_score_change(
+            enrollment, academic_term, self.request.user
+        )
 
     @staticmethod
     def _assert_score_context_editable(enrollment, academic_term, subject):
@@ -654,5 +821,5 @@ class ResultWorkflowAuditViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = ResultWorkflowAuditSerializer
     permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
     filter_backends = [DjangoFilterBackend, OrderingFilter]
-    filterset_fields = ['academic_session', 'academic_term', 'class_obj', 'subject', 'new_status']
+    filterset_fields = ['academic_session', 'academic_term', 'class_obj', 'class_arm', 'subject', 'new_status']
     ordering_fields = ['created_at']

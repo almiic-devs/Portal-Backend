@@ -39,9 +39,9 @@ class StudentEnrollmentSerializer(serializers.ModelSerializer):
             'id', 'student', 'academic_session', 'academic_session_details',
             'academic_term', 'class_obj', 'class_details', 'class_arm',
             'class_arm_details', 'enrollment_date', 'status', 'enrollment_type',
-            'remarks', 'created_at'
+            'remarks', 'academic_track', 'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed', 'created_at'
         ]
-        read_only_fields = ['id', 'student', 'academic_session', 'created_at']
+        read_only_fields = ['id', 'student', 'academic_session', 'academic_track', 'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed', 'created_at']
 
 
 class StudentDocumentSerializer(serializers.ModelSerializer):
@@ -110,6 +110,7 @@ class InitialEnrollmentInputSerializer(serializers.Serializer):
     class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=True)
     class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
     remarks = serializers.CharField(required=False, allow_blank=True)
+    academic_track = serializers.ChoiceField(choices=StudentEnrollment.AcademicTrack.choices, required=False, default=StudentEnrollment.AcademicTrack.GENERAL)
 
 
 class GuardianInputSerializer(serializers.Serializer):
@@ -249,6 +250,8 @@ class StudentProvisioningSerializer(serializers.Serializer):
 
 class StudentPromotionSerializer(serializers.Serializer):
     source_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), required=True)
+    source_class = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=False)
+    source_class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
     destination_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), required=True)
     student_ids = serializers.ListField(
         child=serializers.PrimaryKeyRelatedField(queryset=Student.objects.all()),
@@ -258,12 +261,26 @@ class StudentPromotionSerializer(serializers.Serializer):
     )
     destination_class = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=True)
     destination_class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
+    destination_arm_mapping = serializers.DictField(
+        child=serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True)),
+        required=False,
+    )
     remarks = serializers.CharField(required=False, allow_blank=True)
 
     def validate(self, attrs):
         if attrs['source_session'].id == attrs['destination_session'].id:
             raise serializers.ValidationError("Source and destination academic sessions cannot be the same.")
         destination_arm = attrs.get('destination_class_arm')
+        destination_arm_mapping = attrs.get('destination_arm_mapping') or {}
+        if destination_arm_mapping and destination_arm:
+            raise serializers.ValidationError({
+                'destination_class_arm': 'Use either one destination arm or a source-to-destination arm mapping, not both.'
+            })
+        for mapped_arm in destination_arm_mapping.values():
+            if mapped_arm.class_obj_id != attrs['destination_class'].id:
+                raise serializers.ValidationError({
+                    'destination_arm_mapping': 'Every mapped destination arm must belong to the selected destination class.'
+                })
         if destination_arm and destination_arm.class_obj_id != attrs['destination_class'].id:
             raise serializers.ValidationError({
                 'destination_class_arm': 'The selected class arm does not belong to the destination class.'
@@ -304,6 +321,16 @@ class StudentPromotionSerializer(serializers.Serializer):
                     'destination_class_arm': 'The selected destination class arm does not have enough remaining capacity for this promotion.'
                 })
 
+        already_promoted_ids = set(StudentEnrollment.objects.filter(
+            student_id__in=student_ids,
+            academic_session=attrs['destination_session'],
+        ).values_list('student_id', flat=True))
+        if already_promoted_ids:
+            raise serializers.ValidationError({
+                'student_ids': 'These students already have an enrollment record in the destination session: '
+                + ', '.join(str(value) for value in already_promoted_ids)
+            })
+
         enrolled_ids = set(StudentEnrollment.objects.filter(
             student_id__in=student_ids,
             academic_session=attrs['source_session'],
@@ -317,6 +344,71 @@ class StudentPromotionSerializer(serializers.Serializer):
             raise serializers.ValidationError({
                 'student_ids': f'These students do not have an active enrollment in the source session: {", ".join(missing_ids)}'
             })
+        source_class = attrs.get('source_class')
+        source_class_arm = attrs.get('source_class_arm')
+        if source_class_arm and source_class and source_class_arm.class_obj_id != source_class.id:
+            raise serializers.ValidationError({'source_class_arm': 'The source arm does not belong to the selected source class.'})
+        if source_class_arm and not source_class:
+            raise serializers.ValidationError({'source_class': 'Select a source class when filtering by source arm.'})
+        if source_class:
+            scoped = StudentEnrollment.objects.filter(
+                student_id__in=student_ids,
+                academic_session=attrs['source_session'],
+                class_obj=source_class,
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
+            )
+            if source_class_arm:
+                scoped = scoped.filter(class_arm=source_class_arm)
+            scoped_ids = set(scoped.values_list('student_id', flat=True))
+            outside_scope = [str(value) for value in student_ids if value not in scoped_ids]
+            if outside_scope:
+                raise serializers.ValidationError({
+                    'student_ids': 'Some selected students do not belong to the selected source class/arm: '
+                    + ', '.join(outside_scope)
+                })
+        if destination_arm_mapping:
+            source_enrollments = StudentEnrollment.objects.filter(
+                student_id__in=student_ids,
+                academic_session=attrs['source_session'],
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
+            ).values('student_id', 'class_arm_id')
+            mapped_counts = {}
+            for source_enrollment in source_enrollments:
+                source_key = str(source_enrollment['class_arm_id']) if source_enrollment['class_arm_id'] else '__NO_ARM__'
+                if source_key not in destination_arm_mapping:
+                    raise serializers.ValidationError({
+                        'destination_arm_mapping': f'Provide a destination arm for source arm {source_key}.'
+                    })
+                target_arm = destination_arm_mapping[source_key]
+                mapped_counts[target_arm.id] = mapped_counts.get(target_arm.id, 0) + 1
+            unused_keys = set(destination_arm_mapping) - {
+                str(row['class_arm_id']) if row['class_arm_id'] else '__NO_ARM__'
+                for row in source_enrollments
+            }
+            if unused_keys:
+                raise serializers.ValidationError({
+                    'destination_arm_mapping': 'Remove mappings that do not correspond to a source arm in the selected student group.'
+                })
+            for target_arm_id, group_count in mapped_counts.items():
+                target_arm = next(arm for arm in destination_arm_mapping.values() if arm.id == target_arm_id)
+                existing_count = StudentEnrollment.objects.filter(
+                    academic_session=attrs['destination_session'],
+                    class_arm=target_arm,
+                    status__in=[
+                        StudentEnrollment.EnrollmentStatus.ENROLLED,
+                        StudentEnrollment.EnrollmentStatus.REPEATING,
+                    ],
+                ).count()
+                if existing_count + group_count > target_arm.capacity:
+                    raise serializers.ValidationError({
+                        'destination_arm_mapping': f'Destination arm {target_arm.name} does not have enough remaining capacity.'
+                    })
         return attrs
 
     def save(self, admin_user=None):
@@ -340,7 +432,7 @@ class StudentGuardianManagementSerializer(serializers.ModelSerializer):
             'is_emergency_contact', 'can_collect_student',
             'receives_notifications', 'created_at'
         ]
-        read_only_fields = ['id', 'created_at']
+        read_only_fields = ['id', 'created_at', 'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed']
         validators = []
 
     def validate_guardian_id(self, value):
@@ -362,6 +454,8 @@ class StudentGuardianManagementSerializer(serializers.ModelSerializer):
 
 class StudentEnrollmentManagementSerializer(serializers.ModelSerializer):
     student = serializers.PrimaryKeyRelatedField(queryset=Student.objects.all())
+    student_name = serializers.SerializerMethodField()
+    student_login_id = serializers.ReadOnlyField(source='student.user.login_id')
     academic_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all())
     academic_term = serializers.PrimaryKeyRelatedField(queryset=AcademicTerm.objects.all(), required=False, allow_null=True)
     class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True))
@@ -373,13 +467,17 @@ class StudentEnrollmentManagementSerializer(serializers.ModelSerializer):
     class Meta:
         model = StudentEnrollment
         fields = [
-            'id', 'student', 'academic_session', 'academic_session_details',
+            'id', 'student', 'student_name', 'student_login_id', 'academic_session', 'academic_session_details',
             'academic_term', 'class_obj', 'class_details', 'class_arm',
             'class_arm_details', 'enrollment_date', 'status',
-            'enrollment_type', 'remarks', 'created_at'
+            'enrollment_type', 'academic_track', 'remarks', 'subjects_submitted',
+            'subjects_submitted_at', 'subjects_confirmed', 'created_at'
         ]
-        read_only_fields = ['id', 'created_at']
+        read_only_fields = ['id', 'student_name', 'student_login_id', 'created_at', 'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed']
         validators = []
+
+    def get_student_name(self, obj):
+        return str(obj.student)
 
     def validate(self, attrs):
         instance = self.instance or StudentEnrollment()
@@ -409,3 +507,14 @@ class StudentEnrollmentManagementSerializer(serializers.ModelSerializer):
         if duplicate.exists():
             raise serializers.ValidationError({'academic_session': 'This student already has an enrollment for the selected academic session.'})
         return attrs
+
+
+class EnrollmentSubjectSelectionSerializer(serializers.Serializer):
+    subject_ids = serializers.ListField(
+        child=serializers.UUIDField(), allow_empty=False, required=True
+    )
+
+    def validate_subject_ids(self, value):
+        if len(value) != len(set(value)):
+            raise serializers.ValidationError('A subject can only be selected once.')
+        return value

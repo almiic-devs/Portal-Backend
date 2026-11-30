@@ -1,10 +1,9 @@
 import datetime
 from django.db import transaction
 from django.contrib.auth import get_user_model
-from django.utils.crypto import get_random_string
 from django.core.exceptions import ValidationError
 from apps.accounts.models import Role
-from .models import Staff, StaffEmployment, Department, Designation
+from .models import Staff, StaffEmployment, Department, Designation, StaffQualification, StaffDocument
 
 User = get_user_model()
 
@@ -47,6 +46,8 @@ def provision_staff_account(validated_data, admin_user=None):
     """
     validated_data = dict(validated_data)
     employment_data = validated_data.pop('employment', None)
+    qualifications_data = validated_data.pop('qualifications', [])
+    documents_data = validated_data.pop('documents', [])
     existing_user = validated_data.pop('existing_user', None)
 
     if existing_user is not None:
@@ -86,7 +87,7 @@ def provision_staff_account(validated_data, admin_user=None):
         temp_password = None
     else:
         staff_id = generate_staff_identifier()
-        temp_password = get_random_string(length=12)
+        temp_password = staff_id
         user = User.objects.create_user(
             login_id=staff_id,
             email=validated_data.get('email'),
@@ -94,7 +95,8 @@ def provision_staff_account(validated_data, admin_user=None):
             first_name=validated_data['first_name'],
             last_name=validated_data['last_name'],
             is_active=True,
-            is_verified=True if validated_data.get('email') else False
+            is_verified=True if validated_data.get('email') else False,
+            must_change_password=True,
         )
 
     staff_role, _ = Role.objects.get_or_create(
@@ -129,14 +131,8 @@ def provision_staff_account(validated_data, admin_user=None):
     if employment_data:
         department_value = employment_data.get('department')
         designation_value = employment_data.get('designation')
-        department = (
-            department_value if isinstance(department_value, Department)
-            else Department.objects.get(pk=department_value)
-        )
-        designation = (
-            designation_value if isinstance(designation_value, Designation)
-            else Designation.objects.get(pk=designation_value)
-        )
+        department = department_value if isinstance(department_value, Department) else Department.objects.get(pk=department_value)
+        designation = designation_value if isinstance(designation_value, Designation) else Designation.objects.get(pk=designation_value)
         employment = StaffEmployment(
             staff=staff,
             department=department,
@@ -148,6 +144,16 @@ def provision_staff_account(validated_data, admin_user=None):
         )
         employment.full_clean()
         employment.save()
+
+    for qualification_data in qualifications_data:
+        qualification = StaffQualification(staff=staff, **qualification_data)
+        qualification.full_clean()
+        qualification.save()
+
+    for document_data in documents_data:
+        document = StaffDocument(staff=staff, uploaded_by=admin_user, **document_data)
+        document.full_clean()
+        document.save()
 
     return staff, temp_password
 
