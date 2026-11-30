@@ -47,11 +47,10 @@ class DesignationSerializer(serializers.ModelSerializer):
 
 
 class StaffEmploymentSerializer(serializers.ModelSerializer):
-    staff = serializers.PrimaryKeyRelatedField(queryset=Staff.objects.all(), required=True)
     department_details = DepartmentSerializer(source='department', read_only=True)
     designation_details = DesignationSerializer(source='designation', read_only=True)
-    department = serializers.PrimaryKeyRelatedField(queryset=Department.objects.all(), write_only=True)
-    designation = serializers.PrimaryKeyRelatedField(queryset=Designation.objects.all(), write_only=True)
+    department = serializers.UUIDField(write_only=True)
+    designation = serializers.UUIDField(write_only=True)
     status_display = serializers.CharField(source='get_status_display', read_only=True)
 
     class Meta:
@@ -62,7 +61,7 @@ class StaffEmploymentSerializer(serializers.ModelSerializer):
             'start_date', 'end_date', 'status', 'status_display',
             'remarks', 'created_at'
         ]
-        read_only_fields = ['id', 'created_at']
+        read_only_fields = ['id', 'staff', 'created_at']
 
 
 class TeacherAssignmentSerializer(serializers.ModelSerializer):
@@ -72,7 +71,6 @@ class TeacherAssignmentSerializer(serializers.ModelSerializer):
     class_arm_details = ClassArmSerializer(source='class_arm', read_only=True)
     subject_details = SubjectSerializer(source='subject', read_only=True)
     staff_name = serializers.ReadOnlyField(source='staff.__str__')
-    staff_login_id = serializers.CharField(source='staff.user.login_id', read_only=True)
 
     academic_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all())
     class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True))
@@ -82,7 +80,7 @@ class TeacherAssignmentSerializer(serializers.ModelSerializer):
     class Meta:
         model = TeacherAssignment
         fields = [
-            'id', 'staff', 'staff_name', 'staff_login_id', 'academic_session', 'academic_session_details',
+            'id', 'staff', 'staff_name', 'academic_session', 'academic_session_details',
             'class_obj', 'class_details', 'class_arm', 'class_arm_details',
             'subject', 'subject_details', 'assignment_type', 'is_class_teacher',
             'is_active', 'remarks', 'created_at'
@@ -109,8 +107,6 @@ class TeacherAssignmentSerializer(serializers.ModelSerializer):
 
 
 class StaffQualificationSerializer(serializers.ModelSerializer):
-    staff = serializers.PrimaryKeyRelatedField(queryset=Staff.objects.all(), required=True)
-
     class Meta:
         model = StaffQualification
         fields = [
@@ -118,17 +114,16 @@ class StaffQualificationSerializer(serializers.ModelSerializer):
             'field_of_study', 'qualification_level', 'start_year',
             'completion_year', 'certificate_document', 'created_at'
         ]
-        read_only_fields = ['id', 'created_at']
+        read_only_fields = ['id', 'staff', 'created_at']
 
 
 class StaffDocumentSerializer(serializers.ModelSerializer):
-    staff = serializers.PrimaryKeyRelatedField(queryset=Staff.objects.all(), required=True)
     uploaded_by_name = serializers.ReadOnlyField(source='uploaded_by.get_full_name')
 
     class Meta:
         model = StaffDocument
         fields = ['id', 'staff', 'document_type', 'file', 'description', 'uploaded_by', 'uploaded_by_name', 'created_at']
-        read_only_fields = ['id', 'uploaded_by', 'created_at']
+        read_only_fields = ['id', 'staff', 'uploaded_by', 'created_at']
 
     def validate_file(self, value):
         max_size = 5 * 1024 * 1024  # 5MB limit
@@ -172,34 +167,8 @@ class InitialEmploymentInputSerializer(serializers.Serializer):
     department = serializers.PrimaryKeyRelatedField(queryset=Department.objects.filter(is_active=True), required=True)
     designation = serializers.PrimaryKeyRelatedField(queryset=Designation.objects.filter(is_active=True), required=True)
     employment_type = serializers.ChoiceField(choices=StaffEmployment.EmploymentType.choices, default=StaffEmployment.EmploymentType.FULL_TIME, required=False)
-    start_date = serializers.DateField(required=True)
+    start_date = serializers.DateField(required=False)
     remarks = serializers.CharField(required=False, allow_blank=True)
-
-
-class InitialQualificationInputSerializer(serializers.Serializer):
-    qualification_name = serializers.CharField(max_length=255)
-    institution = serializers.CharField(max_length=255)
-    field_of_study = serializers.CharField(max_length=255, required=False, allow_blank=True)
-    qualification_level = serializers.CharField(max_length=100)
-    start_year = serializers.IntegerField(required=False, allow_null=True, min_value=1900, max_value=2100)
-    completion_year = serializers.IntegerField(min_value=1900, max_value=2100)
-    certificate_document = serializers.FileField(required=False, allow_null=True)
-
-    def validate_certificate_document(self, value):
-        if value and value.size > 5 * 1024 * 1024:
-            raise serializers.ValidationError('Certificate file size cannot exceed 5MB.')
-        return value
-
-
-class InitialDocumentInputSerializer(serializers.Serializer):
-    document_type = serializers.ChoiceField(choices=StaffDocument.DocumentType.choices)
-    file = serializers.FileField()
-    description = serializers.CharField(max_length=255, required=False, allow_blank=True)
-
-    def validate_file(self, value):
-        if value.size > 5 * 1024 * 1024:
-            raise serializers.ValidationError('Document file size cannot exceed 5MB.')
-        return value
 
 
 class StaffProvisioningSerializer(serializers.Serializer):
@@ -230,41 +199,26 @@ class StaffProvisioningSerializer(serializers.Serializer):
     administrative_notes = serializers.CharField(required=False, allow_blank=True)
 
     employment = InitialEmploymentInputSerializer(required=False, allow_null=True)
-    qualifications = InitialQualificationInputSerializer(many=True, required=False)
-    documents = InitialDocumentInputSerializer(many=True, required=False)
 
     def to_internal_value(self, data):
-        # Convert multipart QueryDict/DataAndFiles input to a plain mapping before
-        # assigning decoded nested JSON. DRF treats nested serializers specially
-        # when the input is an HTML form mapping and looks for keys such as
-        # employment.department. The frontend intentionally sends employment as
-        # one JSON-encoded multipart field, so keep the decoded dict as a dict.
-        # data.get() also preserves UploadedFile values merged into request.data.
-        mutable = {key: data.get(key) for key in data}
-        for field_name, expected_type in (('employment', dict), ('qualifications', list), ('documents', list)):
-            raw_value = mutable.get(field_name)
-            if isinstance(raw_value, str):
-                if not raw_value.strip():
-                    parsed = None if field_name == 'employment' else []
-                else:
-                    try:
-                        parsed = json.loads(raw_value)
-                    except (TypeError, ValueError) as exc:
-                        raise serializers.ValidationError({
-                            field_name: f'Provide valid JSON for the {field_name} field.'
-                        }) from exc
-                if parsed is not None and not isinstance(parsed, expected_type):
+        raw_employment = data.get('employment') if hasattr(data, 'get') else None
+        if isinstance(raw_employment, str):
+            if not raw_employment.strip():
+                parsed_employment = None
+            else:
+                try:
+                    parsed_employment = json.loads(raw_employment)
+                except (TypeError, ValueError) as exc:
                     raise serializers.ValidationError({
-                        field_name: f'The {field_name} field must contain a {expected_type.__name__}.'
+                        'employment': 'Provide a valid JSON object for the employment field.'
+                    }) from exc
+                if parsed_employment is not None and not isinstance(parsed_employment, dict):
+                    raise serializers.ValidationError({
+                        'employment': 'The employment field must be a JSON object or null.'
                     })
-                if field_name in ('qualifications', 'documents') and parsed:
-                    parsed = [dict(item) for item in parsed]
-                    for index, item in enumerate(parsed):
-                        file_key = item.pop('file_key', None)
-                        if file_key:
-                            item['file' if field_name == 'documents' else 'certificate_document'] = mutable.get(file_key)
-                mutable[field_name] = parsed
-        return super().to_internal_value(mutable)
+            data = dict(data.items())
+            data['employment'] = parsed_employment
+        return super().to_internal_value(data)
 
     def validate_email(self, value):
         if not value:
@@ -302,10 +256,6 @@ class StaffProvisioningSerializer(serializers.Serializer):
             raise serializers.ValidationError({'first_name': 'First name is required.'})
         if not attrs.get('last_name'):
             raise serializers.ValidationError({'last_name': 'Last name is required.'})
-        if not attrs.get('employment'):
-            raise serializers.ValidationError({
-                'employment': 'Provide the initial employment details as a JSON object containing department, designation, employment type and start date.'
-            })
         return attrs
 
     def save(self, admin_user=None):

@@ -7,12 +7,12 @@ from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 from django.core.management import call_command
 from rest_framework.exceptions import ValidationError
-from rest_framework.test import APIRequestFactory, APIClient
+from rest_framework.test import APIRequestFactory
 
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
 from apps.staff.models import Staff, TeacherAssignment
-from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian
+from apps.students.models import Student, StudentEnrollment
 from apps.students.permissions import get_staff_authorized_student_queryset
 from .models import (
     Examination,
@@ -39,8 +39,8 @@ from .services import (
     verify_teacher_subject_authority,
     transition_class_result_workflow,
 )
-from apps.students.services import update_enrollment_subject_selection, submit_enrollment_subject_selection
 from .views import StudentResultViewSet, StudentScoreViewSet, StudentTermSummaryViewSet
+from .filters import StudentTermSummaryFilter
 
 
 class FakeRoleQuerySet:
@@ -534,14 +534,7 @@ class SubmitSubjectScoresTests(TestCase):
         self.component.weight_percentage = 100
         self.component.save(update_fields=['weight_percentage'])
         english = Subject.objects.create(name='English Language', code='ENG-LANG')
-        english_link = ClassSubject.objects.create(class_obj=self.class_obj, subject=english, is_active=True)
-        for enrollment in (self.score_a.student_enrollment, self.score_b.student_enrollment):
-            StudentEnrollmentSubject.objects.create(
-                student_enrollment=enrollment,
-                class_subject=english_link,
-            )
-            enrollment.subjects_confirmed = True
-            enrollment.save(update_fields=['subjects_confirmed', 'updated_at'])
+        ClassSubject.objects.create(class_obj=self.class_obj, subject=english, is_active=True)
 
         StudentScore.objects.filter(pk__in=[self.score_a.pk, self.score_b.pk]).update(
             status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
@@ -782,342 +775,79 @@ class ExaminationSeedSafetyTests(TestCase):
         self.assertEqual(custom_grade.remark, 'Outstanding')
 
 
-class StudentSpecificSubjectComputationTests(TestCase):
+class StudentTermSummarySessionNameFilterTests(TestCase):
     def setUp(self):
-        self.session = AcademicSession.objects.create(
-            name='2026/2027 SUBJECTS',
+        self.session_current = AcademicSession.objects.create(
+            name='2026/2027',
             start_date=date(2026, 9, 1),
             end_date=date(2027, 7, 31),
         )
-        self.term = AcademicTerm.objects.create(
-            session=self.session,
+        self.term_current = AcademicTerm.objects.create(
+            session=self.session_current,
             name=AcademicTerm.TermChoices.FIRST,
             start_date=date(2026, 9, 1),
             end_date=date(2026, 12, 20),
         )
+        self.session_previous = AcademicSession.objects.create(
+            name='2025/2026',
+            start_date=date(2025, 9, 1),
+            end_date=date(2026, 7, 31),
+        )
+        self.term_previous = AcademicTerm.objects.create(
+            session=self.session_previous,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2025, 9, 1),
+            end_date=date(2025, 12, 20),
+        )
         self.class_obj = Class.objects.create(
-            name='SSS 2 COMBINED',
-            code='SSS2-COMB',
-            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+            name='JSS 1',
+            code='JSS1',
+            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
         )
-        self.subjects = {
-            'english': Subject.objects.create(name='English Language', code='ENG-SUB'),
-            'mathematics': Subject.objects.create(name='Mathematics', code='MTH-SUB'),
-            'chemistry': Subject.objects.create(name='Chemistry', code='CHE-SUB'),
-            'physics': Subject.objects.create(name='Physics', code='PHY-SUB'),
-            'economics': Subject.objects.create(name='Economics', code='ECO-SUB'),
-            'marketing': Subject.objects.create(name='Marketing', code='MKT-SUB'),
-        }
-        self.links = {}
-        for key in ('english', 'mathematics'):
-            self.links[key] = ClassSubject.objects.create(
-                class_obj=self.class_obj, subject=self.subjects[key], is_compulsory=True
+        for index, (session, term) in enumerate((
+            (self.session_current, self.term_current),
+            (self.session_previous, self.term_previous),
+        ), start=1):
+            user = User.objects.create_user(
+                login_id=f'STD-SESSION-{index}',
+                email=f'student-session-{index}@example.invalid',
+                password='A-Strong-Test-Password-123',
             )
-        self.links['chemistry'] = ClassSubject.objects.create(
-            class_obj=self.class_obj, subject=self.subjects['chemistry'], is_compulsory=False,
-            required_for_tracks=['SCIENCE'],
-        )
-        self.links['physics'] = ClassSubject.objects.create(
-            class_obj=self.class_obj, subject=self.subjects['physics'], is_compulsory=False,
-            required_for_tracks=['SCIENCE'],
-        )
-        self.links['economics'] = ClassSubject.objects.create(
-            class_obj=self.class_obj, subject=self.subjects['economics'],
-            is_compulsory=False, choice_group='Business option',
-        )
-        self.links['marketing'] = ClassSubject.objects.create(
-            class_obj=self.class_obj, subject=self.subjects['marketing'],
-            is_compulsory=False, choice_group='Business option',
-        )
-        self.component = AssessmentComponent.objects.create(
-            academic_session=self.session,
-            academic_term=self.term,
-            class_obj=self.class_obj,
-            category=AssessmentCategory.EXAMINATION,
-            name='Final Examination',
-            code='FINAL',
-            maximum_score=100,
-            weight_percentage=100,
-        )
-        self.admin = User.objects.create_user(
-            login_id='ADM-SUBJECT-001',
-            email='admin-subjects@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
-        self.admin.roles.add(admin_role)
-
-    def create_enrollment(self, login_id, first_name, academic_track='GENERAL'):
-        user = User.objects.create_user(
-            login_id=login_id,
-            email=f'{login_id.lower()}@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        student = Student.objects.create(
-            user=user,
-            first_name=first_name,
-            last_name='Learner',
-            date_of_birth=date(2009, 1, 1),
-            gender='FEMALE',
-            admission_date=date(2026, 9, 1),
-        )
-        return StudentEnrollment.objects.create(
-            student=student,
-            academic_session=self.session,
-            class_obj=self.class_obj,
-            enrollment_date=date(2026, 9, 1),
-            academic_track=academic_track,
-        )
-
-    def register_subjects(self, enrollment, subject_keys):
-        update_enrollment_subject_selection(
-            enrollment,
-            [self.subjects[key].id for key in subject_keys],
-            admin_user=self.admin,
-        )
-
-    def create_submitted_scores(self, enrollment, subject_keys):
-        for key in subject_keys:
-            StudentScore.objects.create(
+            student = Student.objects.create(
+                user=user,
+                first_name=f'Test{index}',
+                last_name='Student',
+                date_of_birth=date(2010, 1, 1),
+                gender=Student.GenderChoices.FEMALE,
+                admission_date=date(2026, 9, 1),
+            )
+            enrollment = StudentEnrollment.objects.create(
+                student=student,
+                academic_session=session,
+                academic_term=term,
+                class_obj=self.class_obj,
+                enrollment_date=date(2026, 9, 1),
+            )
+            StudentTermSummary.objects.create(
                 student_enrollment=enrollment,
-                academic_term=self.term,
-                subject=self.subjects[key],
-                assessment_component=self.component,
-                score=80,
-                max_score_snapshot=100,
-                weight_snapshot=100,
-                status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
-                submitted_at=timezone.now(),
-                entered_by=self.admin,
-                last_modified_by=self.admin,
+                academic_term=term,
+                status=ResultWorkflowStatus.PUBLISHED,
             )
 
-    def test_elective_choice_group_rejects_multiple_selected_alternatives(self):
-        arts = self.create_enrollment('STU-ART-GROUP-001', 'Arts Group')
-        with self.assertRaises(ValidationError) as context:
-            self.register_subjects(
-                arts,
-                ['english', 'mathematics', 'economics', 'marketing'],
-            )
-        self.assertIn('at most one', str(context.exception).lower())
-
-    def test_independent_science_electives_can_be_selected_together(self):
-        science = self.create_enrollment('STU-SCI-INDEPENDENT-001', 'Science Independent', 'SCIENCE')
-        self.register_subjects(science, ['english', 'mathematics', 'chemistry', 'physics', 'economics'])
-        selected = set(science.subject_registrations.values_list('class_subject__subject_id', flat=True))
-        self.assertIn(self.subjects['chemistry'].id, selected)
-        self.assertIn(self.subjects['physics'].id, selected)
-
-    def test_track_specific_compulsory_subjects_are_not_required_for_other_tracks(self):
-        science = self.create_enrollment('STU-SCI-TRACK-001', 'Science Track', 'SCIENCE')
-        arts = self.create_enrollment('STU-ART-TRACK-001', 'Arts Track', 'ARTS')
-        science_ids = set(science.subject_registrations.values_list('class_subject__subject_id', flat=True))
-        arts_ids = set(arts.subject_registrations.values_list('class_subject__subject_id', flat=True))
-        self.assertIn(self.subjects['chemistry'].id, science_ids)
-        self.assertIn(self.subjects['physics'].id, science_ids)
-        self.assertNotIn(self.subjects['chemistry'].id, arts_ids)
-        self.assertNotIn(self.subjects['physics'].id, arts_ids)
-
-    def test_student_cannot_submit_fewer_than_track_minimum_subjects(self):
-        self.class_obj.minimum_subjects_by_track = {'ARTS': 4}
-        self.class_obj.save()
-        arts = self.create_enrollment('STU-ART-MIN-001', 'Arts Minimum', 'ARTS')
-        update_enrollment_subject_selection(
-            arts,
-            [self.subjects['english'].id, self.subjects['mathematics'].id, self.subjects['economics'].id],
-        )
-        with self.assertRaises(ValidationError) as context:
-            submit_enrollment_subject_selection(arts)
-        self.assertIn('at least 4 subjects', str(context.exception).lower())
-
-    def test_bulk_score_entry_rejects_a_subject_the_student_does_not_offer(self):
-        arts = self.create_enrollment('STU-ART-SCORE-001', 'Arts Score')
-        self.register_subjects(arts, ['english', 'mathematics', 'economics'])
-        with self.assertRaises(ValidationError) as context:
-            record_bulk_student_scores({
-                'academic_term': self.term.id,
-                'class_obj': self.class_obj.id,
-                'subject': self.subjects['chemistry'].id,
-                'assessment_component': self.component.id,
-                'scores': [{
-                    'student_enrollment': arts.id,
-                    'score': Decimal('75.00'),
-                    'is_absent': False,
-                    'is_exempted': False,
-                }],
-            }, self.admin)
-        self.assertIn('not registered', str(context.exception).lower())
-
-    @patch('apps.examinations.services.log_audit_event')
-    def test_computation_uses_each_students_registered_subjects(self, _log_audit_event):
-        arts = self.create_enrollment('STU-ART-001', 'Arts')
-        science = self.create_enrollment('STU-SCI-001', 'Science')
-
-        arts_subjects = ['english', 'mathematics', 'economics']
-        science_subjects = ['english', 'mathematics', 'chemistry', 'marketing']
-        self.register_subjects(arts, arts_subjects)
-        self.register_subjects(science, science_subjects)
-        self.create_submitted_scores(arts, arts_subjects)
-        self.create_submitted_scores(science, science_subjects)
-
-        summaries = compute_class_term_results(
-            academic_term_id=self.term.id,
-            class_id=self.class_obj.id,
-            user=self.admin,
-        )
-
-        self.assertEqual(len(summaries), 2)
-        self.assertFalse(StudentResult.objects.filter(
-            student_enrollment=arts,
-            academic_term=self.term,
-            subject=self.subjects['chemistry'],
-        ).exists())
-        self.assertTrue(StudentResult.objects.filter(
-            student_enrollment=science,
-            academic_term=self.term,
-            subject=self.subjects['chemistry'],
-            is_incomplete=False,
-        ).exists())
-        self.assertFalse(StudentResult.objects.filter(
-            student_enrollment=arts,
-            academic_term=self.term,
-            subject=self.subjects['marketing'],
-        ).exists())
-        self.assertTrue(StudentResult.objects.filter(
-            student_enrollment=science,
-            academic_term=self.term,
-            subject=self.subjects['marketing'],
-            is_incomplete=False,
-        ).exists())
+    def test_manual_session_name_filter_is_case_insensitive_and_exact(self):
+        filtered = StudentTermSummaryFilter(
+            data={'academic_session_name': '2026/2027'},
+            queryset=StudentTermSummary.objects.all(),
+        ).qs
+        self.assertEqual(filtered.count(), 1)
         self.assertEqual(
-            StudentTermSummary.objects.get(student_enrollment=arts, academic_term=self.term).subjects_offered,
-            3,
-        )
-        self.assertEqual(
-            StudentTermSummary.objects.get(student_enrollment=science, academic_term=self.term).subjects_offered,
-            4,
+            filtered.first().student_enrollment.academic_session.name,
+            '2026/2027',
         )
 
-        transition_class_result_workflow(
-            academic_term_id=self.term.id,
-            class_id=self.class_obj.id,
-            target_status=ResultWorkflowStatus.APPROVED,
-            user=self.admin,
-        )
-
-class StudentEnrollmentSelfServiceApiTests(TestCase):
-    def setUp(self):
-        self.session = AcademicSession.objects.create(
-            name='2026/2027 SELF SERVICE',
-            start_date=date(2026, 9, 1),
-            end_date=date(2027, 7, 31),
-        )
-        self.class_obj = Class.objects.create(
-            name='SSS 1 SELF SERVICE',
-            code='SSS1-SELF',
-            education_level=Class.EducationLevel.SENIOR_SECONDARY,
-            minimum_subject_count=2,
-        )
-        self.english = Subject.objects.create(name='English Self Service', code='ENG-SELF')
-        self.chemistry = Subject.objects.create(name='Chemistry Self Service', code='CHE-SELF')
-        self.physics = Subject.objects.create(name='Physics Self Service', code='PHY-SELF')
-        ClassSubject.objects.create(class_obj=self.class_obj, subject=self.english, is_compulsory=True)
-        ClassSubject.objects.create(class_obj=self.class_obj, subject=self.chemistry, is_compulsory=False)
-        ClassSubject.objects.create(class_obj=self.class_obj, subject=self.physics, is_compulsory=False)
-
-        self.student_user = User.objects.create_user(
-            login_id='STU-SELF-001', email='student-self@example.invalid', password='Strong-Test-Password-123!'
-        )
-        self.student_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STUDENT)
-        self.student_user.roles.add(self.student_role)
-        self.student = Student.objects.create(
-            user=self.student_user,
-            first_name='Self Service', last_name='Student',
-            date_of_birth=date(2009, 1, 1), gender='FEMALE', admission_date=date(2026, 9, 1),
-        )
-        self.enrollment = StudentEnrollment.objects.create(
-            student=self.student, academic_session=self.session, class_obj=self.class_obj,
-            enrollment_date=date(2026, 9, 1), academic_track='ARTS',
-        )
-
-        self.parent = User.objects.create_user(
-            email='parent-self@example.invalid', password='Strong-Test-Password-123!'
-        )
-        self.parent_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.PARENT)
-        self.parent.roles.add(self.parent_role)
-        StudentGuardian.objects.create(student=self.student, guardian=self.parent)
-
-        self.admin = User.objects.create_user(
-            login_id='ADM-SELF-001', password='Strong-Test-Password-123!'
-        )
-        self.admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
-        self.admin.roles.add(self.admin_role)
-        self.client = APIClient()
-        self.subjects_url = f'/api/v1/students/enrollments/{self.enrollment.id}/subjects/'
-
-    def test_student_can_save_and_submit_then_cannot_change_subjects(self):
-        self.client.force_authenticate(self.student_user)
-        response = self.client.get(self.subjects_url)
-        self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.data['academic_track'], 'ARTS')
-
-        response = self.client.put(
-            self.subjects_url,
-            {'subject_ids': [str(self.english.id), str(self.chemistry.id)]},
-            format='json',
-        )
-        self.assertEqual(response.status_code, 200, response.data)
-
-        response = self.client.post(f'{self.subjects_url}submit/', {}, format='json')
-        self.assertEqual(response.status_code, 200, response.data)
-        self.enrollment.refresh_from_db()
-        self.assertTrue(self.enrollment.subjects_submitted)
-        self.assertFalse(self.enrollment.subjects_confirmed)
-
-        response = self.client.put(
-            self.subjects_url,
-            {'subject_ids': [str(self.english.id), str(self.physics.id)]},
-            format='json',
-        )
-        self.assertEqual(response.status_code, 400)
-
-    def test_parent_can_access_linked_student_registration_but_not_another_student(self):
-        self.client.force_authenticate(self.parent)
-        response = self.client.get(self.subjects_url)
-        self.assertEqual(response.status_code, 200)
-
-        other_user = User.objects.create_user(login_id='STU-SELF-002', password='Strong-Test-Password-123!')
-        other_student = Student.objects.create(
-            user=other_user, first_name='Other', last_name='Student',
-            date_of_birth=date(2009, 1, 1), gender='MALE', admission_date=date(2026, 9, 1),
-        )
-        other_enrollment = StudentEnrollment.objects.create(
-            student=other_student, academic_session=self.session, class_obj=self.class_obj,
-            enrollment_date=date(2026, 9, 1), academic_track='ARTS',
-        )
-        response = self.client.get(f'/api/v1/students/enrollments/{other_enrollment.id}/subjects/')
-        self.assertEqual(response.status_code, 404)
-
-    def test_administrator_can_correct_and_confirm_a_submitted_registration(self):
-        self.client.force_authenticate(self.student_user)
-        self.client.put(
-            self.subjects_url,
-            {'subject_ids': [str(self.english.id), str(self.chemistry.id)]},
-            format='json',
-        )
-        self.client.post(f'{self.subjects_url}submit/', {}, format='json')
-
-        self.client.force_authenticate(self.admin)
-        response = self.client.put(
-            self.subjects_url,
-            {'subject_ids': [str(self.english.id), str(self.physics.id)]},
-            format='json',
-        )
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertFalse(response.data['subjects_confirmed'])
-
-        response = self.client.post(f'{self.subjects_url}confirm/', {}, format='json')
-        self.assertEqual(response.status_code, 200, response.data)
-        self.enrollment.refresh_from_db()
-        self.assertTrue(self.enrollment.subjects_confirmed)
-
+    def test_blank_session_name_does_not_filter_out_results(self):
+        filtered = StudentTermSummaryFilter(
+            data={'academic_session_name': ''},
+            queryset=StudentTermSummary.objects.all(),
+        ).qs
+        self.assertEqual(filtered.count(), 2)

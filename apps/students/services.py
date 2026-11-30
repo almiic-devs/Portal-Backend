@@ -1,7 +1,7 @@
 import datetime
 from django.db import transaction
 from django.contrib.auth import get_user_model
-from django.utils import timezone
+from django.utils.crypto import get_random_string
 from apps.accounts.models import Role
 from apps.academics.models import AcademicSession, SchoolSettings
 from .models import Student, StudentGuardian, StudentEnrollment
@@ -95,7 +95,7 @@ def provision_student_account(validated_data, admin_user=None):
         temp_password = None
     else:
         admission_number = generate_admission_number()
-        temp_password = admission_number
+        temp_password = get_random_string(length=12)
         user = User.objects.create_user(
             login_id=admission_number,
             email=validated_data.get('email'),
@@ -103,8 +103,7 @@ def provision_student_account(validated_data, admin_user=None):
             first_name=validated_data['first_name'],
             last_name=validated_data['last_name'],
             is_active=True,
-            is_verified=True if validated_data.get('email') else False,
-            must_change_password=True,
+            is_verified=True if validated_data.get('email') else False
         )
 
     student_role, _ = Role.objects.get_or_create(
@@ -198,7 +197,6 @@ def provision_student_account(validated_data, admin_user=None):
             enrollment_date=student.admission_date,
             status='ENROLLED',
             enrollment_type='NEW_ADMISSION',
-            academic_track=enrollment_data.get('academic_track', StudentEnrollment.AcademicTrack.GENERAL),
             remarks=enrollment_data.get('remarks', 'Initial admission enrollment.')
         )
         enrollment.full_clean()
@@ -209,436 +207,142 @@ def provision_student_account(validated_data, admin_user=None):
 
 @transaction.atomic
 def promote_students_service(validated_data, admin_user=None):
-    """Atomically promote a selected student group, optionally mapping source arms to destination arms."""
+    """
+    Atomically promotes a list of students from a source session to a destination session/class:
+    1. Validates source session, destination session, class, and optional arm.
+    2. Ensures students have an enrollment in the source session.
+    3. Prevents duplicate enrollments in the destination session.
+    4. Creates new StudentEnrollment records with type 'PROMOTION'.
+    5. Creates a StudentPromotionLog audit record.
+    """
     source_session_value = validated_data['source_session']
     destination_session_value = validated_data['destination_session']
+    student_values = validated_data['student_ids']
     destination_class_value = validated_data['destination_class']
-    source_session = source_session_value if isinstance(source_session_value, AcademicSession) else AcademicSession.objects.get(pk=source_session_value)
-    destination_session = destination_session_value if isinstance(destination_session_value, AcademicSession) else AcademicSession.objects.get(pk=destination_session_value)
-    destination_class = destination_class_value if isinstance(destination_class_value, Class) else Class.objects.get(pk=destination_class_value)
     destination_arm_value = validated_data.get('destination_class_arm')
-    destination_arm_mapping = validated_data.get('destination_arm_mapping') or {}
     remarks = validated_data.get('remarks', 'Promoted to new academic session.')
+
+    # 1. Fetch related objects
+    source_session = (
+        source_session_value if isinstance(source_session_value, AcademicSession)
+        else AcademicSession.objects.get(pk=source_session_value)
+    )
+    destination_session = (
+        destination_session_value if isinstance(destination_session_value, AcademicSession)
+        else AcademicSession.objects.get(pk=destination_session_value)
+    )
+    destination_class = (
+        destination_class_value if isinstance(destination_class_value, Class)
+        else Class.objects.get(pk=destination_class_value)
+    )
 
     if source_session.id == destination_session.id:
         raise ValidationError('Source and destination academic sessions cannot be the same.')
     if not destination_class.is_active:
         raise ValidationError('The destination class is inactive.')
 
-    student_values = validated_data['student_ids']
-    students = [
-        value if isinstance(value, Student) else Student.objects.get(pk=value)
-        for value in student_values
+    student_ids_for_request = [
+        student_value.pk if isinstance(student_value, Student) else student_value
+        for student_value in student_values
     ]
-    student_ids = [student.pk for student in students]
-    if len(student_ids) != len(set(student_ids)):
+    if len(student_ids_for_request) != len(set(student_ids_for_request)):
         raise ValidationError({'student_ids': 'A student can only be included once in a promotion request.'})
-    inactive = [student for student in students if student.status != Student.StatusChoices.ACTIVE]
-    if inactive:
-        raise ValidationError({'student_ids': f'Inactive students cannot be promoted: {", ".join(str(item) for item in inactive)}'})
-    existing_destination_ids = set(StudentEnrollment.objects.filter(
-        student_id__in=student_ids,
-        academic_session=destination_session,
-    ).values_list('student_id', flat=True))
-    if existing_destination_ids:
-        raise ValidationError({
-            'student_ids': 'These students already have an enrollment record in the destination session: '
-            + ', '.join(str(value) for value in existing_destination_ids)
-        })
-
-    active_statuses = [
-        StudentEnrollment.EnrollmentStatus.ENROLLED,
-        StudentEnrollment.EnrollmentStatus.REPEATING,
-    ]
-    source_enrollments = list(StudentEnrollment.objects.select_for_update().filter(
-        student_id__in=student_ids,
-        academic_session=source_session,
-        status__in=active_statuses,
-    ).select_related('class_arm', 'class_obj'))
-    source_by_student = {row.student_id: row for row in source_enrollments}
-    missing = [str(student_id) for student_id in student_ids if student_id not in source_by_student]
-    if missing:
-        raise ValidationError({'student_ids': f'Students without an active source-session enrollment: {", ".join(missing)}'})
-
-    if validated_data.get('source_class'):
-        source_class_value = validated_data['source_class']
-        source_class = source_class_value if isinstance(source_class_value, Class) else Class.objects.get(pk=source_class_value)
-        source_arm_value = validated_data.get('source_class_arm')
-        source_arm = source_arm_value if isinstance(source_arm_value, ClassArm) else (ClassArm.objects.get(pk=source_arm_value) if source_arm_value else None)
-        outside = [
-            str(student_id) for student_id, enrollment in source_by_student.items()
-            if enrollment.class_obj_id != source_class.id
-            or (source_arm and enrollment.class_arm_id != source_arm.id)
-        ]
-        if outside:
-            raise ValidationError({'student_ids': f'Students outside the selected source class/arm: {", ".join(outside)}'})
-
-    default_destination_arm = None
+    
+    destination_arm = None
     if destination_arm_value:
-        default_destination_arm = destination_arm_value if isinstance(destination_arm_value, ClassArm) else ClassArm.objects.select_for_update().get(pk=destination_arm_value)
-        if default_destination_arm.class_obj_id != destination_class.id or not default_destination_arm.is_active:
-            raise ValidationError('The destination class arm is invalid or inactive.')
+        destination_arm = (
+            ClassArm.objects.select_for_update().get(
+                pk=destination_arm_value.pk if isinstance(destination_arm_value, ClassArm) else destination_arm_value
+            )
+        )
+        if destination_arm.class_obj != destination_class:
+            raise ValidationError("The selected class arm does not belong to the destination class.")
+        if not destination_arm.is_active:
+            raise ValidationError('The destination class arm is inactive.')
 
-    destination_arms_by_source_key = {}
-    if destination_arm_mapping:
-        if default_destination_arm:
-            raise ValidationError('Use either a single destination arm or an arm mapping, not both.')
-        for source_key, target_value in destination_arm_mapping.items():
-            target_arm = target_value if isinstance(target_value, ClassArm) else ClassArm.objects.select_for_update().get(pk=target_value)
-            if target_arm.class_obj_id != destination_class.id or not target_arm.is_active:
-                raise ValidationError(f'Destination arm {target_arm} is not an active arm of the destination class.')
-            destination_arms_by_source_key[str(source_key)] = target_arm
-
-    destination_arm_for_student = {}
-    grouped_target_counts = {}
-    for student_id, source_enrollment in source_by_student.items():
-        if destination_arms_by_source_key:
-            source_key = str(source_enrollment.class_arm_id) if source_enrollment.class_arm_id else '__NO_ARM__'
-            target_arm = destination_arms_by_source_key.get(source_key)
-            if not target_arm:
-                raise ValidationError({'destination_arm_mapping': f'Missing destination arm mapping for source group {source_key}.'})
-        else:
-            target_arm = default_destination_arm
-        destination_arm_for_student[student_id] = target_arm
-        if target_arm:
-            grouped_target_counts[target_arm.id] = grouped_target_counts.get(target_arm.id, 0) + 1
-
-    for target_arm_id, group_count in grouped_target_counts.items():
-        target_arm = ClassArm.objects.select_for_update().get(pk=target_arm_id)
-        current_count = StudentEnrollment.objects.filter(
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        current_arm_count = StudentEnrollment.objects.filter(
             academic_session=destination_session,
-            class_arm=target_arm,
+            class_arm=destination_arm,
             status__in=active_statuses,
         ).count()
-        if current_count + group_count > target_arm.capacity:
+        already_in_destination_arm = StudentEnrollment.objects.filter(
+            academic_session=destination_session,
+            class_arm=destination_arm,
+            student_id__in=student_ids_for_request,
+            status__in=active_statuses,
+        ).count()
+        projected_count = current_arm_count + len(student_ids_for_request) - already_in_destination_arm
+        if projected_count > destination_arm.capacity:
+            raise ValidationError("The selected destination class arm does not have enough remaining capacity for this promotion.")
+
+    promoted_count = 0
+    today = datetime.date.today()
+
+    for student_value in student_values:
+        student = student_value if isinstance(student_value, Student) else Student.objects.get(pk=student_value)
+        if student.status != Student.StatusChoices.ACTIVE:
             raise ValidationError({
-                'destination_class_arm': f'Destination arm {target_arm.name} does not have enough remaining capacity.'
+                'student_ids': f'Student {student} is not active and cannot be promoted.'
             })
 
-    today = datetime.date.today()
-    for student in students:
-        source_enrollment = source_by_student[student.id]
-        target_arm = destination_arm_for_student[student.id]
+        # Verify student was enrolled in the source session
+        source_enrollment = StudentEnrollment.objects.filter(
+            student=student,
+            academic_session=source_session,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
+        ).first()
+
+        if not source_enrollment:
+            raise ValidationError(f"Student {student} does not have an active enrollment in the source session ({source_session.name}).")
+
+        # Mark source enrollment as completed
         source_enrollment.status = StudentEnrollment.EnrollmentStatus.COMPLETED
         source_enrollment.save(update_fields=['status'])
 
-        destination_enrollment, created = StudentEnrollment.objects.get_or_create(
+        # Check if already enrolled in destination session
+        dest_enrollment, created = StudentEnrollment.objects.get_or_create(
             student=student,
             academic_session=destination_session,
             defaults={
                 'academic_term': destination_session.terms.filter(name='FIRST').first() or destination_session.terms.first(),
                 'class_obj': destination_class,
-                'class_arm': target_arm,
+                'class_arm': destination_arm,
                 'enrollment_date': today,
                 'status': StudentEnrollment.EnrollmentStatus.ENROLLED,
                 'enrollment_type': StudentEnrollment.EnrollmentType.PROMOTION,
-                'academic_track': source_enrollment.academic_track,
-                'remarks': remarks,
-            },
+                'remarks': remarks
+            }
         )
+
         if not created:
-            destination_enrollment.class_obj = destination_class
-            destination_enrollment.class_arm = target_arm
-            destination_enrollment.status = StudentEnrollment.EnrollmentStatus.ENROLLED
-            destination_enrollment.enrollment_type = StudentEnrollment.EnrollmentType.PROMOTION
-            destination_enrollment.academic_track = source_enrollment.academic_track
-            destination_enrollment.remarks = remarks
-        destination_enrollment.full_clean()
-        destination_enrollment.save()
+            # Update existing destination enrollment if re-running or adjusting
+            dest_enrollment.class_obj = destination_class
+            dest_enrollment.class_arm = destination_arm
+            dest_enrollment.status = StudentEnrollment.EnrollmentStatus.ENROLLED
+            dest_enrollment.enrollment_type = StudentEnrollment.EnrollmentType.PROMOTION
+            dest_enrollment.remarks = remarks
 
-    log_remarks = remarks
-    if destination_arms_by_source_key:
-        mapping_labels = []
-        for source_key, target_arm in destination_arms_by_source_key.items():
-            source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
-            mapping_labels.append(f'{source_label} -> {target_arm.name}')
-        log_remarks = f'{remarks}\nArm mapping: {", ".join(mapping_labels)}'
+        dest_enrollment.full_clean()
+        dest_enrollment.save()
 
+        promoted_count += 1
+
+    # 2. Create promotion audit log
     log = StudentPromotionLog.objects.create(
         source_session=source_session,
         destination_session=destination_session,
         destination_class=destination_class,
-        destination_class_arm=default_destination_arm if not destination_arms_by_source_key else None,
-        promoted_students_count=len(students),
+        destination_class_arm=destination_arm,
+        promoted_students_count=promoted_count,
         promoted_by=admin_user,
-        remarks=log_remarks,
+        remarks=remarks
     )
-    return log, len(students)
 
-def validate_enrollment_subject_selection(enrollment, requested_ids, for_submission=False):
-    """Validate a selection against the student's academic track and class rules."""
-    from apps.academics.models import ClassSubject
-
-    track = enrollment.academic_track
-    active_links = list(
-        ClassSubject.objects.filter(
-            class_obj=enrollment.class_obj,
-            is_active=True,
-            subject__is_active=True,
-        ).select_related('subject').order_by('display_order', 'subject__name')
-    )
-    applicable_links = [link for link in active_links if link.is_available_for_track(track)]
-    if not applicable_links:
-        raise ValidationError('No active subjects are configured for this academic track.')
-
-    requested_ids = set(requested_ids)
-    applicable_by_subject = {link.subject_id: link for link in applicable_links}
-    # An inactive subject already on the student's registration may be retained
-    # for history, but it cannot be newly selected.
-    current_links = list(
-        enrollment.subject_registrations.select_related('class_subject__subject')
-    )
-    for row in current_links:
-        link = row.class_subject
-        if link.subject_id not in applicable_by_subject:
-            applicable_by_subject[link.subject_id] = link
-    unknown_ids = requested_ids - set(applicable_by_subject)
-    if unknown_ids:
-        raise ValidationError({
-            'subject_ids': 'One or more selected subjects are not available for this student’s academic track.'
-        })
-
-    required_links = [link for link in applicable_links if link.is_required_for_track(track)]
-    required_ids = {link.subject_id for link in required_links}
-    missing_required = required_ids - requested_ids
-    if missing_required:
-        missing_names = [link.subject.name for link in required_links if link.subject_id in missing_required]
-        raise ValidationError({
-            'subject_ids': f'These subjects are compulsory for the {track.title()} track: {", ".join(missing_names)}.'
-        })
-
-    groups = {}
-    for link in applicable_links:
-        if not link.choice_group:
-            continue
-        group = groups.setdefault(link.choice_group, {
-            'subject_ids': set(),
-            'minimum': link.choice_group_min_select,
-            'maximum': link.choice_group_max_select,
-            'links': [],
-        })
-        if group['minimum'] != link.choice_group_min_select or group['maximum'] != link.choice_group_max_select:
-            raise ValidationError({
-                'choice_group': f'Class configuration error: all subjects in “{link.choice_group}” must use the same minimum and maximum selections.'
-            })
-        group['subject_ids'].add(link.subject_id)
-        group['links'].append(link)
-
-    for group_name, group in groups.items():
-        selected_count = len(group['subject_ids'] & requested_ids)
-        if selected_count > group['maximum']:
-            if group['maximum'] == 1:
-                message = f'Select at most one subject from the “{group_name}” choice group; {selected_count} are currently selected.'
-            else:
-                message = f'Select no more than {group["maximum"]} subject(s) from “{group_name}”; {selected_count} are currently selected.'
-            raise ValidationError({'subject_ids': message})
-        if for_submission and selected_count < group['minimum']:
-            raise ValidationError({
-                'subject_ids': (
-                    f'Select at least {group["minimum"]} subject(s) from “{group_name}” before submitting.'
-                )
-            })
-        if group['minimum'] > len(group['subject_ids']):
-            raise ValidationError({
-                'choice_group': f'Class configuration error: “{group_name}” requires more choices than are available to the {track.title()} track.'
-            })
-
-    minimum_count = enrollment.class_obj.get_minimum_subject_count(track)
-    if minimum_count > len(applicable_links):
-        raise ValidationError({
-            'subject_ids': (
-                f'Class configuration error: the {track.title()} track requires at least {minimum_count} subjects, '
-                f'but only {len(applicable_links)} active subject(s) are available.'
-            )
-        })
-    if for_submission and len(requested_ids) < minimum_count:
-        raise ValidationError({
-            'subject_ids': (
-                f'This {track.title()} student must register at least {minimum_count} subjects. '
-                f'{len(requested_ids)} subject(s) are currently selected.'
-            )
-        })
-
-    return applicable_by_subject, requested_ids
-
-
-@transaction.atomic
-def update_enrollment_subject_selection(enrollment, subject_ids, admin_user=None, admin_override=False):
-    """Save a draft selection or an administrator's post-submission correction."""
-    admin_override = admin_override or admin_user is not None
-    from apps.examinations.models import (
-        ResultWorkflowStatus,
-        StudentResult,
-        StudentScore,
-        StudentTermSummary,
-    )
-    from .models import StudentEnrollmentSubject
-
-    active_statuses = [
-        StudentEnrollment.EnrollmentStatus.ENROLLED,
-        StudentEnrollment.EnrollmentStatus.REPEATING,
-    ]
-    if enrollment.status not in active_statuses:
-        raise ValidationError('Subjects can only be changed for an active or repeating enrollment.')
-    if enrollment.subjects_submitted and not admin_override:
-        raise ValidationError('This subject registration has already been submitted. Only an administrator can make changes now.')
-
-    selectable_by_subject, requested_ids = validate_enrollment_subject_selection(
-        enrollment, subject_ids, for_submission=admin_override
-    )
-    current_rows = list(enrollment.subject_registrations.select_related('class_subject__subject'))
-    current_by_subject = {row.class_subject.subject_id: row.class_subject for row in current_rows}
-
-    removed_ids = set(current_by_subject) - requested_ids
-    locked_statuses = [
-        ResultWorkflowStatus.APPROVED,
-        ResultWorkflowStatus.PUBLISHED,
-        ResultWorkflowStatus.LOCKED,
-    ]
-    if StudentTermSummary.objects.filter(
-        student_enrollment=enrollment, status__in=locked_statuses
-    ).exists() or StudentResult.objects.filter(
-        student_enrollment=enrollment, status__in=locked_statuses
-    ).exists():
-        raise ValidationError(
-            'This student has approved, published or locked results. Reopen the results before changing the subject combination.'
-        )
-
-    for subject_id in removed_ids:
-        if StudentScore.objects.filter(
-            student_enrollment=enrollment, subject_id=subject_id
-        ).exists() or StudentResult.objects.filter(
-            student_enrollment=enrollment, subject_id=subject_id
-        ).exists():
-            link = current_by_subject[subject_id]
-            raise ValidationError({
-                'subject_ids': (
-                    f'{link.subject.name} has score or result history and cannot be removed '
-                    'from this academic-session enrollment.'
-                )
-            })
-
-    changed = requested_ids != set(current_by_subject)
-    if changed:
-        enrollment.subject_registrations.filter(
-            class_subject__subject_id__in=removed_ids
-        ).delete()
-        StudentEnrollmentSubject.objects.bulk_create(
-            [
-                StudentEnrollmentSubject(
-                    student_enrollment=enrollment,
-                    class_subject=selectable_by_subject[subject_id],
-                )
-                for subject_id in requested_ids - set(current_by_subject)
-            ],
-            ignore_conflicts=True,
-        )
-
-        # Computed results are derived data. Preserve raw score history and
-        # force fresh computation after an administrator-approved correction.
-        StudentResult.objects.filter(
-            student_enrollment=enrollment,
-            academic_term__session=enrollment.academic_session,
-        ).delete()
-        StudentTermSummary.objects.filter(
-            student_enrollment=enrollment,
-            academic_term__session=enrollment.academic_session,
-        ).delete()
-
-    update_fields = ['updated_at']
-    if changed and admin_override:
-        if enrollment.subjects_submitted:
-            # Post-submission corrections require a fresh administrator confirmation.
-            enrollment.subjects_confirmed = False
-            update_fields.append('subjects_confirmed')
-        else:
-            # An administrator may complete and approve a draft registration directly.
-            enrollment.subjects_submitted = True
-            enrollment.subjects_submitted_at = timezone.now()
-            enrollment.subjects_confirmed = True
-            update_fields.extend(['subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed'])
-    elif changed and not admin_override:
-        enrollment.subjects_confirmed = False
-        update_fields.append('subjects_confirmed')
-    enrollment.save(update_fields=update_fields)
-
-    if changed and admin_user is not None:
-        from apps.audit.models import AuditAction, AuditCategory
-        from apps.audit.services import log_audit_event
-
-        selected_names = [selectable_by_subject[subject_id].subject.name for subject_id in requested_ids]
-        previous_names = [link.subject.name for link in current_by_subject.values()]
-        log_audit_event(
-            action=AuditAction.UPDATE,
-            category=AuditCategory.STUDENTS,
-            description=(
-                f"Updated the subject combination for {enrollment.student} "
-                f"in {enrollment.class_obj.name} ({enrollment.academic_session.name})."
-            ),
-            actor=admin_user,
-            affected_object=enrollment,
-            previous_values={'subjects': previous_names},
-            new_values={'subjects': selected_names},
-            metadata={
-                'enrollment_id': str(enrollment.id),
-                'student_id': str(enrollment.student_id),
-                'academic_session_id': str(enrollment.academic_session_id),
-                'class_id': str(enrollment.class_obj_id),
-                'academic_track': enrollment.academic_track,
-            },
-        )
-    return enrollment
-
-
-@transaction.atomic
-def submit_enrollment_subject_selection(enrollment, submitted_by=None):
-    """Validate and lock a student/parent-submitted subject selection."""
-    if enrollment.subjects_submitted:
-        raise ValidationError('This subject registration has already been submitted.')
-    if enrollment.status not in [
-        StudentEnrollment.EnrollmentStatus.ENROLLED,
-        StudentEnrollment.EnrollmentStatus.REPEATING,
-    ]:
-        raise ValidationError('Only active or repeating enrollments can submit subject registrations.')
-
-    selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
-    validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
-    enrollment.subjects_submitted = True
-    enrollment.subjects_submitted_at = timezone.now()
-    enrollment.subjects_confirmed = False
-    enrollment.save(update_fields=[
-        'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed', 'updated_at'
-    ])
-    return enrollment
-
-
-@transaction.atomic
-def confirm_enrollment_subject_selection(enrollment, admin_user=None):
-    """Administrator confirmation after reviewing a submitted combination."""
-    selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
-    validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
-    if not enrollment.subjects_submitted:
-        enrollment.subjects_submitted = True
-        enrollment.subjects_submitted_at = timezone.now()
-    enrollment.subjects_confirmed = True
-    enrollment.save(update_fields=[
-        'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed', 'updated_at'
-    ])
-
-    if admin_user is not None:
-        from apps.audit.models import AuditAction, AuditCategory
-        from apps.audit.services import log_audit_event
-        log_audit_event(
-            action=AuditAction.UPDATE,
-            category=AuditCategory.STUDENTS,
-            description=f"Confirmed the subject registration for {enrollment.student} in {enrollment.academic_session.name}.",
-            actor=admin_user,
-            affected_object=enrollment,
-            metadata={
-                'enrollment_id': str(enrollment.id),
-                'student_id': str(enrollment.student_id),
-                'academic_track': enrollment.academic_track,
-            },
-        )
-    return enrollment
-
+    return log, promoted_count

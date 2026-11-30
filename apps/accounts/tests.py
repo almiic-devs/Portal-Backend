@@ -167,7 +167,6 @@ class ChangePasswordPolicyTests(TestCase):
         serializer.save()
         self.user.refresh_from_db()
         self.assertTrue(self.user.check_password(new_password))
-        self.assertFalse(self.user.must_change_password)
         outstanding_tokens = OutstandingToken.objects.filter(user=self.user)
         self.assertEqual(outstanding_tokens.count(), 1)
         self.assertEqual(BlacklistedToken.objects.filter(token__in=outstanding_tokens).count(), 1)
@@ -238,26 +237,3 @@ class UserDirectoryPermissionTests(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.admin.refresh_from_db()
         self.assertEqual(self.admin.first_name, 'Updated by Super Admin')
-    def test_admin_can_reset_staff_password_and_requires_change_at_next_login(self):
-        self.client.force_authenticate(self.admin)
-        response = self.client.post(
-            f'/api/v1/auth/users/{self.staff.id}/password/',
-            {},
-            format='json',
-        )
-        self.assertEqual(response.status_code, 200, response.data)
-        self.staff.refresh_from_db()
-        temporary_password = response.data['data']['temporary_password']
-        self.assertTrue(self.staff.check_password(temporary_password))
-        self.assertTrue(self.staff.must_change_password)
-        self.assertTrue(response.data['data']['must_change_password'])
-
-    def test_admin_cannot_reset_super_admin_password(self):
-        self.client.force_authenticate(self.admin)
-        response = self.client.post(
-            f'/api/v1/auth/users/{self.super_admin.id}/password/',
-            {},
-            format='json',
-        )
-        self.assertEqual(response.status_code, 403)
-

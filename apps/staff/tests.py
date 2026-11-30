@@ -236,11 +236,8 @@ class StaffProvisioningValidationTests(TestCase):
         })
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
-        staff, temporary_password = serializer.save()
+        staff, _temporary_password = serializer.save()
         employment = StaffEmployment.objects.get(staff=staff)
-        self.assertEqual(temporary_password, staff.user.login_id)
-        self.assertTrue(staff.user.check_password(staff.user.login_id))
-        self.assertTrue(staff.user.must_change_password)
 
         self.assertEqual(employment.department, self.department)
         self.assertEqual(employment.designation, self.designation)

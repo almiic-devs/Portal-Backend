@@ -23,7 +23,7 @@ class ClassArmInline(admin.TabularInline):
 class ClassSubjectInline(admin.TabularInline):
     model = ClassSubject
     extra = 1
-    fields = ('subject', 'is_compulsory', 'required_for_tracks', 'available_tracks', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'display_order', 'is_active')
+    fields = ('subject', 'is_compulsory', 'display_order', 'is_active')
     autocomplete_fields = ('subject',)
 
 
@@ -36,6 +36,12 @@ class SchoolSettingsAdmin(admin.ModelAdmin):
         }),
         ('Contact & Web', {
             'fields': ('address', 'contact_email', 'phone_number', 'website')
+        }),
+        ('Report Card Signatories', {
+            'fields': (
+                'principal_name', 'principal_signature',
+                'examination_committee_chairman_name', 'examination_committee_chairman_signature',
+            )
         }),
         ('Active Academic Context', {
             'fields': ('current_session', 'current_term')
@@ -79,7 +85,7 @@ class AcademicTermAdmin(admin.ModelAdmin):
 
 @admin.register(Class)
 class ClassAdmin(admin.ModelAdmin):
-    list_display = ('name', 'code', 'education_level', 'minimum_subject_count', 'display_order', 'is_active')
+    list_display = ('name', 'code', 'education_level', 'display_order', 'is_active')
     list_filter = ('education_level', 'is_active')
     search_fields = ('name', 'code')
     ordering = ('display_order', 'name')
@@ -107,7 +113,7 @@ class SubjectAdmin(admin.ModelAdmin):
 
 @admin.register(ClassSubject)
 class ClassSubjectAdmin(admin.ModelAdmin):
-    list_display = ('class_obj', 'subject', 'is_compulsory', 'required_for_tracks', 'available_tracks', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'display_order', 'is_active')
+    list_display = ('class_obj', 'subject', 'is_compulsory', 'display_order', 'is_active')
     list_filter = ('is_compulsory', 'is_active', 'class_obj', 'subject__category')
     search_fields = ('class_obj__name', 'subject__name', 'subject__code')
     ordering = ('class_obj__display_order', 'display_order')

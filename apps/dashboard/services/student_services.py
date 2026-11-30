@@ -129,14 +129,9 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
                 if ta.subject_id not in subject_teacher_map or (enr_arm and ta.class_arm_id == enr_arm.id):
                     subject_teacher_map[ta.subject_id] = t_name
 
-        # Fetch only the subjects registered for this student's active session.
+        # Fetch subjects offered by the student's class
         class_subjects = (
-            ClassSubject.objects.filter(
-                student_registrations__student_enrollment=current_enrollment,
-                class_obj=enr_class,
-                is_active=True,
-                subject__is_active=True,
-            )
+            ClassSubject.objects.filter(class_obj=enr_class, is_active=True, subject__is_active=True)
             .select_related('subject')
             .order_by('subject__name')
         )
@@ -146,7 +141,7 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
                 "subject_id": str(subj.id),
                 "name": subj.name,
                 "code": subj.code,
-                "is_compulsory": cs.is_required_for_track(current_enrollment.academic_track),
+                "is_compulsory": getattr(cs, 'is_compulsory', getattr(subj, 'is_compulsory', True)),
                 "subject_teacher": subject_teacher_map.get(subj.id),
             })
 

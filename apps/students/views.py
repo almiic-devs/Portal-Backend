@@ -2,12 +2,9 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.exceptions import MethodNotAllowed, ValidationError
+from rest_framework.exceptions import MethodNotAllowed
 from drf_spectacular.utils import extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
-from django.db import transaction
-from django.db.models import Q
-from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.filters import SearchFilter, OrderingFilter
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
@@ -20,43 +17,13 @@ from .serializers import (
     StudentDocumentSerializer,
     StudentPromotionSerializer,
     StudentGuardianManagementSerializer,
-    StudentEnrollmentManagementSerializer,
-    EnrollmentSubjectSelectionSerializer,
+    StudentEnrollmentManagementSerializer
 )
 from .filters import StudentFilter
-from .services import (
-    update_enrollment_subject_selection,
-    submit_enrollment_subject_selection,
-    confirm_enrollment_subject_selection,
-    validate_enrollment_subject_selection,
-)
 from .permissions import (
     IsStudentAdminOrAuthorizedStaff,
     get_staff_authorized_student_queryset,
 )
-
-
-
-class IsStudentEnrollmentAccess(permissions.BasePermission):
-    """Allow read access to related portals and narrowly scoped self-service actions."""
-
-    def has_permission(self, request, view):
-        user = request.user
-        if not user or not user.is_authenticated:
-            return False
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
-            return True
-
-        role_names = set(user.roles.values_list('name', flat=True))
-        if request.method in permissions.SAFE_METHODS:
-            return bool(role_names.intersection({'STAFF', 'STUDENT', 'PARENT'}))
-
-        if getattr(view, 'action', None) == 'subjects' and request.method == 'PUT':
-            return bool(role_names.intersection({'STUDENT', 'PARENT'}))
-        if getattr(view, 'action', None) == 'submit_subjects' and request.method == 'POST':
-            return bool(role_names.intersection({'STUDENT', 'PARENT'}))
-        return False
-
 
 class StudentViewSet(viewsets.ModelViewSet):
     queryset = Student.objects.select_related('user').prefetch_related(
@@ -254,7 +221,7 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         'student', 'academic_session', 'academic_term', 'class_obj', 'class_arm'
     ).all()
     serializer_class = StudentEnrollmentManagementSerializer
-    permission_classes = [IsStudentEnrollmentAccess]
+    permission_classes = [permissions.IsAuthenticated, IsStudentAdminOrAuthorizedStaff]
 
     def get_queryset(self):
         user = self.request.user
@@ -265,415 +232,24 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             queryset = queryset.filter(student_id=student_id)
         if session_id:
             queryset = queryset.filter(academic_session_id=session_id)
-        class_id = self.request.query_params.get('class_obj')
-        class_arm_id = self.request.query_params.get('class_arm')
-        academic_track = self.request.query_params.get('academic_track')
-        if class_id:
-            queryset = queryset.filter(class_obj_id=class_id)
-        if class_arm_id:
-            queryset = queryset.filter(class_arm_id=class_arm_id)
-        if academic_track:
-            queryset = queryset.filter(academic_track=academic_track)
         if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
             return queryset
         if user.roles.filter(name='STAFF').exists():
             return queryset.filter(student__in=get_staff_authorized_student_queryset(user))
-        related_students = Q(pk__in=[])
         if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
-            related_students |= Q(student=user.student_profile)
+            return queryset.filter(student=user.student_profile)
         if user.roles.filter(name='PARENT').exists():
-            related_students |= Q(student__guardians__guardian=user)
-        return queryset.filter(related_students).distinct()
+            return queryset.filter(student__guardians__guardian=user)
+        return queryset.none()
 
     def perform_create(self, serializer):
         assert_can_edit_user_profile(self.request.user, serializer.validated_data['student'].user)
         serializer.save()
 
-    @transaction.atomic
     def perform_update(self, serializer):
-        enrollment = serializer.instance
-        student = serializer.validated_data.get('student', enrollment.student)
+        student = serializer.validated_data.get('student', serializer.instance.student)
         assert_can_edit_user_profile(self.request.user, student.user)
-        next_class = serializer.validated_data.get('class_obj', enrollment.class_obj)
-        next_session = serializer.validated_data.get('academic_session', enrollment.academic_session)
-        next_track = serializer.validated_data.get('academic_track', enrollment.academic_track)
-        curriculum_context_changed = (
-            next_class.pk != enrollment.class_obj_id
-            or next_session.pk != enrollment.academic_session_id
-            or next_track != enrollment.academic_track
-        )
-        if curriculum_context_changed:
-            from apps.examinations.models import StudentScore, StudentResult, StudentTermSummary
-            from .models import StudentEnrollmentSubject
-
-            has_history = (
-                StudentScore.objects.filter(student_enrollment=enrollment).exists()
-                or StudentResult.objects.filter(student_enrollment=enrollment).exists()
-                or StudentTermSummary.objects.filter(student_enrollment=enrollment).exists()
-            )
-            if has_history:
-                raise ValidationError(
-                    'The class or academic session cannot be changed after scores or results exist. Create a new session enrollment or correct the historical records first.'
-                )
-            enrollment.subject_registrations.all().delete()
-            updated = serializer.save(
-                subjects_confirmed=False,
-                subjects_submitted=False,
-                subjects_submitted_at=None,
-            )
-            from apps.academics.models import ClassSubject
-            active_links = list(ClassSubject.objects.filter(
-                class_obj=updated.class_obj,
-                is_active=True,
-                subject__is_active=True,
-            ).select_related('subject'))
-            applicable_links = [link for link in active_links if link.is_available_for_track(updated.academic_track)]
-            required_links = [link for link in applicable_links if link.is_required_for_track(updated.academic_track)]
-            StudentEnrollmentSubject.objects.bulk_create(
-                [
-                    StudentEnrollmentSubject(student_enrollment=updated, class_subject=link)
-                    for link in required_links
-                ],
-                ignore_conflicts=True,
-            )
-            minimum_count = updated.class_obj.get_minimum_subject_count(updated.academic_track)
-            optional_count = len([link for link in applicable_links if not link.is_required_for_track(updated.academic_track)])
-            has_required_choice = any(link.choice_group and link.choice_group_min_select > 0 for link in applicable_links)
-            needs_selection = optional_count > 0 or has_required_choice or len(required_links) < minimum_count
-            if not needs_selection:
-                from django.utils import timezone
-                updated.subjects_confirmed = True
-                updated.subjects_submitted = True
-                updated.subjects_submitted_at = timezone.now()
-                updated.save(update_fields=['subjects_confirmed', 'subjects_submitted', 'subjects_submitted_at', 'updated_at'])
-            return
         serializer.save()
-
-    @action(detail=True, methods=['get', 'put'], url_path='subjects')
-    def subjects(self, request, pk=None):
-        enrollment = self.get_object()
-        is_admin = request.user.is_superuser or request.user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()
-        if request.method == 'GET':
-            from apps.academics.models import ClassSubject
-            selected_ids = set(
-                enrollment.subject_registrations.values_list(
-                    'class_subject__subject_id', flat=True
-                )
-            )
-            links = ClassSubject.objects.filter(
-                class_obj=enrollment.class_obj
-            ).select_related('subject').order_by('display_order', 'subject__name')
-            if not is_admin:
-                links = [link for link in links if link.is_available_for_track(enrollment.academic_track)]
-            else:
-                links = list(links)
-            minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track)
-            return Response({
-                'enrollment_id': str(enrollment.id),
-                'academic_track': enrollment.academic_track,
-                'minimum_subject_count': minimum_subject_count,
-                'subjects_submitted': enrollment.subjects_submitted,
-                'subjects_submitted_at': enrollment.subjects_submitted_at,
-                'subjects_confirmed': enrollment.subjects_confirmed,
-                'selected_subject_ids': [str(value) for value in selected_ids],
-                'subjects': [
-                    {
-                        'class_subject_id': str(link.id),
-                        'subject_id': str(link.subject_id),
-                        'name': link.subject.name,
-                        'code': link.subject.code,
-                        'category': link.subject.category,
-                        'is_compulsory': link.is_required_for_track(enrollment.academic_track),
-                        'is_compulsory_for_all': link.is_compulsory,
-                        'required_for_tracks': link.required_for_tracks or [],
-                        'available_tracks': link.available_tracks or [],
-                        'is_available_for_track': link.is_available_for_track(enrollment.academic_track),
-                        'choice_group': link.choice_group,
-                        'choice_group_min_select': link.choice_group_min_select,
-                        'choice_group_max_select': link.choice_group_max_select,
-                        'is_active': link.is_active and link.subject.is_active,
-                        'is_selected': link.subject_id in selected_ids,
-                    }
-                    for link in links
-                ],
-            })
-
-        serializer = EnrollmentSubjectSelectionSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        try:
-            update_enrollment_subject_selection(
-                enrollment,
-                serializer.validated_data['subject_ids'],
-                admin_user=request.user if is_admin else None,
-                admin_override=is_admin,
-            )
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages) from exc
-        enrollment.refresh_from_db()
-        return Response({
-            'success': True,
-            'message': 'Subject selection saved. Submit it for administrator review.' if not is_admin else 'Administrator subject changes saved. Confirm the registration after review.',
-            'enrollment_id': str(enrollment.id),
-            'subjects_submitted': enrollment.subjects_submitted,
-            'subjects_confirmed': enrollment.subjects_confirmed,
-            'selected_subject_ids': [
-                str(value) for value in enrollment.subject_registrations.values_list(
-                    'class_subject__subject_id', flat=True
-                )
-            ],
-        })
-
-    @action(detail=True, methods=['post'], url_path='subjects/submit')
-    def submit_subjects(self, request, pk=None):
-        enrollment = self.get_object()
-        try:
-            submit_enrollment_subject_selection(enrollment, submitted_by=request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages) from exc
-        enrollment.refresh_from_db()
-        return Response({
-            'success': True,
-            'message': 'Subject registration submitted successfully. Further changes require administrator assistance.',
-            'subjects_submitted': enrollment.subjects_submitted,
-            'subjects_confirmed': enrollment.subjects_confirmed,
-            'subjects_submitted_at': enrollment.subjects_submitted_at,
-        })
-
-    @action(
-        detail=True,
-        methods=['post'],
-        url_path='subjects/confirm',
-        permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
-    )
-    def confirm_subjects(self, request, pk=None):
-        enrollment = self.get_object()
-        try:
-            confirm_enrollment_subject_selection(enrollment, admin_user=request.user)
-        except DjangoValidationError as exc:
-            raise ValidationError(exc.message_dict if hasattr(exc, 'message_dict') else exc.messages) from exc
-        enrollment.refresh_from_db()
-        return Response({
-            'success': True,
-            'message': 'Subject registration confirmed. The student can now be included in score entry and result computation.',
-            'subjects_submitted': enrollment.subjects_submitted,
-            'subjects_confirmed': enrollment.subjects_confirmed,
-        })
-
-    @action(detail=False, methods=['get'], url_path='registered-subjects')
-    def registered_subjects(self, request):
-        """Read-only session-based subject history for students, parents and administrators."""
-        queryset = self.get_queryset()
-        for param, field in (
-            ('academic_session', 'academic_session_id'),
-            ('class_obj', 'class_obj_id'),
-            ('class_arm', 'class_arm_id'),
-            ('academic_track', 'academic_track'),
-        ):
-            value = request.query_params.get(param)
-            if value:
-                queryset = queryset.filter(**{field: value})
-        queryset = queryset.select_related(
-            'student__user', 'academic_session', 'class_obj', 'class_arm'
-        ).prefetch_related('subject_registrations__class_subject__subject').order_by(
-            '-academic_session__start_date', 'student__last_name', 'student__first_name'
-        )
-        page = self.paginate_queryset(queryset)
-        page_rows = page if page is not None else queryset
-        rows = []
-        for enrollment in page_rows:
-            registrations = list(enrollment.subject_registrations.select_related(
-                'class_subject__subject'
-            ).order_by('class_subject__display_order', 'class_subject__subject__name'))
-            rows.append({
-                'enrollment_id': str(enrollment.id),
-                'student_id': str(enrollment.student_id),
-                'student_name': str(enrollment.student),
-                'student_login_id': enrollment.student.user.login_id,
-                'academic_session_id': str(enrollment.academic_session_id),
-                'academic_session_name': enrollment.academic_session.name,
-                'class_id': str(enrollment.class_obj_id),
-                'class_name': enrollment.class_obj.name,
-                'class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
-                'class_arm_name': enrollment.class_arm.name if enrollment.class_arm_id else None,
-                'academic_track': enrollment.academic_track,
-                'enrollment_status': enrollment.status,
-                'subjects_submitted': enrollment.subjects_submitted,
-                'subjects_submitted_at': enrollment.subjects_submitted_at,
-                'subjects_confirmed': enrollment.subjects_confirmed,
-                'subjects': [
-                    {
-                        'id': str(row.class_subject.subject_id),
-                        'name': row.class_subject.subject.name,
-                        'code': row.class_subject.subject.code,
-                    }
-                    for row in registrations
-                ],
-            })
-        if page is not None:
-            return self.get_paginated_response(rows)
-        return Response({'count': len(rows), 'results': rows})
-
-    @action(
-        detail=False,
-        methods=['get'],
-        url_path='subject-approval-queue',
-        permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
-    )
-    def subject_approval_queue(self, request):
-        """Return submitted, unconfirmed registrations for administrative bulk review."""
-        queryset = self.get_queryset().filter(subjects_submitted=True, subjects_confirmed=False)
-        for param, field in (
-            ('academic_session', 'academic_session_id'),
-            ('class_obj', 'class_obj_id'),
-            ('class_arm', 'class_arm_id'),
-            ('academic_track', 'academic_track'),
-        ):
-            value = request.query_params.get(param)
-            if value:
-                queryset = queryset.filter(**{field: value})
-        rows = []
-        from .services import validate_enrollment_subject_selection
-        for enrollment in queryset.select_related('student__user', 'academic_session', 'class_obj', 'class_arm').prefetch_related('subject_registrations__class_subject__subject'):
-            selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
-            try:
-                validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
-                valid, errors = True, []
-            except DjangoValidationError as exc:
-                valid = False
-                errors = list(getattr(exc, 'messages', []))
-            rows.append({
-                'enrollment_id': str(enrollment.id),
-                'student_id': str(enrollment.student_id),
-                'student_name': str(enrollment.student),
-                'student_login_id': enrollment.student.user.login_id,
-                'academic_session_id': str(enrollment.academic_session_id),
-                'academic_session_name': enrollment.academic_session.name,
-                'class_id': str(enrollment.class_obj_id),
-                'class_name': enrollment.class_obj.name,
-                'class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
-                'class_arm_name': enrollment.class_arm.name if enrollment.class_arm_id else None,
-                'academic_track': enrollment.academic_track,
-                'selected_subject_count': len(selected_ids),
-                'subjects': [
-                    row.class_subject.subject.name
-                    for row in enrollment.subject_registrations.select_related('class_subject__subject').all()
-                ],
-                'submitted_at': enrollment.subjects_submitted_at,
-                'is_valid': valid,
-                'validation_errors': errors,
-            })
-        return Response({
-            'count': len(rows),
-            'valid_count': sum(1 for row in rows if row['is_valid']),
-            'exception_count': sum(1 for row in rows if not row['is_valid']),
-            'results': rows,
-        })
-
-    @action(
-        detail=False,
-        methods=['post'],
-        url_path='bulk-confirm-subjects',
-        permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
-    )
-    @transaction.atomic
-    def bulk_confirm_subjects(self, request):
-        """Confirm all valid submitted registrations matching the supplied scope."""
-        from .services import validate_enrollment_subject_selection, confirm_enrollment_subject_selection
-        enrollment_ids = request.data.get('enrollment_ids')
-        queryset = self.get_queryset().filter(subjects_submitted=True, subjects_confirmed=False)
-        if enrollment_ids is not None:
-            if not isinstance(enrollment_ids, list) or not enrollment_ids:
-                raise ValidationError({'enrollment_ids': 'Provide a non-empty list of enrollment IDs.'})
-            queryset = queryset.filter(pk__in=enrollment_ids)
-        else:
-            for param, field in (
-                ('academic_session', 'academic_session_id'),
-                ('class_obj', 'class_obj_id'),
-                ('class_arm', 'class_arm_id'),
-                ('academic_track', 'academic_track'),
-            ):
-                value = request.data.get(param)
-                if value:
-                    queryset = queryset.filter(**{field: value})
-            if not request.data.get('academic_session'):
-                raise ValidationError({'academic_session': 'Select an academic session before bulk confirmation.'})
-        confirmed_ids, exceptions = [], []
-        # Lock only the enrollment rows. The base queryset also joins nullable
-        # relations (academic_term/class_arm); locking every joined table makes
-        # PostgreSQL reject FOR UPDATE on the nullable side of an outer join.
-        for enrollment in queryset.select_for_update(of=('self',)).select_related('student', 'academic_session'):
-            selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
-            try:
-                validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
-            except DjangoValidationError as exc:
-                exceptions.append({
-                    'enrollment_id': str(enrollment.id),
-                    'student': str(enrollment.student),
-                    'errors': list(getattr(exc, 'messages', [])),
-                })
-                continue
-            confirm_enrollment_subject_selection(enrollment, admin_user=request.user)
-            confirmed_ids.append(str(enrollment.id))
-        return Response({
-            'success': True,
-            'message': f'Confirmed {len(confirmed_ids)} valid registration(s).',
-            'confirmed_count': len(confirmed_ids),
-            'confirmed_enrollment_ids': confirmed_ids,
-            'exception_count': len(exceptions),
-            'exceptions': exceptions,
-        })
-
-    @action(
-        detail=False,
-        methods=['get'],
-        url_path='promotion-preview',
-        permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
-    )
-    def promotion_preview(self, request):
-        """Preview all active source-class enrollments and explain promotion eligibility."""
-        source_session = request.query_params.get('source_session')
-        source_class = request.query_params.get('source_class')
-        if not source_session or not source_class:
-            raise ValidationError({'source_session': 'Source session and source class are required.'})
-        source_arm = request.query_params.get('source_class_arm')
-        destination_session = request.query_params.get('destination_session')
-        active_statuses = [StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING]
-        enrollments = StudentEnrollment.objects.filter(
-            academic_session_id=source_session,
-            class_obj_id=source_class,
-            status__in=active_statuses,
-        ).select_related('student__user', 'class_arm').order_by('student__last_name', 'student__first_name')
-        if source_arm:
-            enrollments = enrollments.filter(class_arm_id=source_arm)
-        track_filter = request.query_params.get('academic_track')
-        if track_filter:
-            enrollments = enrollments.filter(academic_track=track_filter)
-        rows = []
-        for enrollment in enrollments:
-            reason = None
-            if enrollment.student.status != Student.StatusChoices.ACTIVE:
-                reason = 'Student record is not active.'
-            elif destination_session and StudentEnrollment.objects.filter(
-                student=enrollment.student, academic_session_id=destination_session,
-            ).exists():
-                reason = 'Student already has an enrollment record in the destination session.'
-            rows.append({
-                'student_id': str(enrollment.student_id),
-                'student_name': str(enrollment.student),
-                'student_login_id': enrollment.student.user.login_id,
-                'source_enrollment_id': str(enrollment.id),
-                'source_class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
-                'source_class_arm_name': enrollment.class_arm.name if enrollment.class_arm_id else None,
-                'academic_track': enrollment.academic_track,
-                'eligible': reason is None,
-                'reason': reason,
-            })
-        return Response({
-            'count': len(rows),
-            'eligible_count': sum(1 for row in rows if row['eligible']),
-            'ineligible_count': sum(1 for row in rows if not row['eligible']),
-            'results': rows,
-        })
 
     def destroy(self, request, *args, **kwargs):
         self.get_object()

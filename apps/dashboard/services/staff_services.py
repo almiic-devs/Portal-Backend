@@ -122,6 +122,7 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
             )
 
     class_teacher_classes = []
+    assigned_classes = {}
     subject_assignments = []
     authorized_arm_filters = Q()
 
@@ -136,6 +137,21 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
             authorized_arm_filters |= Q(class_obj_id=asn.class_obj_id, class_arm_id=asn.class_arm_id)
         else:
             authorized_arm_filters |= Q(class_obj_id=asn.class_obj_id)
+
+        assignment_key = (asn.class_obj_id, asn.class_arm_id)
+        assigned_entry = assigned_classes.setdefault(assignment_key, {
+            "class_id": str(asn.class_obj_id),
+            "class_name": asn.class_obj.name,
+            "class_arm_id": str(asn.class_arm_id) if asn.class_arm_id else None,
+            "class_arm_name": asn.class_arm.name if asn.class_arm else None,
+            "student_count": student_count,
+            "is_class_teacher": False,
+            "assignment_types": set(),
+            "subjects": [],
+        })
+        assigned_entry["assignment_types"].add(asn.get_assignment_type_display())
+        if asn.is_class_teacher or asn.assignment_type == TeacherAssignment.AssignmentType.CLASS_TEACHER:
+            assigned_entry["is_class_teacher"] = True
 
         if asn.is_class_teacher or asn.assignment_type == TeacherAssignment.AssignmentType.CLASS_TEACHER:
             class_teacher_classes.append({
@@ -152,6 +168,11 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
                 (asn.class_obj_id, asn.subject_id, asn.class_arm_id),
                 {"total_entries": 0, "draft_entries": 0, "submitted_entries": 0},
             )
+            assigned_entry["subjects"].append({
+                "subject_id": str(asn.subject_id),
+                "subject_name": asn.subject.name,
+                "subject_code": asn.subject.code,
+            })
             subject_assignments.append({
                 "assignment_id": str(asn.id),
                 "assignment_type": asn.assignment_type,
@@ -292,6 +313,18 @@ def build_staff_dashboard_payload(user, session_id=None, term_id=None) -> dict:
             "is_class_teacher": len(class_teacher_classes) > 0,
             "total_students_in_authorized_classes": total_authorized_students,
             "class_teacher_assignments": class_teacher_classes,
+            "assigned_classes": [
+                {
+                    **entry,
+                    "assignment_types": sorted(entry["assignment_types"]),
+                    "subjects": entry["subjects"],
+                    "subject_count": len(entry["subjects"]),
+                }
+                for entry in sorted(
+                    assigned_classes.values(),
+                    key=lambda item: (item["class_name"], item["class_arm_name"] or ""),
+                )
+            ],
             "subject_assignments": subject_assignments,
             "authorized_students_preview": authorized_students_preview,
         },

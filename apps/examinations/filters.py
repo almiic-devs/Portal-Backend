@@ -87,6 +87,10 @@ class StudentTermSummaryFilter(django_filters.FilterSet):
     student_enrollment = django_filters.UUIDFilter()
     student = django_filters.UUIDFilter(field_name='student_enrollment__student_id')
     academic_session = django_filters.UUIDFilter(field_name='student_enrollment__academic_session_id')
+    academic_session_name = django_filters.CharFilter(
+        field_name='student_enrollment__academic_session__name',
+        lookup_expr='iexact',
+    )
     academic_term = django_filters.UUIDFilter()
     class_obj = django_filters.UUIDFilter(field_name='student_enrollment__class_obj_id')
     class_arm = django_filters.UUIDFilter(field_name='student_enrollment__class_arm_id')
@@ -96,5 +100,5 @@ class StudentTermSummaryFilter(django_filters.FilterSet):
         model = StudentTermSummary
         fields = [
             'student_enrollment', 'student', 'academic_session',
-            'academic_term', 'class_obj', 'class_arm', 'status',
+            'academic_session_name', 'academic_term', 'class_obj', 'class_arm', 'status',
         ]

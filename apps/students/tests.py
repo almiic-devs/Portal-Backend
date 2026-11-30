@@ -2,13 +2,11 @@ from datetime import date
 from types import SimpleNamespace
 
 from django.test import SimpleTestCase, TestCase
-from django.utils import timezone
-from unittest.mock import patch
 from django.urls import resolve, reverse
 from rest_framework.test import APIClient, APIRequestFactory
 
 from apps.accounts.models import Role, User
-from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, SchoolSettings, Subject
+from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, SchoolSettings
 from apps.dashboard.permissions import IsParentPortalUser
 from .models import Student, StudentEnrollment, StudentGuardian, StudentPromotionLog
 from .permissions import IsStudentAdminOrAuthorizedStaff
@@ -211,11 +209,8 @@ class StudentProvisioningValidationTests(TestCase):
         ))
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
-        student, temporary_password = serializer.save()
+        student, _temporary_password = serializer.save()
         enrollment = StudentEnrollment.objects.get(student=student, academic_session=self.session)
-        self.assertEqual(temporary_password, student.user.login_id)
-        self.assertTrue(student.user.check_password(student.user.login_id))
-        self.assertTrue(student.user.must_change_password)
         guardian_link = StudentGuardian.objects.get(student=student, guardian=parent_user)
 
         self.assertEqual(enrollment.class_obj, self.class_one)
@@ -453,94 +448,3 @@ class StudentAPIContractTests(TestCase):
         user.refresh_from_db()
         self.assertTrue(user.is_active)
         self.assertTrue(user.roles.filter(name=Role.RoleChoices.STUDENT).exists())
-
-
-class BulkSubjectApprovalRegressionTests(TestCase):
-    """Regression coverage for PostgreSQL row locking in bulk approvals."""
-
-    def setUp(self):
-        self.client = APIClient()
-        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
-        self.admin = User.objects.create_user(
-            login_id='ADMIN-BULK-APPROVAL-001',
-            email='admin-bulk-approval@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        self.admin.roles.add(admin_role)
-        self.client.force_authenticate(user=self.admin)
-
-        self.session = AcademicSession.objects.create(
-            name='2026/2027 Bulk Approval',
-            start_date=date(2026, 9, 1),
-            end_date=date(2027, 7, 31),
-        )
-        self.term = AcademicTerm.objects.create(
-            session=self.session,
-            name=AcademicTerm.TermChoices.FIRST,
-            start_date=date(2026, 9, 1),
-            end_date=date(2026, 12, 20),
-        )
-        self.school_class = Class.objects.create(
-            name='JSS 1 Bulk Approval',
-            code='JSS1-BA',
-            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
-        )
-        subject = Subject.objects.create(name='Mathematics Bulk Approval', code='MTH-BA')
-        self.class_subject = ClassSubject.objects.create(
-            class_obj=self.school_class,
-            subject=subject,
-            is_compulsory=True,
-        )
-
-    def make_pending_enrollment(self, suffix):
-        student_user = User.objects.create_user(
-            login_id=f'STU-BULK-APPROVAL-{suffix}',
-            email=f'student-bulk-approval-{suffix}@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        student = Student.objects.create(
-            user=student_user,
-            first_name='Bulk',
-            last_name=f'Student {suffix}',
-            date_of_birth=date(2012, 1, 1),
-            gender=Student.GenderChoices.FEMALE,
-            admission_date=date(2026, 9, 1),
-        )
-        enrollment = StudentEnrollment.objects.create(
-            student=student,
-            academic_session=self.session,
-            academic_term=self.term,
-            class_obj=self.school_class,
-            enrollment_date=date(2026, 9, 1),
-            academic_track=StudentEnrollment.AcademicTrack.GENERAL,
-        )
-        StudentEnrollment.objects.filter(pk=enrollment.pk).update(
-            subjects_submitted=True,
-            subjects_submitted_at=timezone.now(),
-            subjects_confirmed=False,
-        )
-        enrollment.refresh_from_db()
-        return enrollment
-
-    @patch('apps.audit.services.log_audit_event')
-    def test_bulk_approval_locks_only_enrolment_rows_and_keeps_invalid_rows_pending(self, _audit_log):
-        valid_enrollment = self.make_pending_enrollment('VALID')
-        invalid_enrollment = self.make_pending_enrollment('INVALID')
-        invalid_enrollment.subject_registrations.all().delete()
-
-        response = self.client.post(
-            '/api/v1/students/enrollments/bulk-confirm-subjects/',
-            {'academic_session': str(self.session.id)},
-            format='json',
-        )
-
-        self.assertEqual(response.status_code, 200, response.data)
-        self.assertEqual(response.data['confirmed_count'], 1)
-        self.assertEqual(response.data['exception_count'], 1)
-        self.assertEqual(response.data['confirmed_enrollment_ids'], [str(valid_enrollment.id)])
-
-        valid_enrollment.refresh_from_db()
-        invalid_enrollment.refresh_from_db()
-        self.assertTrue(valid_enrollment.subjects_confirmed)
-        self.assertTrue(invalid_enrollment.subjects_submitted)
-        self.assertFalse(invalid_enrollment.subjects_confirmed)

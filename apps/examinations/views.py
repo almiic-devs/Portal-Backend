@@ -6,6 +6,8 @@ from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.db.models import Q
+from django.http import HttpResponse
+from django.template.loader import render_to_string
 from django.shortcuts import get_object_or_404
 from drf_spectacular.utils import (
     extend_schema,
@@ -279,7 +281,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             academic_term.session, academic_term, class_obj
         ).filter(pk=component.pk).exists():
             raise ValidationError({"assessment_component": "Component is not active for this class and term."})
-        if not class_obj.class_subjects.filter(subject=subject, subject__is_active=True, is_active=True).exists():
+        if not class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
             raise ValidationError({"subject": "The selected subject is not active for this class."})
 
         verify_teacher_subject_authority(
@@ -300,21 +302,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
         if class_arm:
             enrollments = enrollments.filter(class_arm=class_arm)
 
-        unconfirmed_count = enrollments.filter(subjects_confirmed=False).count()
-        if unconfirmed_count:
-            raise ValidationError(
-                f"Subject combinations are not confirmed for {unconfirmed_count} active student(s). Ask an administrator to confirm student subject registrations before score entry."
-            )
-        enrollments = enrollments.filter(
-            subject_registrations__class_subject__subject=subject,
-            subject_registrations__class_subject__is_active=True,
-            subject_registrations__class_subject__subject__is_active=True,
-        ).distinct()
         enrollment_rows = list(enrollments)
-        if not enrollment_rows:
-            raise ValidationError(
-                f"No active students are registered to offer {subject.name} in the selected class/arm."
-            )
         existing_scores = StudentScore.objects.filter(
             student_enrollment__in=enrollment_rows,
             academic_term=academic_term,
@@ -794,8 +782,31 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
     def report_card(self, request, pk=None):
         summary = self.get_object()
         payload = build_report_card_payload(summary)
-        if request.query_params.get('export') == 'pdf':
+
+        # Convert stored media URLs to absolute URLs for HTML preview and
+        # browser rendering outside the API host.
+        for section, field in (
+            ('school_info', 'logo_url'),
+            ('school_info', 'principal_signature_url'),
+            ('school_info', 'chairman_signature_url'),
+            ('student_info', 'passport_photo_url'),
+        ):
+            value = payload.get(section, {}).get(field)
+            if value and not value.startswith(('http://', 'https://')):
+                payload[section][field] = request.build_absolute_uri(value)
+
+        export_format = request.query_params.get('export')
+        if export_format == 'pdf':
             return generate_report_card_pdf_response(payload)
+        if export_format == 'html':
+            html = render_to_string(
+                'examinations/report_card.html',
+                {'report': payload},
+                request=request,
+            )
+            return HttpResponse(html, content_type='text/html; charset=utf-8')
+
+        payload.pop('_media_paths', None)
         return Response({
             "success": True,
             "data": payload,

@@ -1,7 +1,7 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.exceptions import MethodNotAllowed, ValidationError
+from rest_framework.exceptions import MethodNotAllowed
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -170,32 +170,11 @@ class StaffViewSet(viewsets.ModelViewSet):
             "errors": serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
 
-    @action(detail=False, methods=['get'], permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin])
-    def lookup(self, request):
-        """Resolve one staff member by exact staff ID for explicit assignment workflows."""
-        staff_id = (request.query_params.get('staff_id') or '').strip()
-        if not staff_id:
-            raise ValidationError({'staff_id': 'Enter a staff ID to look up.'})
-        staff = self.get_queryset().filter(user__login_id__iexact=staff_id, user__is_active=True).first()
-        if not staff:
-            return Response({'success': False, 'message': f'No active staff account was found for ID {staff_id}.'}, status=status.HTTP_404_NOT_FOUND)
-        return Response({'success': True, 'staff': {
-            'id': str(staff.id),
-            'staff_id': staff.user.login_id,
-            'first_name': staff.first_name,
-            'middle_name': staff.middle_name,
-            'last_name': staff.last_name,
-            'email': staff.user.email,
-            'department': staff.employment_records.filter(status=StaffEmployment.EmploymentStatus.ACTIVE).select_related('department').values_list('department__name', flat=True).first(),
-        }})
-
     @action(detail=True, methods=['post'], permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin])
     def upload_document(self, request, pk=None):
         staff = self.get_object()
         assert_can_edit_user_profile(request.user, staff.user)
-        upload_data = request.data.copy()
-        upload_data['staff'] = str(staff.id)
-        serializer = StaffDocumentSerializer(data=upload_data)
+        serializer = StaffDocumentSerializer(data=request.data)
         if serializer.is_valid():
             serializer.save(staff=staff, uploaded_by=request.user)
             return Response({
@@ -208,104 +187,6 @@ class StaffViewSet(viewsets.ModelViewSet):
             "message": "Document upload failed.",
             "errors": serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
-
-
-class StaffEmploymentViewSet(viewsets.ModelViewSet):
-    queryset = StaffEmployment.objects.select_related('staff__user', 'department', 'designation').all()
-    serializer_class = StaffEmploymentSerializer
-    permission_classes = [permissions.IsAuthenticated, IsStaffAdminOrReadOnly]
-    http_method_names = ['get', 'post', 'patch', 'put', 'head', 'options']
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        staff_id = self.request.query_params.get('staff')
-        if staff_id:
-            qs = qs.filter(staff_id=staff_id)
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
-            return qs
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
-            return qs.filter(staff=user.staff_profile)
-        return qs.none()
-
-    def perform_create(self, serializer):
-        staff = serializer.validated_data['staff']
-        assert_can_edit_user_profile(self.request.user, staff.user)
-        serializer.save()
-
-    def perform_update(self, serializer):
-        assert_can_edit_user_profile(self.request.user, serializer.instance.staff.user)
-        if serializer.validated_data.get('staff', serializer.instance.staff) != serializer.instance.staff:
-            raise ValidationError({'staff': 'An employment record cannot be moved to another staff profile.'})
-        serializer.save()
-
-
-class StaffQualificationViewSet(viewsets.ModelViewSet):
-    queryset = StaffQualification.objects.select_related('staff__user').all()
-    serializer_class = StaffQualificationSerializer
-    permission_classes = [permissions.IsAuthenticated, IsStaffAdminOrReadOnly]
-    http_method_names = ['get', 'post', 'patch', 'put', 'delete', 'head', 'options']
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        staff_id = self.request.query_params.get('staff')
-        if staff_id:
-            qs = qs.filter(staff_id=staff_id)
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
-            return qs
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
-            return qs.filter(staff=user.staff_profile)
-        return qs.none()
-
-    def perform_create(self, serializer):
-        staff = serializer.validated_data['staff']
-        assert_can_edit_user_profile(self.request.user, staff.user)
-        serializer.save()
-
-    def perform_update(self, serializer):
-        assert_can_edit_user_profile(self.request.user, serializer.instance.staff.user)
-        if serializer.validated_data.get('staff', serializer.instance.staff) != serializer.instance.staff:
-            raise ValidationError({'staff': 'A qualification cannot be moved to another staff profile.'})
-        serializer.save()
-
-    def perform_destroy(self, instance):
-        assert_can_edit_user_profile(self.request.user, instance.staff.user)
-        instance.delete()
-
-
-class StaffDocumentViewSet(viewsets.ModelViewSet):
-    queryset = StaffDocument.objects.select_related('staff__user', 'uploaded_by').all()
-    serializer_class = StaffDocumentSerializer
-    permission_classes = [permissions.IsAuthenticated, IsStaffAdminOrReadOnly]
-    http_method_names = ['get', 'post', 'patch', 'put', 'delete', 'head', 'options']
-
-    def get_queryset(self):
-        user = self.request.user
-        qs = super().get_queryset()
-        staff_id = self.request.query_params.get('staff')
-        if staff_id:
-            qs = qs.filter(staff_id=staff_id)
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
-            return qs
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
-            return qs.filter(staff=user.staff_profile)
-        return qs.none()
-
-    def perform_create(self, serializer):
-        staff = serializer.validated_data['staff']
-        assert_can_edit_user_profile(self.request.user, staff.user)
-        serializer.save(uploaded_by=self.request.user)
-
-    def perform_update(self, serializer):
-        assert_can_edit_user_profile(self.request.user, serializer.instance.staff.user)
-        if serializer.validated_data.get('staff', serializer.instance.staff) != serializer.instance.staff:
-            raise ValidationError({'staff': 'A document cannot be moved to another staff profile.'})
-        serializer.save()
-
-    def perform_destroy(self, instance):
-        assert_can_edit_user_profile(self.request.user, instance.staff.user)
-        instance.delete()
 
 
 class TeacherAssignmentViewSet(viewsets.ModelViewSet):

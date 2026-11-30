@@ -1,6 +1,7 @@
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
+from django.utils.crypto import get_random_string
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
 
@@ -171,16 +172,14 @@ class ParentProvisionSerializer(serializers.Serializer):
                 parent.save(update_fields=['email', 'is_verified', 'updated_at'])
             parent.roles.add(parent_role)
         else:
-            normalized_email = User.objects.normalize_email(data['email'].strip())
-            temporary_password = normalized_email
+            temporary_password = get_random_string(length=18)
             parent = User.objects.create_user(
-                email=normalized_email,
+                email=data['email'],
                 password=temporary_password,
                 first_name=data['first_name'],
                 last_name=data['last_name'],
                 is_active=True,
                 is_verified=True,
-                must_change_password=True,
             )
             parent.roles.add(parent_role)
 

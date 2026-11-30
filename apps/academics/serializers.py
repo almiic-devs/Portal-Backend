@@ -56,11 +56,28 @@ class SchoolSettingsSerializer(serializers.ModelSerializer):
     current_session_details = AcademicSessionSerializer(source='current_session', read_only=True)
     current_term_details = AcademicTermSerializer(source='current_term', read_only=True)
 
+    def validate_logo(self, value):
+        if value and value.size > 5 * 1024 * 1024:
+            raise serializers.ValidationError('School logo cannot exceed 5MB.')
+        return value
+
+    def validate_principal_signature(self, value):
+        if value and value.size > 5 * 1024 * 1024:
+            raise serializers.ValidationError("Principal's signature cannot exceed 5MB.")
+        return value
+
+    def validate_examination_committee_chairman_signature(self, value):
+        if value and value.size > 5 * 1024 * 1024:
+            raise serializers.ValidationError("Chairman's signature cannot exceed 5MB.")
+        return value
+
     class Meta:
         model = SchoolSettings
         fields = [
             'id', 'school_name', 'school_code', 'logo', 'address',
             'contact_email', 'phone_number', 'website', 'description',
+            'principal_name', 'principal_signature',
+            'examination_committee_chairman_name', 'examination_committee_chairman_signature',
             'current_session', 'current_session_details',
             'current_term', 'current_term_details',
             'created_at', 'updated_at'
@@ -120,19 +137,8 @@ class ClassSubjectSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ClassSubject
-        fields = ['id', 'class_obj', 'subject', 'subject_name', 'subject_code', 'subject_category', 'is_compulsory', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'available_tracks', 'required_for_tracks', 'display_order', 'is_active', 'created_at', 'updated_at']
+        fields = ['id', 'class_obj', 'subject', 'subject_name', 'subject_code', 'subject_category', 'is_compulsory', 'display_order', 'is_active', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
-
-    def validate(self, attrs):
-        instance = self.instance or ClassSubject()
-        for field, value in attrs.items():
-            setattr(instance, field, value)
-        try:
-            instance.full_clean()
-        except DjangoValidationError as exc:
-            detail = getattr(exc, 'message_dict', None) or exc.messages
-            raise serializers.ValidationError(detail) from exc
-        return attrs
 
 
 class ClassSerializer(serializers.ModelSerializer):
@@ -142,19 +148,8 @@ class ClassSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Class
-        fields = ['id', 'name', 'code', 'education_level', 'education_level_display', 'description', 'display_order', 'minimum_subject_count', 'minimum_subjects_by_track', 'is_active', 'arms', 'class_subjects', 'created_at', 'updated_at']
+        fields = ['id', 'name', 'code', 'education_level', 'education_level_display', 'description', 'display_order', 'is_active', 'arms', 'class_subjects', 'created_at', 'updated_at']
         read_only_fields = ['id', 'created_at', 'updated_at']
-
-    def validate(self, attrs):
-        instance = self.instance or Class()
-        for field, value in attrs.items():
-            setattr(instance, field, value)
-        try:
-            instance.full_clean()
-        except DjangoValidationError as exc:
-            detail = getattr(exc, 'message_dict', None) or exc.messages
-            raise serializers.ValidationError(detail) from exc
-        return attrs
 
 
 class SubjectSerializer(serializers.ModelSerializer):

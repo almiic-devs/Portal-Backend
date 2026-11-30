@@ -33,7 +33,7 @@ class UserDirectorySerializer(serializers.ModelSerializer):
         model = User
         fields = [
             'id', 'login_id', 'email', 'first_name', 'last_name',
-            'is_active', 'is_verified', 'is_superuser', 'must_change_password', 'roles', 'role_names',
+            'is_active', 'is_verified', 'is_superuser', 'roles', 'role_names',
             'date_joined', 'last_login', 'staff_profile', 'student_profile',
             'guardian_of',
         ]
