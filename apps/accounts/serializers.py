@@ -24,8 +24,8 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'roles', 'role_names']
-        read_only_fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'roles', 'role_names']
+        fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
+        read_only_fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
 
 
 
@@ -94,7 +94,8 @@ class ChangePasswordSerializer(serializers.Serializer):
     def save(self):
         user = self.context['request'].user
         user.set_password(self.validated_data['new_password'])
-        user.save()
+        user.must_change_password = False
+        user.save(update_fields=['password', 'must_change_password', 'updated_at'])
         from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 
         for outstanding_token in OutstandingToken.objects.filter(user=user):
@@ -184,7 +185,8 @@ class AccountProvisioningSerializer(serializers.Serializer):
             first_name=data['first_name'],
             last_name=data['last_name'],
             is_active=True,
-            is_verified=True if email else False
+            is_verified=True if email else False,
+            must_change_password=True,
         )
 
         # Assign role

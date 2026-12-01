@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Student, StudentGuardian, StudentEnrollment, StudentDocument
+from .models import Student, StudentGuardian, StudentEnrollment, StudentEnrollmentSubject, StudentDocument
 
 class StudentGuardianInline(admin.TabularInline):
     model = StudentGuardian
@@ -9,6 +9,11 @@ class StudentGuardianInline(admin.TabularInline):
 class StudentEnrollmentInline(admin.TabularInline):
     model = StudentEnrollment
     extra = 1
+
+class StudentEnrollmentSubjectInline(admin.TabularInline):
+    model = StudentEnrollmentSubject
+    extra = 0
+    autocomplete_fields = ('class_subject',)
 
 class StudentDocumentInline(admin.TabularInline):
     model = StudentDocument
@@ -43,10 +48,11 @@ class StudentGuardianAdmin(admin.ModelAdmin):
 
 @admin.register(StudentEnrollment)
 class StudentEnrollmentAdmin(admin.ModelAdmin):
-    list_display = ('student', 'academic_session', 'class_obj', 'class_arm', 'status', 'enrollment_type')
-    list_filter = ('academic_session', 'status', 'enrollment_type', 'class_obj')
+    list_display = ('student', 'academic_session', 'class_obj', 'class_arm', 'academic_track', 'status', 'subjects_submitted', 'subjects_confirmed', 'enrollment_type')
+    list_filter = ('academic_session', 'status', 'enrollment_type', 'academic_track', 'subjects_submitted', 'subjects_confirmed', 'class_obj')
     search_fields = ('student__first_name', 'student__last_name', 'student__user__login_id', 'class_obj__name')
     readonly_fields = ('id', 'created_at', 'updated_at')
+    inlines = [StudentEnrollmentSubjectInline]
 
 
 @admin.register(StudentDocument)

@@ -129,6 +129,7 @@ def build_consolidated_me_payload(user) -> dict:
             "full_name": f"{user.first_name} {user.last_name}".strip(),
             "is_active": user.is_active,
             "is_verified": getattr(user, 'is_verified', True),
+            "must_change_password": getattr(user, 'must_change_password', False),
             "role_names": role_names,
             "primary_portal": next((portal for portal in ("ADMIN", "STAFF", "STUDENT", "PARENT") if portal in available_portals), "GENERAL"),
             "available_portals": available_portals,

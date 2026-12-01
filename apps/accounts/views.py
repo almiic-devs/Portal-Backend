@@ -1,4 +1,10 @@
 from rest_framework import status, generics
+from rest_framework.exceptions import NotFound, ValidationError
+from django.contrib.auth import get_user_model
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.utils.crypto import get_random_string
 from rest_framework.views import APIView
 from rest_framework.response import Response
 from rest_framework.permissions import AllowAny, IsAuthenticated
@@ -12,6 +18,7 @@ from .serializers import (
 )
 
 from .permissions import IsAdminOrSuperAdmin
+from .profile_permissions import assert_can_edit_user_profile
 from .throttles import LoginRateThrottle
 
 
@@ -146,3 +153,51 @@ class AccountProvisioningView(APIView):
             "message": "Provisioning failed.",
             "errors": serializer.errors
         }, status=status.HTTP_400_BAD_REQUEST)
+
+class AdminSetPasswordView(APIView):
+    """Allow an administrator to set/reset another user's password."""
+    permission_classes = [IsAuthenticated, IsAdminOrSuperAdmin]
+
+    @transaction.atomic
+    def post(self, request, pk):
+        User = get_user_model()
+        try:
+            target = User.objects.select_for_update().get(pk=pk)
+        except User.DoesNotExist as exc:
+            raise NotFound('The selected user account was not found.') from exc
+
+        assert_can_edit_user_profile(request.user, target)
+        supplied_password = request.data.get('new_password')
+        if supplied_password is not None and not isinstance(supplied_password, str):
+            raise ValidationError({'new_password': 'Password must be text.'})
+
+        if supplied_password:
+            try:
+                validate_password(supplied_password, user=target)
+            except DjangoValidationError as exc:
+                raise ValidationError({'new_password': exc.messages}) from exc
+            new_password = supplied_password
+        else:
+            new_password = get_random_string(length=18)
+
+        target.set_password(new_password)
+        target.must_change_password = True
+        target.save(update_fields=['password', 'must_change_password', 'updated_at'])
+
+        try:
+            from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
+            for outstanding in OutstandingToken.objects.filter(user=target):
+                BlacklistedToken.objects.get_or_create(token=outstanding)
+        except Exception:
+            # Token blacklist is optional in installations that have not enabled it.
+            pass
+
+        return Response({
+            'success': True,
+            'message': 'Password reset successfully. The user must change it at next sign-in.',
+            'data': {
+                'user_id': str(target.pk),
+                'temporary_password': new_password,
+                'must_change_password': True,
+            },
+        }, status=status.HTTP_200_OK)

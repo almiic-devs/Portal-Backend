@@ -209,8 +209,11 @@ class StudentProvisioningValidationTests(TestCase):
         ))
 
         self.assertTrue(serializer.is_valid(), serializer.errors)
-        student, _temporary_password = serializer.save()
+        student, temporary_password = serializer.save()
         enrollment = StudentEnrollment.objects.get(student=student, academic_session=self.session)
+        self.assertEqual(temporary_password, student.user.login_id)
+        self.assertTrue(student.user.check_password(student.user.login_id))
+        self.assertTrue(student.user.must_change_password)
         guardian_link = StudentGuardian.objects.get(student=student, guardian=parent_user)
 
         self.assertEqual(enrollment.class_obj, self.class_one)

@@ -197,12 +197,41 @@ class Class(TimeStampedUUIDModel):
     education_level = models.CharField(max_length=30, choices=EducationLevel.choices)
     description = models.TextField(blank=True, null=True)
     display_order = models.PositiveIntegerField(default=0, help_text="Order in which classes appear in lists.")
+    minimum_subject_count = models.PositiveSmallIntegerField(
+        default=1,
+        help_text='Minimum number of subjects every student must register for this class unless a track-specific minimum overrides it.'
+    )
+    minimum_subjects_by_track = models.JSONField(
+        default=dict, blank=True,
+        help_text='Optional minimum subject counts by academic track: SCIENCE, ARTS, COMMERCIAL or GENERAL.'
+    )
     is_active = models.BooleanField(default=True)
 
     class Meta:
         verbose_name = 'Class'
         verbose_name_plural = 'Classes'
         ordering = ['display_order', 'name']
+
+    def clean(self):
+        super().clean()
+        if self.minimum_subject_count < 1:
+            raise ValidationError({'minimum_subject_count': 'The minimum subject count must be at least one.'})
+        allowed_tracks = {'SCIENCE', 'ARTS', 'COMMERCIAL', 'GENERAL'}
+        if not isinstance(self.minimum_subjects_by_track, dict):
+            raise ValidationError({'minimum_subjects_by_track': 'Track minimums must be a JSON object.'})
+        invalid_tracks = set(self.minimum_subjects_by_track) - allowed_tracks
+        if invalid_tracks:
+            raise ValidationError({'minimum_subjects_by_track': f'Unknown academic track(s): {", ".join(sorted(invalid_tracks))}.'})
+        for track, count in self.minimum_subjects_by_track.items():
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise ValidationError({'minimum_subjects_by_track': f'The minimum for {track} must be a whole number of at least one.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def get_minimum_subject_count(self, track):
+        return (self.minimum_subjects_by_track or {}).get(track, self.minimum_subject_count)
 
     def __str__(self) -> str:
         return self.name
@@ -286,6 +315,26 @@ class ClassSubject(TimeStampedUUIDModel):
     class_obj = models.ForeignKey(Class, on_delete=models.CASCADE, related_name='class_subjects')
     subject = models.ForeignKey(Subject, on_delete=models.CASCADE, related_name='subject_classes')
     is_compulsory = models.BooleanField(default=True)
+    choice_group = models.CharField(
+        max_length=80, blank=True, default='',
+        help_text='Optional named group of alternative subjects. Leave blank for an independently selectable elective.'
+    )
+    choice_group_min_select = models.PositiveSmallIntegerField(
+        default=0,
+        help_text='Minimum number of subjects a student must select from this choice group.'
+    )
+    choice_group_max_select = models.PositiveSmallIntegerField(
+        default=1,
+        help_text='Maximum number of subjects a student may select from this choice group.'
+    )
+    available_tracks = models.JSONField(
+        default=list, blank=True,
+        help_text='Academic tracks allowed to select this subject. An empty list means all tracks.'
+    )
+    required_for_tracks = models.JSONField(
+        default=list, blank=True,
+        help_text='Academic tracks for which this subject is compulsory. is_compulsory applies to every track.'
+    )
     display_order = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)
 
@@ -294,6 +343,43 @@ class ClassSubject(TimeStampedUUIDModel):
         verbose_name_plural = 'Class Subjects'
         unique_together = ('class_obj', 'subject')
         ordering = ['class_obj', 'display_order']
+
+    def clean(self):
+        super().clean()
+        if self.choice_group and self.is_compulsory:
+            raise ValidationError({
+                'is_compulsory': 'A subject in an elective choice group cannot be compulsory for every track.'
+            })
+        if self.choice_group_min_select > self.choice_group_max_select:
+            raise ValidationError({'choice_group_min_select': 'The minimum group selection cannot exceed the maximum.'})
+        if not self.choice_group and (self.choice_group_min_select != 0 or self.choice_group_max_select != 1):
+            raise ValidationError({'choice_group': 'Selection limits can only be set when a choice group is provided.'})
+        if self.choice_group and self.choice_group_max_select < 1:
+            raise ValidationError({'choice_group_max_select': 'A choice group must allow at least one selection.'})
+        allowed_tracks = {'SCIENCE', 'ARTS', 'COMMERCIAL', 'GENERAL'}
+        for field_name in ('available_tracks', 'required_for_tracks'):
+            value = getattr(self, field_name) or []
+            if not isinstance(value, list):
+                raise ValidationError({field_name: 'Track selections must be a list.'})
+            invalid_tracks = set(value) - allowed_tracks
+            if invalid_tracks:
+                raise ValidationError({field_name: f'Unknown academic track(s): {", ".join(sorted(invalid_tracks))}.'})
+        if self.choice_group and self.required_for_tracks:
+            raise ValidationError({'required_for_tracks': 'Use the choice-group minimum to require an alternative; individual subjects in a choice group cannot be compulsory.'})
+        available_tracks = self.available_tracks or []
+        required_tracks = self.required_for_tracks or []
+        if available_tracks and not set(required_tracks).issubset(set(available_tracks)):
+            raise ValidationError({'required_for_tracks': 'A subject cannot be compulsory for a track where it is unavailable.'})
+
+    def is_available_for_track(self, track):
+        return not self.available_tracks or track in self.available_tracks
+
+    def is_required_for_track(self, track):
+        return self.is_compulsory or track in (self.required_for_tracks or [])
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         compulsory_str = "Compulsory" if self.is_compulsory else "Elective"

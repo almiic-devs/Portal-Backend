@@ -4,6 +4,9 @@ from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from django_filters.rest_framework import DjangoFilterBackend
+from django.db import transaction
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from rest_framework.filters import SearchFilter, OrderingFilter
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
@@ -130,6 +133,38 @@ class ClassViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'code']
     ordering_fields = ['display_order', 'name']
 
+    @transaction.atomic
+    def perform_update(self, serializer):
+        instance = self.get_object()
+        previous_minimum = instance.minimum_subject_count
+        previous_track_minimums = instance.minimum_subjects_by_track or {}
+        updated = serializer.save()
+        if (
+            previous_minimum != updated.minimum_subject_count
+            or previous_track_minimums != (updated.minimum_subjects_by_track or {})
+        ):
+            from apps.students.models import StudentEnrollment
+            from apps.students.services import validate_enrollment_subject_selection
+            active_statuses = [
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ]
+            for enrollment in StudentEnrollment.objects.filter(
+                class_obj=updated, status__in=active_statuses
+            ):
+                selected_ids = list(enrollment.subject_registrations.values_list(
+                    'class_subject__subject_id', flat=True
+                ))
+                try:
+                    validate_enrollment_subject_selection(
+                        enrollment, selected_ids, for_submission=True
+                    )
+                except (ValidationError, DjangoValidationError):
+                    StudentEnrollment.objects.filter(pk=enrollment.pk).update(
+                        subjects_confirmed=False,
+                        updated_at=timezone.now(),
+                    )
+
     def perform_destroy(self, instance):
         from apps.students.models import StudentPromotionLog
 
@@ -200,6 +235,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
     def _has_class_subject_history(class_obj, subject):
         from apps.examinations.models import StudentScore, StudentResult
         from apps.staff.models import TeacherAssignment
+        from apps.students.models import StudentEnrollmentSubject
 
         return (
             StudentScore.objects.filter(
@@ -210,27 +246,112 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
                 student_enrollment__class_obj=class_obj,
                 subject=subject,
             ).exists()
+            or StudentEnrollmentSubject.objects.filter(
+                student_enrollment__class_obj=class_obj,
+                class_subject__subject=subject,
+            ).exists()
             or TeacherAssignment.objects.filter(
                 class_obj=class_obj,
                 subject=subject,
             ).exists()
         )
 
+    @staticmethod
+    @transaction.atomic
+    def _synchronise_enrollments(instance):
+        from apps.students.models import StudentEnrollment, StudentEnrollmentSubject
+
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        enrollments = StudentEnrollment.objects.filter(
+            class_obj=instance.class_obj, status__in=active_statuses
+        ).select_related('class_obj')
+
+        for enrollment in enrollments:
+            if instance.is_active and instance.subject.is_active and instance.is_available_for_track(enrollment.academic_track):
+                if instance.is_required_for_track(enrollment.academic_track):
+                    StudentEnrollmentSubject.objects.get_or_create(
+                        student_enrollment=enrollment,
+                        class_subject=instance,
+                    )
+
+            applicable_links = [
+                link for link in enrollment.class_obj.class_subjects.filter(
+                    is_active=True, subject__is_active=True
+                ).select_related('subject')
+                if link.is_available_for_track(enrollment.academic_track)
+            ]
+            registered_ids = set(enrollment.subject_registrations.values_list(
+                'class_subject__subject_id', flat=True
+            ))
+            minimum_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track)
+            optional_count = sum(
+                1 for link in applicable_links
+                if not link.is_required_for_track(enrollment.academic_track)
+            )
+            has_required_choice = any(
+                link.choice_group and link.choice_group_min_select > 0
+                for link in applicable_links
+            )
+            needs_student_selection = (
+                optional_count > 0
+                or has_required_choice
+                or len(registered_ids) < minimum_count
+            )
+
+            if needs_student_selection:
+                StudentEnrollment.objects.filter(pk=enrollment.pk).update(
+                    subjects_confirmed=False,
+                    updated_at=timezone.now(),
+                )
+            else:
+                submitted_at = enrollment.subjects_submitted_at or timezone.now()
+                StudentEnrollment.objects.filter(pk=enrollment.pk).update(
+                    subjects_submitted=True,
+                    subjects_submitted_at=submitted_at,
+                    subjects_confirmed=True,
+                    updated_at=timezone.now(),
+                )
+
+    def perform_create(self, serializer):
+        instance = serializer.save()
+        self._synchronise_enrollments(instance)
+
     def perform_update(self, serializer):
         instance = serializer.instance
         next_class = serializer.validated_data.get('class_obj', instance.class_obj)
         next_subject = serializer.validated_data.get('subject', instance.subject)
         next_is_active = serializer.validated_data.get('is_active', instance.is_active)
+        next_is_compulsory = serializer.validated_data.get('is_compulsory', instance.is_compulsory)
+        next_choice_group = serializer.validated_data.get('choice_group', instance.choice_group)
+        next_choice_group_min = serializer.validated_data.get('choice_group_min_select', instance.choice_group_min_select)
+        next_choice_group_max = serializer.validated_data.get('choice_group_max_select', instance.choice_group_max_select)
+        next_available_tracks = serializer.validated_data.get('available_tracks', instance.available_tracks)
+        next_required_tracks = serializer.validated_data.get('required_for_tracks', instance.required_for_tracks)
         relation_changed = next_class.pk != instance.class_obj_id or next_subject.pk != instance.subject_id
+        availability_changed = next_available_tracks != instance.available_tracks
+        curriculum_changed = (
+            next_is_active != instance.is_active
+            or next_is_compulsory != instance.is_compulsory
+            or next_choice_group != instance.choice_group
+            or next_choice_group_min != instance.choice_group_min_select
+            or next_choice_group_max != instance.choice_group_max_select
+            or availability_changed
+            or next_required_tracks != instance.required_for_tracks
+        )
 
-        if (relation_changed or (instance.is_active and not next_is_active)) and self._has_class_subject_history(
+        if (relation_changed or (instance.is_active and not next_is_active) or availability_changed) and self._has_class_subject_history(
             instance.class_obj,
             instance.subject,
         ):
-            raise ValidationError('A class-subject link with teacher or examination history cannot be reassigned or deactivated. Keep it for historical result integrity.')
-        serializer.save()
+            raise ValidationError('A class-subject link with student, teacher or examination history cannot be reassigned or deactivated. Keep it for historical result integrity.')
+        updated = serializer.save()
+        if curriculum_changed:
+            self._synchronise_enrollments(updated)
 
     def perform_destroy(self, instance):
         if self._has_class_subject_history(instance.class_obj, instance.subject):
-            raise ValidationError('This class-subject link has teacher or examination history. Keep it for historical result integrity.')
+            raise ValidationError('This class-subject link has student, teacher or examination history. Keep it for historical result integrity.')
         super().perform_destroy(instance)
