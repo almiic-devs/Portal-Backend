@@ -1,10 +1,14 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .views import StudentViewSet, StudentDocumentViewSet, StudentGuardianViewSet, StudentEnrollmentViewSet
+from .import_views import (
+    StudentImportTemplateView, EnrolmentImportTemplateView,
+    StudentMasterImportPreviewView, StudentMasterImportCommitView,
+    EnrolmentImportPreviewView, EnrolmentImportCommitView,
+    StudentImportBatchListView, StudentImportBatchStatusView, StudentMasterImportProcessChunkView,
+)
 
 router = DefaultRouter()
-# Register the static documents route before the empty-prefix student route.
-# Otherwise the student detail route can consume "documents" as a student PK.
 router.register(r'documents', StudentDocumentViewSet, basename='student-document')
 router.register(r'guardians', StudentGuardianViewSet, basename='student-guardian')
 router.register(r'enrollments', StudentEnrollmentViewSet, basename='student-enrollment')
@@ -13,5 +17,14 @@ router.register(r'', StudentViewSet, basename='student')
 app_name = 'students'
 
 urlpatterns = [
+    path('import/student-template/', StudentImportTemplateView.as_view(), name='student-import-template'),
+    path('import/enrolment-template/', EnrolmentImportTemplateView.as_view(), name='enrolment-import-template'),
+    path('import/student-preview/', StudentMasterImportPreviewView.as_view(), name='student-import-preview'),
+    path('import/student-commit/', StudentMasterImportCommitView.as_view(), name='student-import-commit'),
+    path('import/enrolment-preview/', EnrolmentImportPreviewView.as_view(), name='enrolment-import-preview'),
+    path('import/enrolment-commit/', EnrolmentImportCommitView.as_view(), name='enrolment-import-commit'),
+    path('import/batches/', StudentImportBatchListView.as_view(), name='student-import-batches'),
+    path('import/batches/<uuid:batch_id>/status/', StudentImportBatchStatusView.as_view(), name='student-import-batch-status'),
+    path('import/batches/<uuid:batch_id>/process-next/', StudentMasterImportProcessChunkView.as_view(), name='student-import-process-next'),
     path('', include(router.urls)),
 ]

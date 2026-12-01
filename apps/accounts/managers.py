@@ -37,7 +37,10 @@ class UserManager(BaseUserManager):
             raise ValueError('Superuser must have an email or login_id.')
 
         if email and not login_id:
-            login_id = 'ADMIN-' + str(uuid.uuid4())[:8].upper()
+            # Local import avoids a circular dependency while keeping createsuperuser
+            # on the same configurable, year-based identity sequence as the API.
+            from .utils import generate_login_id
+            login_id = generate_login_id('SUPER_ADMIN')
 
         user = self.create_user(login_id=login_id, email=email, password=password, **extra_fields)
         return user

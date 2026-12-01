@@ -135,3 +135,79 @@ class UserRole(TimeStampedUUIDModel):
 
     def __str__(self) -> str:
         return f"{self.user} -> {self.role.name}"
+
+class IdentitySettings(models.Model):
+    """Singleton identity-prefix configuration matching the applied migration."""
+
+    id = models.PositiveSmallIntegerField(
+        primary_key=True,
+        default=1,
+        editable=False,
+    )
+    student_prefix = models.CharField(max_length=10, default='STU')
+    staff_prefix = models.CharField(max_length=10, default='STF')
+    admin_prefix = models.CharField(max_length=10, default='ADM')
+    super_admin_prefix = models.CharField(max_length=10, default='SUP')
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = 'Identity settings'
+        verbose_name_plural = 'Identity settings'
+
+    def clean(self):
+        from django.core.exceptions import ValidationError
+        import re
+
+        for field in ('student_prefix', 'staff_prefix', 'admin_prefix', 'super_admin_prefix'):
+            value = (getattr(self, field) or '').strip().upper()
+            if not re.fullmatch(r'[A-Z][A-Z0-9]{1,9}', value):
+                raise ValidationError({
+                    field: 'Use 2–10 uppercase letters or numbers, beginning with a letter.'
+                })
+            setattr(self, field, value)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        instance, _ = cls.objects.get_or_create(
+            pk=1,
+            defaults={
+                'student_prefix': 'STU',
+                'staff_prefix': 'STF',
+                'admin_prefix': 'ADM',
+                'super_admin_prefix': 'SUP',
+            },
+        )
+        return instance
+
+
+class IdentitySequence(TimeStampedUUIDModel):
+    """Per-role, per-prefix, per-year counter matching the applied migration."""
+
+    class RoleName(models.TextChoices):
+        STUDENT = 'STUDENT', 'Student'
+        STAFF = 'STAFF', 'Staff'
+        ADMIN = 'ADMIN', 'Administrator'
+        SUPER_ADMIN = 'SUPER_ADMIN', 'Super Administrator'
+
+    role_name = models.CharField(max_length=20, choices=RoleName.choices)
+    prefix = models.CharField(max_length=10)
+    year = models.PositiveSmallIntegerField()
+    next_value = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        verbose_name = 'Identity sequence'
+        verbose_name_plural = 'Identity sequences'
+        ordering = ['role_name', 'year', 'prefix']
+        constraints = [
+            models.UniqueConstraint(
+                fields=('role_name', 'prefix', 'year'),
+                name='unique_identity_sequence_role_prefix_year',
+            )
+        ]
+
+    def __str__(self):
+        return f'{self.prefix}-{self.year} (next: {self.next_value})'

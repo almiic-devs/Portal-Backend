@@ -2,6 +2,7 @@ from django.urls import path
 from rest_framework_simplejwt.views import TokenRefreshView
 from .directory import UserDirectoryListView, UserDirectoryDetailView
 from .identity_views import RoleCatalogView, UserRoleManagementView, UserRoleRemovalView
+from .identity_settings_api import IdentitySettingsView
 from .views import (
     AccountProvisioningView,
     LoginView,
@@ -19,6 +20,7 @@ urlpatterns = [
     path('logout/', LogoutView.as_view(), name='logout'),
     path('token/refresh/', TokenRefreshView.as_view(), name='token_refresh'),
     path('me/', UserProfileView.as_view(), name='user_profile'),
+    path('identity-settings/', IdentitySettingsView.as_view(), name='identity_settings'),
     path('change-password/', ChangePasswordView.as_view(), name='change_password'),
     path('provision/', AccountProvisioningView.as_view(), name='provision_account'),
     path('roles/', RoleCatalogView.as_view(), name='role_catalog'),

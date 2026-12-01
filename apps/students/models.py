@@ -31,18 +31,18 @@ class Student(TimeStampedUUIDModel):
     first_name = models.CharField(max_length=150)
     middle_name = models.CharField(max_length=150, blank=True, null=True)
     last_name = models.CharField(max_length=150)
-    date_of_birth = models.DateField()
-    gender = models.CharField(max_length=10, choices=GenderChoices.choices)
+    date_of_birth = models.DateField(blank=True, null=True)
+    gender = models.CharField(max_length=10, choices=GenderChoices.choices, blank=True, null=True)
     passport_photograph = models.ImageField(upload_to='students/passports/', blank=True, null=True)
-    
+
     nationality = models.CharField(max_length=100, default='Nigerian')
     state_of_origin = models.CharField(max_length=100, blank=True, null=True)
     lga = models.CharField(max_length=100, blank=True, null=True, verbose_name="Local Government Area")
     residential_address = models.TextField(blank=True, null=True)
-    
-    admission_date = models.DateField()
+
+    admission_date = models.DateField(blank=True, null=True)
     status = models.CharField(max_length=20, choices=StatusChoices.choices, default=StatusChoices.ACTIVE)
-    
+
     medical_info = models.TextField(blank=True, null=True, help_text="Allergies, chronic conditions, or special medical needs")
     administrative_notes = models.TextField(blank=True, null=True)
 
@@ -137,7 +137,7 @@ class StudentEnrollment(TimeStampedUUIDModel):
     academic_term = models.ForeignKey(AcademicTerm, on_delete=models.SET_NULL, null=True, blank=True, related_name='term_enrollments')
     class_obj = models.ForeignKey(Class, on_delete=models.CASCADE, related_name='class_enrollments')
     class_arm = models.ForeignKey(ClassArm, on_delete=models.SET_NULL, null=True, blank=True, related_name='arm_enrollments')
-    
+
     enrollment_date = models.DateField()
     status = models.CharField(max_length=20, choices=EnrollmentStatus.choices, default=EnrollmentStatus.ENROLLED)
     enrollment_type = models.CharField(max_length=30, choices=EnrollmentType.choices, default=EnrollmentType.NEW_ADMISSION)
@@ -332,3 +332,39 @@ class StudentPromotionLog(TimeStampedUUIDModel):
 
     def __str__(self) -> str:
         return f"Promotion: {self.source_session.name} -> {self.destination_session.name} ({self.promoted_students_count} students)"
+
+class StudentImportBatch(TimeStampedUUIDModel):
+    class ImportType(models.TextChoices):
+        STUDENT_MASTER = 'STUDENT_MASTER', 'Student master import'
+        ENROLMENT = 'ENROLMENT', 'Annual enrolment import'
+
+    class Status(models.TextChoices):
+        VALIDATED = 'VALIDATED', 'Validated'
+        QUEUED = 'QUEUED', 'Ready to process'
+        PROCESSING = 'PROCESSING', 'Processing'
+        COMPLETED = 'COMPLETED', 'Completed'
+        FAILED = 'FAILED', 'Failed'
+
+    import_type = models.CharField(max_length=20, choices=ImportType.choices)
+    filename = models.CharField(max_length=255)
+    fingerprint = models.CharField(max_length=64)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.COMPLETED)
+    total_rows = models.PositiveIntegerField(default=0)
+    created_count = models.PositiveIntegerField(default=0)
+    processed_rows = models.PositiveIntegerField(default=0)
+    error_count = models.PositiveIntegerField(default=0)
+    # Validated student rows are retained server-side so the workbook is uploaded once.
+    payload = models.JSONField(default=list, blank=True)
+    summary = models.JSONField(default=dict, blank=True)
+    uploaded_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='student_import_batches'
+    )
+
+    class Meta:
+        ordering = ['-created_at']
+        verbose_name = 'Student import batch'
+        verbose_name_plural = 'Student import batches'
+
+    def __str__(self):
+        return f'{self.get_import_type_display()} — {self.filename} ({self.created_count})'

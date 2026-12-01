@@ -14,10 +14,12 @@ from .serializers import (
     LogoutSerializer,
     UserSerializer,
     ChangePasswordSerializer,
-    AccountProvisioningSerializer
+    AccountProvisioningSerializer,
+    IdentitySettingsSerializer
 )
 
 from .permissions import IsAdminOrSuperAdmin
+from .models import IdentitySettings
 from .profile_permissions import assert_can_edit_user_profile
 from .throttles import LoginRateThrottle
 
@@ -200,4 +202,43 @@ class AdminSetPasswordView(APIView):
                 'temporary_password': new_password,
                 'must_change_password': True,
             },
+        }, status=status.HTTP_200_OK)
+
+
+class IdentitySettingsView(APIView):
+    """Admin endpoint for configuring generated account ID prefixes."""
+    permission_classes = [IsAuthenticated, IsAdminOrSuperAdmin]
+
+    @extend_schema(
+        summary='Retrieve account ID settings',
+        description='Returns the configurable prefixes used for generated student, staff and administrator IDs.',
+        responses={200: IdentitySettingsSerializer},
+    )
+    def get(self, request):
+        settings_obj = IdentitySettings.get_solo()
+        return Response({
+            'success': True,
+            'data': IdentitySettingsSerializer(settings_obj).data,
+        }, status=status.HTTP_200_OK)
+
+    @transaction.atomic
+    @extend_schema(
+        summary='Update account ID settings',
+        description='Updates role-based ID prefixes. Existing login IDs are never changed.',
+        request=IdentitySettingsSerializer,
+        responses={200: IdentitySettingsSerializer},
+    )
+    def patch(self, request):
+        settings_obj = IdentitySettings.objects.select_for_update().get(pk=1)
+        serializer = IdentitySettingsSerializer(
+            settings_obj,
+            data=request.data,
+            partial=True,
+        )
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response({
+            'success': True,
+            'message': 'Account ID settings updated. Existing account IDs were not changed.',
+            'data': serializer.data,
         }, status=status.HTTP_200_OK)

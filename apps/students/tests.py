@@ -76,6 +76,26 @@ class StudentRecordPermissionTests(SimpleTestCase):
         self.assertTrue(self.permission.has_permission(get_request, self.view))
         self.assertFalse(self.permission.has_permission(patch_request, self.view))
 
+    def test_regular_student_profile_edits_cannot_clear_historical_nullable_fields(self):
+        for field in ('date_of_birth', 'gender', 'admission_date'):
+            serializer = StudentSerializer(data={field: None}, partial=True)
+            with self.subTest(field=field):
+                self.assertFalse(serializer.is_valid())
+                self.assertIn(field, serializer.errors)
+
+    def test_historical_import_context_can_accept_blank_profile_fields(self):
+        serializer = StudentSerializer(
+            data={
+                'first_name': 'Historical',
+                'last_name': 'Student',
+                'date_of_birth': None,
+                'gender': None,
+                'admission_date': None,
+            },
+            context={'historical_import': True},
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
     def test_non_admin_student_serializer_does_not_expose_administrative_notes(self):
         self.assertNotIn('administrative_notes', StudentReadSerializer().fields)
         self.assertIn('administrative_notes', StudentSerializer().fields)
@@ -138,9 +158,38 @@ class StudentProvisioningValidationTests(TestCase):
             'last_name': 'Student',
             'date_of_birth': '2012-01-01',
             'gender': 'FEMALE',
+            'admission_date': '2026-09-01',
         }
         payload.update(overrides)
         return payload
+
+    def test_new_admission_requires_date_of_birth_gender_and_admission_date(self):
+        for field in ('date_of_birth', 'gender', 'admission_date'):
+            payload = self.student_payload()
+            payload.pop(field)
+            serializer = StudentProvisioningSerializer(data=payload)
+            with self.subTest(field=field):
+                self.assertFalse(serializer.is_valid())
+                self.assertIn(field, serializer.errors)
+
+    def test_historical_student_can_be_saved_without_the_three_unavailable_profile_fields(self):
+        user = User.objects.create_user(
+            login_id='HISTORICAL-NULL-001',
+            email='historical-null@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student = Student.objects.create(
+            user=user,
+            first_name='Historical',
+            last_name='Student',
+            date_of_birth=None,
+            gender=None,
+            admission_date=None,
+        )
+
+        self.assertIsNone(student.date_of_birth)
+        self.assertIsNone(student.gender)
+        self.assertIsNone(student.admission_date)
 
     def test_initial_enrollment_rejects_class_arm_from_another_class(self):
         serializer = StudentProvisioningSerializer(data=self.student_payload(enrollment={

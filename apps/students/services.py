@@ -2,7 +2,8 @@ import datetime
 from django.db import transaction
 from django.contrib.auth import get_user_model
 from django.utils import timezone
-from apps.accounts.models import Role
+from apps.accounts.models import Role, IdentitySettings
+from apps.accounts.utils import generate_login_id, assert_login_id_available
 from apps.academics.models import AcademicSession, SchoolSettings
 from .models import Student, StudentGuardian, StudentEnrollment
 from apps.academics.models import SchoolSettings, Class, ClassArm
@@ -14,33 +15,7 @@ User = get_user_model()
 
 
 def generate_admission_number():
-    """
-    Atomically generates the next unique admission number for the current year.
-    Format: STU-YYYY-XXXX (e.g., STU-2026-0001)
-    Uses select_for_update() to lock database rows and prevent race conditions.
-    """
-    current_year = datetime.date.today().year
-    prefix = f"STU-{current_year}-"
-    
-    with transaction.atomic():
-        last_user = (
-            User.objects.filter(login_id__startswith=prefix)
-            .select_for_update()
-            .order_by('login_id')
-            .last()
-        )
-        
-        if last_user and last_user.login_id:
-            try:
-                last_seq = int(last_user.login_id.split('-')[-1])
-                new_seq = last_seq + 1
-            except ValueError:
-                new_seq = 1
-        else:
-            new_seq = 1
-            
-        return f"{prefix}{new_seq:04d}"
-
+    return generate_login_id(Role.RoleChoices.STUDENT)
 
 
 
@@ -57,6 +32,9 @@ def provision_student_account(validated_data, admin_user=None):
     guardians_data = validated_data.pop('guardians', [])
     enrollment_data = validated_data.pop('enrollment', None)
     existing_user = validated_data.pop('existing_user', None)
+    supplied_login_id = (validated_data.pop('login_id', None) or '').strip()
+    if supplied_login_id:
+        IdentitySettings.objects.select_for_update().get(pk=1)
 
     if existing_user is not None:
         user = User.objects.select_for_update().get(pk=existing_user.pk)
@@ -68,8 +46,16 @@ def provision_student_account(validated_data, admin_user=None):
             })
 
         updates = []
+        if supplied_login_id and user.login_id and user.login_id.casefold() != supplied_login_id.casefold():
+            raise ValidationError({'login_id': 'The supplied Login ID must match the selected existing account.'})
         if not user.login_id:
-            user.login_id = generate_admission_number()
+            if supplied_login_id:
+                try:
+                    user.login_id = assert_login_id_available(supplied_login_id)
+                except ValueError as exc:
+                    raise ValidationError({'login_id': str(exc)}) from exc
+            else:
+                user.login_id = generate_admission_number()
             updates.append('login_id')
 
         email = validated_data.get('email')
@@ -94,7 +80,13 @@ def provision_student_account(validated_data, admin_user=None):
             user.save(update_fields=list(dict.fromkeys(updates + ['updated_at'])))
         temp_password = None
     else:
-        admission_number = generate_admission_number()
+        if supplied_login_id:
+            try:
+                admission_number = assert_login_id_available(supplied_login_id)
+            except ValueError as exc:
+                raise ValidationError({'login_id': str(exc)}) from exc
+        else:
+            admission_number = generate_admission_number()
         temp_password = admission_number
         user = User.objects.create_user(
             login_id=admission_number,
@@ -118,13 +110,13 @@ def provision_student_account(validated_data, admin_user=None):
         first_name=validated_data.get('first_name') or user.first_name,
         middle_name=validated_data.get('middle_name', ''),
         last_name=validated_data.get('last_name') or user.last_name,
-        date_of_birth=validated_data['date_of_birth'],
-        gender=validated_data['gender'],
+        date_of_birth=validated_data.get('date_of_birth'),
+        gender=validated_data.get('gender'),
         nationality=validated_data.get('nationality', 'Nigerian'),
         state_of_origin=validated_data.get('state_of_origin', ''),
         lga=validated_data.get('lga', ''),
         residential_address=validated_data.get('residential_address', ''),
-        admission_date=validated_data.get('admission_date', datetime.date.today()),
+        admission_date=validated_data.get('admission_date'),
         status='ACTIVE',
         medical_info=validated_data.get('medical_info', ''),
         administrative_notes=validated_data.get('administrative_notes', '')

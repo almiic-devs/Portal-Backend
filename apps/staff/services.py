@@ -1,39 +1,14 @@
-import datetime
 from django.db import transaction
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError
 from apps.accounts.models import Role
+from apps.accounts.utils import generate_login_id
 from .models import Staff, StaffEmployment, Department, Designation, StaffQualification, StaffDocument
 
 User = get_user_model()
 
 def generate_staff_identifier():
-    """
-    Atomically generates the next unique staff identifier for the current year.
-    Format: STF-YYYY-XXXX (e.g., STF-2026-0001)
-    Uses select_for_update() to lock database rows and prevent race conditions.
-    """
-    current_year = datetime.date.today().year
-    prefix = f"STF-{current_year}-"
-    
-    with transaction.atomic():
-        last_user = (
-            User.objects.filter(login_id__startswith=prefix)
-            .select_for_update()
-            .order_by('login_id')
-            .last()
-        )
-        
-        if last_user and last_user.login_id:
-            try:
-                last_seq = int(last_user.login_id.split('-')[-1])
-                new_seq = last_seq + 1
-            except ValueError:
-                new_seq = 1
-        else:
-            new_seq = 1
-            
-        return f"{prefix}{new_seq:04d}"
+    return generate_login_id(Role.RoleChoices.STAFF)
 
 
 @transaction.atomic

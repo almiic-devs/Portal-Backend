@@ -60,6 +60,9 @@ class StudentDocumentSerializer(serializers.ModelSerializer):
 
 
 class StudentSerializer(serializers.ModelSerializer):
+    date_of_birth = serializers.DateField(required=True, allow_null=False)
+    gender = serializers.ChoiceField(choices=Student.GenderChoices.choices, required=True, allow_null=False)
+    admission_date = serializers.DateField(required=True, allow_null=False)
     user = UserSerializer(read_only=True)
     admission_number = serializers.CharField(source='user.login_id', read_only=True)
     email = serializers.EmailField(source='user.email', read_only=True)
@@ -126,6 +129,7 @@ class GuardianInputSerializer(serializers.Serializer):
 
 
 class StudentProvisioningSerializer(serializers.Serializer):
+    login_id = serializers.CharField(max_length=100, required=False, allow_blank=True, write_only=True)
     existing_user_id = serializers.PrimaryKeyRelatedField(
         source='existing_user',
         queryset=User.objects.all(),
@@ -143,7 +147,7 @@ class StudentProvisioningSerializer(serializers.Serializer):
     state_of_origin = serializers.CharField(max_length=100, required=False, allow_blank=True)
     lga = serializers.CharField(max_length=100, required=False, allow_blank=True)
     residential_address = serializers.CharField(required=False, allow_blank=True)
-    admission_date = serializers.DateField(required=False)
+    admission_date = serializers.DateField(required=True, allow_null=False)
     medical_info = serializers.CharField(required=False, allow_blank=True)
     administrative_notes = serializers.CharField(required=False, allow_blank=True)
 
@@ -197,6 +201,13 @@ class StudentProvisioningSerializer(serializers.Serializer):
             if attrs.get('email') and existing.email and attrs['email'].casefold() != existing.email.casefold():
                 raise serializers.ValidationError({'email': 'The email must match the selected existing account.'})
 
+        supplied_login_id = (attrs.get('login_id') or '').strip()
+        if supplied_login_id:
+            from apps.accounts.utils import assert_login_id_available
+            try:
+                assert_login_id_available(supplied_login_id, exclude_user_id=existing.pk if existing else None)
+            except ValueError as exc:
+                raise serializers.ValidationError({'login_id': str(exc)}) from exc
         if not attrs.get('first_name'):
             raise serializers.ValidationError({'first_name': 'First name is required.'})
         if not attrs.get('last_name'):

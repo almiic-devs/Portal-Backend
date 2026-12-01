@@ -1,10 +1,11 @@
+import re
 from rest_framework import serializers
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework_simplejwt.tokens import RefreshToken
-from .models import Role
+from .models import IdentitySettings, Role
 from django.utils.crypto import get_random_string
 from .utils import generate_login_id
 
@@ -26,6 +27,50 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
         read_only_fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
+
+
+class IdentitySettingsSerializer(serializers.ModelSerializer):
+    """Read/update the configurable prefixes used for generated account IDs."""
+
+    class Meta:
+        model = IdentitySettings
+        fields = [
+            'student_prefix',
+            'staff_prefix',
+            'admin_prefix',
+            'super_admin_prefix',
+            'updated_at',
+        ]
+        read_only_fields = ['updated_at']
+
+    def validate_student_prefix(self, value):
+        return value.strip().upper()
+
+    def validate_staff_prefix(self, value):
+        return value.strip().upper()
+
+    def validate_admin_prefix(self, value):
+        return value.strip().upper()
+
+    def validate_super_admin_prefix(self, value):
+        return value.strip().upper()
+
+    def validate(self, attrs):
+        current = self.instance
+        values = {
+            'student_prefix': attrs.get('student_prefix', getattr(current, 'student_prefix', 'STU')),
+            'staff_prefix': attrs.get('staff_prefix', getattr(current, 'staff_prefix', 'STF')),
+            'admin_prefix': attrs.get('admin_prefix', getattr(current, 'admin_prefix', 'ADM')),
+            'super_admin_prefix': attrs.get('super_admin_prefix', getattr(current, 'super_admin_prefix', 'SUP')),
+        }
+        if len(set(values.values())) != len(values):
+            raise serializers.ValidationError('Student, staff, administrator and super administrator prefixes must be unique.')
+        for field_name, value in values.items():
+            if not re.fullmatch(r'[A-Z][A-Z0-9]{0,9}', value or ''):
+                raise serializers.ValidationError({
+                    field_name: 'Use 1–10 letters or numbers, starting with a letter.'
+                })
+        return attrs
 
 
 
