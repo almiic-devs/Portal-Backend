@@ -316,6 +316,12 @@ class EnrolmentImportPreviewView(AdminImportAPIView):
     """Validate and stage annual enrolments for resumable database processing."""
     @staticmethod
     def _payload(records):
+        # Process older academic sessions first so promotion/new-admission
+        # classification is independent of the workbook's row ordering.
+        ordered = sorted(
+            records,
+            key=lambda row: (row['session'].start_date, row['row_number']),
+        )
         return [{
             'row_number': row['row_number'],
             'admission_number': row['admission_number'],
@@ -324,7 +330,7 @@ class EnrolmentImportPreviewView(AdminImportAPIView):
             'section': row['section'] or '',
             'academic_track': row['academic_track'],
             'enrollment_date': row['enrollment_date'].isoformat() if row['enrollment_date'] else None,
-        } for row in records]
+        } for row in ordered]
 
     def post(self, request):
         uploaded_pair, error_response = self.get_file(request)
@@ -432,11 +438,11 @@ class EnrolmentImportProcessChunkView(APIView):
 
     def post(self, request, batch_id):
         try:
-            chunk_size = int(request.data.get('chunk_size') or 20)
+            chunk_size = int(request.data.get('chunk_size') or 5)
         except (TypeError, ValueError):
-            chunk_size = 20
-        if chunk_size < 1 or chunk_size > 30:
-            return Response({'success': False, 'message': 'Chunk size must be between 1 and 30.'}, status=status.HTTP_400_BAD_REQUEST)
+            chunk_size = 5
+        if chunk_size < 1 or chunk_size > 10:
+            return Response({'success': False, 'message': 'Annual enrolment chunk size must be between 1 and 10.'}, status=status.HTTP_400_BAD_REQUEST)
         batch = StudentImportBatch.objects.filter(pk=batch_id, import_type=StudentImportBatch.ImportType.ENROLMENT).first()
         if not batch:
             return Response({'success': False, 'message': 'Annual enrolment batch was not found.'}, status=status.HTTP_404_NOT_FOUND)

@@ -18,7 +18,7 @@ import re
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Count
 from django.db.models.functions import Lower
 from django.contrib.auth.hashers import make_password
 from django.utils import timezone
@@ -239,21 +239,121 @@ def _track_value(value, class_obj, errors):
 
 
 def validate_enrolments(content: bytes):
+    """Validate an annual enrolment workbook with bounded, batched database queries."""
     rows, headers = _read_xlsx(content)
     required_headers = {'admissionnumber', 'academicsession', 'class'}
     missing_headers = sorted(required_headers - set(headers))
     if missing_headers:
         raise ValueError('Missing required column(s): ' + ', '.join(missing_headers) + '.')
 
-    seen_pairs = set()
-    arm_additions = {}
-    validated = []
+    prepared = []
+    login_keys, session_keys, class_keys = set(), set(), set()
     for excel_row, row in rows:
-        errors = []
         admission_number = _text(_value(row, 'Admission Number', 'Admission No', 'Login ID'))
         session_name = _text(_value(row, 'Academic Session', 'Session'))
         class_name = _text(_value(row, 'Class', 'Class Name'))
         section = _text(_value(row, 'Section', 'Class Arm', 'Arm'))
+        prepared.append({
+            'row_number': excel_row,
+            'admission_number': admission_number,
+            'session_name': session_name,
+            'class_name': class_name,
+            'section': section,
+            'track_raw': _value(row, 'Academic Track', 'Track'),
+            'enrollment_date_raw': _value(row, 'Enrolment Date', 'Enrollment Date'),
+        })
+        if admission_number:
+            login_keys.add(admission_number.casefold())
+        if session_name:
+            session_keys.add(session_name.casefold())
+        if class_name:
+            class_keys.add(class_name.casefold())
+
+    students_by_login = {}
+    if login_keys:
+        for student in Student.objects.select_related('user').annotate(
+            _import_key=Lower('user__login_id'),
+        ).filter(_import_key__in=login_keys):
+            students_by_login.setdefault(student.user.login_id.casefold(), student)
+
+    sessions_by_name = {}
+    if session_keys:
+        for session in AcademicSession.objects.annotate(
+            _import_key=Lower('name'),
+        ).filter(_import_key__in=session_keys):
+            sessions_by_name.setdefault(session.name.casefold(), session)
+
+    classes_by_name_or_code = {}
+    if class_keys:
+        classes = Class.objects.annotate(
+            _import_name_key=Lower('name'),
+            _import_code_key=Lower('code'),
+        ).filter(
+            Q(_import_name_key__in=class_keys) |
+            Q(_import_code_key__in=class_keys)
+        ).order_by('display_order', 'name')
+        for class_obj in classes:
+            classes_by_name_or_code.setdefault(class_obj.name.casefold(), class_obj)
+            classes_by_name_or_code.setdefault(class_obj.code.casefold(), class_obj)
+
+    class_ids = list({obj.pk for obj in classes_by_name_or_code.values()})
+    arms_by_class_and_name = {}
+    active_arms_by_class = {}
+    arms = ClassArm.objects.filter(
+        class_obj_id__in=class_ids,
+    ).order_by('class_obj_id', 'name') if class_ids else []
+    for arm in arms:
+        if arm.is_active:
+            active_arms_by_class.setdefault(arm.class_obj_id, []).append(arm)
+        arms_by_class_and_name.setdefault((arm.class_obj_id, arm.name.casefold()), arm)
+        if arm.code:
+            arms_by_class_and_name.setdefault((arm.class_obj_id, arm.code.casefold()), arm)
+
+    class_subjects_by_class = {}
+    if class_ids:
+        for link in ClassSubject.objects.filter(
+            class_obj_id__in=class_ids,
+            is_active=True,
+            subject__is_active=True,
+        ).select_related('subject').order_by('class_obj_id', 'display_order'):
+            class_subjects_by_class.setdefault(link.class_obj_id, []).append(link)
+
+    student_ids = [student.pk for student in students_by_login.values()]
+    session_ids = [session.pk for session in sessions_by_name.values()]
+    existing_pairs = set()
+    if student_ids and session_ids:
+        existing_pairs = set(StudentEnrollment.objects.filter(
+            student_id__in=student_ids,
+            academic_session_id__in=session_ids,
+        ).values_list('student_id', 'academic_session_id'))
+
+    capacity_counts = {}
+    arm_ids = list({arm.pk for arm in arms_by_class_and_name.values()})
+    if arm_ids and session_ids:
+        capacity_rows = StudentEnrollment.objects.filter(
+            class_arm_id__in=arm_ids,
+            academic_session_id__in=session_ids,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
+        ).values('class_arm_id', 'academic_session_id').annotate(total=Count('pk'))
+        capacity_counts = {
+            (item['class_arm_id'], item['academic_session_id']): item['total']
+            for item in capacity_rows
+        }
+
+    seen_pairs = set()
+    arm_additions = {}
+    validated = []
+
+    for item in prepared:
+        errors = []
+        admission_number = item['admission_number']
+        session_name = item['session_name']
+        class_name = item['class_name']
+        section = item['section']
+
         if not admission_number:
             errors.append('Admission Number is required.')
         if not session_name:
@@ -261,15 +361,15 @@ def validate_enrolments(content: bytes):
         if not class_name:
             errors.append('Class is required.')
 
-        student = Student.objects.select_related('user').filter(user__login_id__iexact=admission_number).first() if admission_number else None
+        student = students_by_login.get(admission_number.casefold()) if admission_number else None
         if admission_number and not student:
             errors.append(f'Student with admission number {admission_number!r} does not exist. Import the student profile first.')
 
-        session = AcademicSession.objects.filter(name__iexact=session_name).first() if session_name else None
+        session = sessions_by_name.get(session_name.casefold()) if session_name else None
         if session_name and not session:
             errors.append(f'Academic session {session_name!r} does not exist. Create it in Academic Sessions before importing this row. No session was created.')
 
-        class_obj = Class.objects.filter(Q(name__iexact=class_name) | Q(code__iexact=class_name)).first() if class_name else None
+        class_obj = classes_by_name_or_code.get(class_name.casefold()) if class_name else None
         if class_name and not class_obj:
             errors.append(f'Class {class_name!r} does not exist. Create it in Classes before importing this row.')
         elif class_obj and not class_obj.is_active:
@@ -277,46 +377,39 @@ def validate_enrolments(content: bytes):
 
         arm = None
         if class_obj and section:
-            arm = ClassArm.objects.filter(class_obj=class_obj).filter(Q(name__iexact=section) | Q(code__iexact=section)).first()
+            arm = arms_by_class_and_name.get((class_obj.pk, section.casefold()))
             if not arm:
                 errors.append(f'Section/arm {section!r} does not exist under class {class_obj.name!r}.')
             elif not arm.is_active:
                 errors.append(f'Section/arm {section!r} is inactive.')
-        elif class_obj and not section and class_obj.arms.filter(is_active=True).exists():
-            available = ', '.join(class_obj.arms.filter(is_active=True).values_list('name', flat=True))
+        elif class_obj and not section and active_arms_by_class.get(class_obj.pk):
+            available = ', '.join(arm.name for arm in active_arms_by_class[class_obj.pk])
             errors.append(f'Section is required for {class_obj.name}; available sections: {available}.')
 
-        track = _track_value(_value(row, 'Academic Track', 'Track'), class_obj, errors) if class_obj else StudentEnrollment.AcademicTrack.GENERAL
-        enrolment_date = _parse_date(_value(row, 'Enrolment Date', 'Enrollment Date'), 'Enrolment Date', errors)
+        track = _track_value(item['track_raw'], class_obj, errors) if class_obj else StudentEnrollment.AcademicTrack.GENERAL
+        enrolment_date = _parse_date(item['enrollment_date_raw'], 'Enrolment Date', errors)
 
         if student and session:
-            pair = (str(student.pk), str(session.pk))
+            pair = (student.pk, session.pk)
             if pair in seen_pairs:
                 errors.append('This student appears more than once for the same academic session in this workbook.')
             else:
                 seen_pairs.add(pair)
-            if StudentEnrollment.objects.filter(student=student, academic_session=session).exists():
+            if pair in existing_pairs:
                 errors.append(f'{admission_number} already has an enrolment in {session.name}.')
 
         if arm and session and student and class_obj and not errors:
-            key = (str(arm.pk), str(session.pk))
+            key = (arm.pk, session.pk)
             arm_additions[key] = arm_additions.get(key, 0) + 1
-            existing_count = StudentEnrollment.objects.filter(
-                class_arm=arm, academic_session=session,
-                status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
-            ).count()
-            if existing_count + arm_additions[key] > arm.capacity:
+            if capacity_counts.get(key, 0) + arm_additions[key] > arm.capacity:
                 errors.append(f'Section {arm.name!r} exceeds its configured capacity of {arm.capacity} for {session.name}.')
 
         if class_obj and class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
-            applicable = list(ClassSubject.objects.filter(
-                class_obj=class_obj, is_active=True, subject__is_active=True
-            ).select_related('subject'))
-            if not applicable:
+            if not class_subjects_by_class.get(class_obj.pk):
                 errors.append(f'No active subjects are assigned to {class_obj.name}. Configure its class subjects before importing enrolments.')
 
-        record = {
-            'row_number': excel_row,
+        validated.append({
+            'row_number': item['row_number'],
             'admission_number': admission_number,
             'session_name': session_name,
             'session': session,
@@ -328,11 +421,9 @@ def validate_enrolments(content: bytes):
             'academic_track': track,
             'enrollment_date': enrolment_date,
             'errors': errors,
-        }
-        validated.append(record)
+        })
 
     return validated
-
 
 def serialise_preview(records, kind):
     preview = []
@@ -660,8 +751,8 @@ def commit_enrolments(records, filename, fingerprint, uploaded_by):
 
 
 @transaction.atomic
-def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0, chunk_size=20):
-    """Commit one resumable annual-enrolment chunk from the staged JSON payload."""
+def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0, chunk_size=5):
+    """Commit one resumable annual-enrolment chunk using batched lookups and writes."""
     batch = StudentImportBatch.objects.select_for_update().filter(
         import_type=StudentImportBatch.ImportType.ENROLMENT, fingerprint=fingerprint,
     ).first()
@@ -684,45 +775,253 @@ def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0
             return batch
         raise ValueError('There are no records in the requested annual enrolment chunk.')
 
+    login_keys = {item['admission_number'].casefold() for item in chunk}
+    session_keys = {item['session_name'].casefold() for item in chunk}
+    class_keys = {item['class_name'].casefold() for item in chunk}
+
+    students_by_login = {}
+    for student in Student.objects.select_related('user').annotate(
+        _import_key=Lower('user__login_id'),
+    ).filter(_import_key__in=login_keys):
+        students_by_login.setdefault(student.user.login_id.casefold(), student)
+
+    sessions_by_name = {}
+    for session in AcademicSession.objects.annotate(
+        _import_key=Lower('name'),
+    ).filter(_import_key__in=session_keys):
+        sessions_by_name.setdefault(session.name.casefold(), session)
+
+    classes_by_name_or_code = {}
+    for class_obj in Class.objects.annotate(
+        _import_name_key=Lower('name'),
+        _import_code_key=Lower('code'),
+    ).filter(
+        Q(_import_name_key__in=class_keys) |
+        Q(_import_code_key__in=class_keys)
+    ).order_by('display_order', 'name'):
+        classes_by_name_or_code.setdefault(class_obj.name.casefold(), class_obj)
+        classes_by_name_or_code.setdefault(class_obj.code.casefold(), class_obj)
+
+    class_ids = list({obj.pk for obj in classes_by_name_or_code.values()})
+    arms_by_class_and_name = {}
+    if class_ids:
+        for arm in ClassArm.objects.filter(
+            class_obj_id__in=class_ids,
+        ).order_by('class_obj_id', 'name'):
+            arms_by_class_and_name.setdefault((arm.class_obj_id, arm.name.casefold()), arm)
+            if arm.code:
+                arms_by_class_and_name.setdefault((arm.class_obj_id, arm.code.casefold()), arm)
+
+    resolved = []
     for item in chunk:
         admission_number = item['admission_number']
-        student = Student.objects.select_related('user').filter(user__login_id__iexact=admission_number).first()
-        session = AcademicSession.objects.filter(name__iexact=item['session_name']).first()
-        class_obj = Class.objects.filter(Q(name__iexact=item['class_name']) | Q(code__iexact=item['class_name'])).first()
+        student = students_by_login.get(admission_number.casefold())
+        session = sessions_by_name.get(item['session_name'].casefold())
+        class_obj = classes_by_name_or_code.get(item['class_name'].casefold())
         if not student or not session or not class_obj or not class_obj.is_active:
-            raise ValueError(f"The staged row for {admission_number} can no longer be matched to an active student, session and class. Revalidate the workbook.")
-        section = item.get('section') or ''
-        arm = None
-        if section:
-            arm = ClassArm.objects.filter(class_obj=class_obj).filter(Q(name__iexact=section) | Q(code__iexact=section)).first()
-            if not arm or not arm.is_active:
-                raise ValueError(f"Section {section!r} for {admission_number} is no longer active. Revalidate the workbook.")
-        if StudentEnrollment.objects.filter(student=student, academic_session=session).exists():
-            raise ValueError(f'{admission_number} already has an enrolment in {session.name}. No duplicate was created.')
-        earlier = StudentEnrollment.objects.filter(
-            student=student, academic_session__start_date__lt=session.start_date,
-        ).exists()
-        enrollment = StudentEnrollment.objects.create(
-            student=student, academic_session=session, academic_term=None,
-            class_obj=class_obj, class_arm=arm,
-            enrollment_date=date.fromisoformat(item['enrollment_date']) if item.get('enrollment_date') else session.start_date,
-            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
-            enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION if earlier else StudentEnrollment.EnrollmentType.NEW_ADMISSION,
-            academic_track=item.get('academic_track') or StudentEnrollment.AcademicTrack.GENERAL,
-            remarks='Imported from historical annual enrolment workbook.',
-        )
-        if class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
-            links = list(ClassSubject.objects.filter(
-                class_obj=class_obj, is_active=True, subject__is_active=True,
-            ).select_related('subject'))
-            StudentEnrollmentSubject.objects.bulk_create(
-                [StudentEnrollmentSubject(student_enrollment=enrollment, class_subject=link) for link in links],
-                ignore_conflicts=True,
+            raise ValueError(
+                f"The staged row for {admission_number} can no longer be matched to an active student, session and class. Revalidate the workbook."
             )
-            StudentEnrollment.objects.filter(pk=enrollment.pk).update(subjects_submitted=True, subjects_confirmed=True)
+        section = item.get('section') or ''
+        arm = arms_by_class_and_name.get((class_obj.pk, section.casefold())) if section else None
+        if section and (not arm or not arm.is_active):
+            raise ValueError(f"Section {section!r} for {admission_number} is no longer active. Revalidate the workbook.")
+        if arm and arm.class_obj_id != class_obj.pk:
+            raise ValueError(f"Section {section!r} no longer belongs to {class_obj.name}. Revalidate the workbook.")
+        resolved.append({
+            **item,
+            'student': student,
+            'session': session,
+            'class_obj': class_obj,
+            'class_arm': arm,
+        })
+
+    selected_arm_ids = sorted({row['class_arm'].pk for row in resolved if row['class_arm']})
+    locked_arms = {
+        arm.pk: arm
+        for arm in ClassArm.objects.select_for_update().filter(
+            pk__in=selected_arm_ids,
+        ).order_by('pk')
+    } if selected_arm_ids else {}
+    for row in resolved:
+        arm = row['class_arm']
+        if arm:
+            locked = locked_arms.get(arm.pk)
+            if not locked or not locked.is_active or locked.class_obj_id != row['class_obj'].pk:
+                raise ValueError(f"Section {row['section']!r} is no longer active. Revalidate the workbook.")
+            row['class_arm'] = locked
+
+    student_ids = {row['student'].pk for row in resolved}
+    session_ids = {row['session'].pk for row in resolved}
+    existing_pairs = set(StudentEnrollment.objects.filter(
+        student_id__in=student_ids,
+        academic_session_id__in=session_ids,
+    ).values_list('student_id', 'academic_session_id'))
+
+    seen_pairs = set()
+    for row in resolved:
+        pair = (row['student'].pk, row['session'].pk)
+        if pair in existing_pairs or pair in seen_pairs:
+            raise ValueError(
+                f"{row['admission_number']} already has an enrolment in {row['session'].name}. No duplicate was created."
+            )
+        seen_pairs.add(pair)
+
+    capacity_counts = {}
+    if selected_arm_ids and session_ids:
+        counts = StudentEnrollment.objects.filter(
+            class_arm_id__in=selected_arm_ids,
+            academic_session_id__in=session_ids,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
+        ).values('class_arm_id', 'academic_session_id').annotate(total=Count('pk'))
+        capacity_counts = {
+            (item['class_arm_id'], item['academic_session_id']): item['total']
+            for item in counts
+        }
+
+    capacity_additions = {}
+    for row in resolved:
+        arm = row['class_arm']
+        if not arm:
+            continue
+        key = (arm.pk, row['session'].pk)
+        capacity_additions[key] = capacity_additions.get(key, 0) + 1
+        if capacity_counts.get(key, 0) + capacity_additions[key] > arm.capacity:
+            raise ValueError(
+                f"Section {arm.name!r} exceeds its configured capacity of {arm.capacity} for {row['session'].name}."
+            )
+
+    history_dates = {}
+    historical_rows = StudentEnrollment.objects.filter(
+        student_id__in=student_ids,
+    ).select_related('academic_session').only(
+        'student_id', 'academic_session__start_date',
+    )
+    for enrollment in historical_rows:
+        history_dates.setdefault(enrollment.student_id, []).append(
+            enrollment.academic_session.start_date
+        )
+
+    ordered = sorted(
+        resolved,
+        key=lambda row: (row['session'].start_date, row['row_number']),
+    )
+
+    class_subjects_by_class = {}
+    if class_ids:
+        links = ClassSubject.objects.filter(
+            class_obj_id__in=class_ids,
+            is_active=True,
+            subject__is_active=True,
+        ).select_related('subject').order_by('class_obj_id', 'display_order')
+        for link in links:
+            class_subjects_by_class.setdefault(link.class_obj_id, []).append(link)
+
+    now = timezone.now()
+    enrollment_objects = []
+    registrations = []
+
+    for row in ordered:
+        student = row['student']
+        session = row['session']
+        class_obj = row['class_obj']
+        track = row.get('academic_track') or StudentEnrollment.AcademicTrack.GENERAL
+        if track not in StudentEnrollment.AcademicTrack.values:
+            raise ValueError(
+                f"Academic track {track!r} for {row['admission_number']} is invalid. Revalidate the workbook."
+            )
+        earlier = any(
+            previous_date < session.start_date
+            for previous_date in history_dates.get(student.pk, [])
+        )
+        history_dates.setdefault(student.pk, []).append(session.start_date)
+
+        is_junior = class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY
+        active_links = class_subjects_by_class.get(class_obj.pk, [])
+        if is_junior and not active_links:
+            raise ValueError(
+                f'No active subjects are assigned to {class_obj.name}. Configure its class subjects before importing enrolments.'
+            )
+
+        if is_junior:
+            # Preserve the existing importer rule: all active subjects assigned
+            # to a junior class are inherited during annual enrolment import.
+            selected_links = active_links
+            subjects_submitted = True
+            subjects_confirmed = True
+            subjects_submitted_at = now
+        else:
+            applicable_links = [
+                link for link in active_links
+                if link.is_available_for_track(track)
+            ]
+            selected_links = [
+                link for link in applicable_links
+                if link.is_required_for_track(track)
+            ]
+            minimum_count = class_obj.get_minimum_subject_count(track)
+            optional_count = sum(
+                1 for link in applicable_links
+                if not link.is_required_for_track(track)
+            )
+            has_required_choice = any(
+                link.choice_group and link.choice_group_min_select > 0
+                for link in applicable_links
+            )
+            needs_student_selection = (
+                optional_count > 0
+                or has_required_choice
+                or len(selected_links) < minimum_count
+            )
+            subjects_submitted = not needs_student_selection
+            subjects_confirmed = not needs_student_selection
+            subjects_submitted_at = now if not needs_student_selection else None
+
+        enrollment_objects.append(StudentEnrollment(
+            student=student,
+            academic_session=session,
+            academic_term=None,
+            class_obj=class_obj,
+            class_arm=row['class_arm'],
+            enrollment_date=date.fromisoformat(row['enrollment_date']) if row.get('enrollment_date') else session.start_date,
+            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+            enrollment_type=(
+                StudentEnrollment.EnrollmentType.PROMOTION
+                if earlier else StudentEnrollment.EnrollmentType.NEW_ADMISSION
+            ),
+            academic_track=track,
+            remarks='Imported from historical annual enrolment workbook.',
+            subjects_submitted=subjects_submitted,
+            subjects_confirmed=subjects_confirmed,
+            subjects_submitted_at=subjects_submitted_at,
+        ))
+        registrations.extend(
+            StudentEnrollmentSubject(
+                student_enrollment=enrollment_objects[-1],
+                class_subject=link,
+            )
+            for link in selected_links
+        )
+
+    # Bulk writes bypass per-instance save()/full_clean(); equivalent validation
+    # and side effects are handled explicitly above.
+    StudentEnrollment.objects.bulk_create(enrollment_objects, batch_size=chunk_size)
+    if registrations:
+        StudentEnrollmentSubject.objects.bulk_create(
+            registrations,
+            batch_size=500,
+            ignore_conflicts=True,
+        )
 
     batch.processed_rows += len(chunk)
     batch.created_count += len(chunk)
-    batch.status = StudentImportBatch.Status.COMPLETED if batch.processed_rows >= batch.total_rows else StudentImportBatch.Status.PROCESSING
+    batch.status = (
+        StudentImportBatch.Status.COMPLETED
+        if batch.processed_rows >= batch.total_rows
+        else StudentImportBatch.Status.PROCESSING
+    )
     batch.save(update_fields=['processed_rows', 'created_count', 'status', 'updated_at'])
     return batch
