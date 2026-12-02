@@ -31,7 +31,7 @@ class Role(TimeStampedUUIDModel):
 class User(AbstractUser, TimeStampedUUIDModel):
     """
     Custom User model using UUID primary key and supporting dual authentication:
-    - login_id for Students and Staff (e.g., STU-2026-0001)
+    - login_id for Students and Staff (e.g., STU/2026/0001)
     - email for Parents and Administrators
     """
     id = models.UUIDField(
@@ -51,7 +51,7 @@ class User(AbstractUser, TimeStampedUUIDModel):
         null=True,
         blank=True,
         db_index=True,
-        help_text="Generated ID for students and staff (e.g. STU-2026-0001)"
+        help_text="Generated ID for students and staff (e.g. STU/2026/0001)"
     )
     email = models.EmailField(
         unique=True,
@@ -210,4 +210,4 @@ class IdentitySequence(TimeStampedUUIDModel):
         ]
 
     def __str__(self):
-        return f'{self.prefix}-{self.year} (next: {self.next_value})'
+        return f'{self.prefix}/{self.year} (next: {self.next_value})'

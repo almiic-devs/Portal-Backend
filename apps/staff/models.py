@@ -60,7 +60,7 @@ class Designation(TimeStampedUUIDModel):
 class Staff(TimeStampedUUIDModel):
     """
     Staff profile model maintaining 1:1 relationship with accounts.User.
-    Note: Staff IDs are stored in user.login_id (e.g., STF-2026-0001).
+    Note: Staff IDs are stored in user.login_id (e.g., STF/2026/0001).
     """
     user = models.OneToOneField(
         settings.AUTH_USER_MODEL,

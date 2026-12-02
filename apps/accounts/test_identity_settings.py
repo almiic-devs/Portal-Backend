@@ -26,7 +26,7 @@ class IdentitySettingsTests(TestCase):
 
         generated = generate_login_id(Role.RoleChoices.STUDENT)
 
-        self.assertEqual(generated, f'PUP-{timezone.localdate().year}-0001')
+        self.assertEqual(generated, f'PUP/{timezone.localdate().year}/0001')
 
     def test_generator_continues_after_existing_ids_created_before_sequence_table(self):
         year = timezone.localdate().year
@@ -44,8 +44,8 @@ class IdentitySettingsTests(TestCase):
         self.settings.save()
         year = timezone.localdate().year
 
-        self.assertEqual(generate_login_id(Role.RoleChoices.ADMIN), f'MGR-{year}-0001')
-        self.assertEqual(generate_login_id(Role.RoleChoices.SUPER_ADMIN), f'ROOT-{year}-0001')
+        self.assertEqual(generate_login_id(Role.RoleChoices.ADMIN), f'MGR/{year}/0001')
+        self.assertEqual(generate_login_id(Role.RoleChoices.SUPER_ADMIN), f'ROOT/{year}/0001')
 
     def test_create_superuser_without_login_id_uses_configured_super_admin_prefix(self):
         self.settings.super_admin_prefix = 'ROOT'
@@ -57,12 +57,12 @@ class IdentitySettingsTests(TestCase):
             password='Strong-Test-Password-123!',
         )
 
-        self.assertEqual(user.login_id, f'ROOT-{year}-0001')
+        self.assertEqual(user.login_id, f'ROOT/{year}/0001')
 
     def test_generator_increments_sequence(self):
         year = timezone.localdate().year
-        self.assertEqual(generate_login_id(Role.RoleChoices.STAFF), f'STF-{year}-0001')
-        self.assertEqual(generate_login_id(Role.RoleChoices.STAFF), f'STF-{year}-0002')
+        self.assertEqual(generate_login_id(Role.RoleChoices.STAFF), f'STF/{year}/0001')
+        self.assertEqual(generate_login_id(Role.RoleChoices.STAFF), f'STF/{year}/0002')
         sequence = IdentitySequence.objects.get(role_name='STAFF', prefix='STF', year=year)
         self.assertEqual(sequence.next_value, 3)
 

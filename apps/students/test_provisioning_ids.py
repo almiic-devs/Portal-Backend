@@ -48,7 +48,7 @@ class StudentProvisioningIdentifierTests(TestCase):
         self.assertTrue(serializer.is_valid(), serializer.errors)
         student, _ = serializer.save()
 
-        self.assertEqual(student.user.login_id, f'PUP-{timezone.localdate().year}-0001')
+        self.assertEqual(student.user.login_id, f'PUP/{timezone.localdate().year}/0001')
 
     def test_duplicate_login_id_is_rejected_case_insensitively(self):
         User.objects.create_user(

@@ -59,7 +59,7 @@ def generate_login_id(role_name, reserved_ids=None, year=None):
 
     while True:
         number = sequence.next_value
-        candidate = f'{prefix}-{current_year}-{number:04d}'
+        candidate = f'{prefix}/{current_year}/{number:04d}'
         sequence.next_value = number + 1
 
         if candidate.casefold() in reserved:

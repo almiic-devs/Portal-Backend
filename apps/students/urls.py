@@ -6,6 +6,7 @@ from .import_views import (
     StudentMasterImportPreviewView, StudentMasterImportCommitView,
     EnrolmentImportPreviewView, EnrolmentImportCommitView,
     StudentImportBatchListView, StudentImportBatchStatusView, StudentMasterImportProcessChunkView,
+    EnrolmentImportProcessChunkView, StudentImportCredentialsExportView,
 )
 
 router = DefaultRouter()
@@ -23,6 +24,8 @@ urlpatterns = [
     path('import/student-commit/', StudentMasterImportCommitView.as_view(), name='student-import-commit'),
     path('import/enrolment-preview/', EnrolmentImportPreviewView.as_view(), name='enrolment-import-preview'),
     path('import/enrolment-commit/', EnrolmentImportCommitView.as_view(), name='enrolment-import-commit'),
+    path('import/batches/<uuid:batch_id>/enrolment-process-next/', EnrolmentImportProcessChunkView.as_view(), name='enrolment-import-process-next'),
+    path('import/batches/<uuid:batch_id>/student-export/', StudentImportCredentialsExportView.as_view(), name='student-import-export'),
     path('import/batches/', StudentImportBatchListView.as_view(), name='student-import-batches'),
     path('import/batches/<uuid:batch_id>/status/', StudentImportBatchStatusView.as_view(), name='student-import-batch-status'),
     path('import/batches/<uuid:batch_id>/process-next/', StudentMasterImportProcessChunkView.as_view(), name='student-import-process-next'),

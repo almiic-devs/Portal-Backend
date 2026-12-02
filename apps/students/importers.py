@@ -515,9 +515,21 @@ def commit_student_master_chunk(records, filename, fingerprint, uploaded_by, off
     ]
 
     processed_ids.update(value.casefold() for value in chunk_ids)
+    imported_students = list((batch.summary or {}).get('imported_students', []))
+    imported_students.extend([
+        {
+            'login_id': item['login_id'],
+            'first_name': item['row']['first_name'],
+            'middle_name': item['row'].get('middle_name') or '',
+            'last_name': item['row']['last_name'],
+            'gender': item['row'].get('gender') or '',
+        }
+        for item in assigned
+    ])
     batch.summary = {
         **(batch.summary or {}),
         'processed_login_ids': sorted(processed_ids),
+        'imported_students': imported_students,
     }
     batch.processed_rows += len(chunk)
     batch.created_count += len(chunk)
@@ -575,3 +587,72 @@ def commit_enrolments(records, filename, fingerprint, uploaded_by):
         uploaded_by=uploaded_by,
     )
     return batch, created
+
+
+@transaction.atomic
+def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0, chunk_size=20):
+    """Commit one resumable annual-enrolment chunk from the staged JSON payload."""
+    batch = StudentImportBatch.objects.select_for_update().filter(
+        import_type=StudentImportBatch.ImportType.ENROLMENT, fingerprint=fingerprint,
+    ).first()
+    if batch is None:
+        raise ValueError('The staged annual enrolment import was not found.')
+    if batch.status == StudentImportBatch.Status.COMPLETED:
+        return batch
+    if batch.status == StudentImportBatch.Status.VALIDATED:
+        raise ValueError('Confirm the annual enrolment import before processing records.')
+    if offset < batch.processed_rows:
+        return batch
+    if offset > batch.processed_rows:
+        raise ValueError(f'Import is awaiting chunk starting at row {batch.processed_rows + 1}.')
+
+    chunk = payload[offset:offset + chunk_size]
+    if not chunk:
+        if batch.processed_rows >= batch.total_rows:
+            batch.status = StudentImportBatch.Status.COMPLETED
+            batch.save(update_fields=['status', 'updated_at'])
+            return batch
+        raise ValueError('There are no records in the requested annual enrolment chunk.')
+
+    for item in chunk:
+        admission_number = item['admission_number']
+        student = Student.objects.select_related('user').filter(user__login_id__iexact=admission_number).first()
+        session = AcademicSession.objects.filter(name__iexact=item['session_name']).first()
+        class_obj = Class.objects.filter(Q(name__iexact=item['class_name']) | Q(code__iexact=item['class_name'])).first()
+        if not student or not session or not class_obj or not class_obj.is_active:
+            raise ValueError(f"The staged row for {admission_number} can no longer be matched to an active student, session and class. Revalidate the workbook.")
+        section = item.get('section') or ''
+        arm = None
+        if section:
+            arm = ClassArm.objects.filter(class_obj=class_obj).filter(Q(name__iexact=section) | Q(code__iexact=section)).first()
+            if not arm or not arm.is_active:
+                raise ValueError(f"Section {section!r} for {admission_number} is no longer active. Revalidate the workbook.")
+        if StudentEnrollment.objects.filter(student=student, academic_session=session).exists():
+            raise ValueError(f'{admission_number} already has an enrolment in {session.name}. No duplicate was created.')
+        earlier = StudentEnrollment.objects.filter(
+            student=student, academic_session__start_date__lt=session.start_date,
+        ).exists()
+        enrollment = StudentEnrollment.objects.create(
+            student=student, academic_session=session, academic_term=None,
+            class_obj=class_obj, class_arm=arm,
+            enrollment_date=date.fromisoformat(item['enrollment_date']) if item.get('enrollment_date') else session.start_date,
+            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+            enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION if earlier else StudentEnrollment.EnrollmentType.NEW_ADMISSION,
+            academic_track=item.get('academic_track') or StudentEnrollment.AcademicTrack.GENERAL,
+            remarks='Imported from historical annual enrolment workbook.',
+        )
+        if class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
+            links = list(ClassSubject.objects.filter(
+                class_obj=class_obj, is_active=True, subject__is_active=True,
+            ).select_related('subject'))
+            StudentEnrollmentSubject.objects.bulk_create(
+                [StudentEnrollmentSubject(student_enrollment=enrollment, class_subject=link) for link in links],
+                ignore_conflicts=True,
+            )
+            StudentEnrollment.objects.filter(pk=enrollment.pk).update(subjects_submitted=True, subjects_confirmed=True)
+
+    batch.processed_rows += len(chunk)
+    batch.created_count += len(chunk)
+    batch.status = StudentImportBatch.Status.COMPLETED if batch.processed_rows >= batch.total_rows else StudentImportBatch.Status.PROCESSING
+    batch.save(update_fields=['processed_rows', 'created_count', 'status', 'updated_at'])
+    return batch

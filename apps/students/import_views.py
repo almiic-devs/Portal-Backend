@@ -12,11 +12,11 @@ from datetime import date, datetime
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
 from .importers import (
-    MAX_UPLOAD_BYTES, commit_enrolments, commit_student_master_chunk,
+    MAX_UPLOAD_BYTES, commit_enrolment_chunk, commit_student_master_chunk,
     file_fingerprint, serialise_preview, validate_enrolments,
     validate_student_master,
 )
-from .models import StudentImportBatch
+from .models import Student, StudentImportBatch
 from openpyxl import Workbook
 
 
@@ -312,46 +312,208 @@ class StudentMasterImportProcessChunkView(APIView):
 
 
 class EnrolmentImportPreviewView(AdminImportAPIView):
+    """Validate and stage annual enrolments for resumable database processing."""
+    @staticmethod
+    def _payload(records):
+        return [{
+            'row_number': row['row_number'],
+            'admission_number': row['admission_number'],
+            'session_name': row['session_name'],
+            'class_name': row['class_name'],
+            'section': row['section'] or '',
+            'academic_track': row['academic_track'],
+            'enrollment_date': row['enrollment_date'].isoformat() if row['enrollment_date'] else None,
+        } for row in records]
+
     def post(self, request):
         uploaded_pair, error_response = self.get_file(request)
         if error_response:
             return error_response
         uploaded, content = uploaded_pair
+        fingerprint = file_fingerprint(content)
         try:
             records = validate_enrolments(content)
             summary = serialise_preview(records, 'ENROLMENT')
         except ValueError as exc:
             return Response({'success': False, 'message': str(exc)}, status=status.HTTP_400_BAD_REQUEST)
+        batch = StudentImportBatch.objects.filter(
+            import_type=StudentImportBatch.ImportType.ENROLMENT, fingerprint=fingerprint,
+        ).first()
+        if summary['error_count']:
+            return Response({
+                'success': True, 'message': 'Validation found rows that need correction. No import job was staged.',
+                'fingerprint': fingerprint, 'filename': uploaded.name,
+                'batch_id': str(batch.pk) if batch else None, 'already_imported': bool(batch and batch.status == StudentImportBatch.Status.COMPLETED),
+                'import_progress': self._progress(batch) if batch else None, 'data': summary,
+            })
+        payload = self._payload(records)
+        with transaction.atomic():
+            if batch is None:
+                batch = StudentImportBatch.objects.create(
+                    import_type=StudentImportBatch.ImportType.ENROLMENT,
+                    filename=uploaded.name[:255], fingerprint=fingerprint,
+                    status=StudentImportBatch.Status.VALIDATED, total_rows=len(payload),
+                    payload=payload, summary={'failure_message': ''}, uploaded_by=request.user,
+                )
+            else:
+                batch = StudentImportBatch.objects.select_for_update().get(pk=batch.pk)
+                if batch.status == StudentImportBatch.Status.COMPLETED:
+                    summary['can_commit'] = False
+                    return Response({
+                        'success': True, 'message': 'This workbook has already been imported.',
+                        'fingerprint': fingerprint, 'filename': uploaded.name,
+                        'batch_id': str(batch.pk), 'already_imported': True,
+                        'import_progress': self._progress(batch), 'data': summary,
+                    })
+                if batch.processed_rows == 0:
+                    batch.status = StudentImportBatch.Status.VALIDATED
+                    batch.total_rows = len(payload)
+                    batch.payload = payload
+                    batch.summary = {'failure_message': ''}
+                    batch.save(update_fields=['status', 'total_rows', 'payload', 'summary', 'updated_at'])
         return Response({
-            'success': True,
-            'message': 'Enrolment workbook validated. Missing sessions/classes/arms are reported and will not be created automatically.',
-            'fingerprint': file_fingerprint(content), 'filename': uploaded.name,
-            'data': summary,
+            'success': True, 'message': 'Annual enrolment workbook validated and staged in PostgreSQL.',
+            'fingerprint': fingerprint, 'filename': uploaded.name, 'batch_id': str(batch.pk),
+            'already_imported': False, 'import_progress': self._progress(batch), 'data': summary,
         })
 
+    @staticmethod
+    def _progress(batch):
+        percent = round((batch.processed_rows / batch.total_rows) * 100, 1) if batch.total_rows else 0
+        return {
+            'batch_id': str(batch.pk), 'status': batch.status, 'total_rows': batch.total_rows,
+            'processed_rows': batch.processed_rows, 'created_count': batch.created_count,
+            'error_count': batch.error_count, 'progress_percent': percent,
+        }
 
-class EnrolmentImportCommitView(AdminImportAPIView):
+
+class EnrolmentImportCommitView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+    parser_classes = [JSONParser, FormParser]
+
     def post(self, request):
-        uploaded_pair, error_response = self.get_file(request)
-        if error_response:
-            return error_response
-        uploaded, content = uploaded_pair
-        expected_fingerprint = str(request.data.get('fingerprint') or '')
-        actual_fingerprint = file_fingerprint(content)
-        if not expected_fingerprint or expected_fingerprint != actual_fingerprint:
-            return Response({'success': False, 'message': 'The workbook differs from the file that was previewed. Upload and preview it again before confirming.'}, status=status.HTTP_409_CONFLICT)
+        batch_id = request.data.get('batch_id')
+        fingerprint = str(request.data.get('fingerprint') or '')
+        batch = StudentImportBatch.objects.filter(
+            pk=batch_id, import_type=StudentImportBatch.ImportType.ENROLMENT,
+        ).first() if batch_id else StudentImportBatch.objects.filter(
+            fingerprint=fingerprint, import_type=StudentImportBatch.ImportType.ENROLMENT,
+        ).first()
+        if not batch:
+            return Response({'success': False, 'message': 'The validated annual enrolment job was not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if fingerprint and batch.fingerprint != fingerprint:
+            return Response({'success': False, 'message': 'The workbook fingerprint does not match this staged job.'}, status=status.HTTP_409_CONFLICT)
+        if batch.status == StudentImportBatch.Status.COMPLETED:
+            return Response({'success': False, 'message': 'This import is already completed.', **self._progress(batch)}, status=status.HTTP_409_CONFLICT)
+        if batch.status in [StudentImportBatch.Status.VALIDATED, StudentImportBatch.Status.FAILED]:
+            batch.status = StudentImportBatch.Status.QUEUED
+            batch.error_count = 0
+            batch.summary = {**(batch.summary or {}), 'failure_message': ''}
+            batch.save(update_fields=['status', 'error_count', 'summary', 'updated_at'])
+        return Response({'success': True, **self._progress(batch)}, status=status.HTTP_202_ACCEPTED)
+
+    @staticmethod
+    def _progress(batch):
+        percent = round((batch.processed_rows / batch.total_rows) * 100, 1) if batch.total_rows else 100
+        return {
+            'batch_id': str(batch.pk), 'status': batch.status, 'total_rows': batch.total_rows,
+            'processed_rows': batch.processed_rows, 'created_count': batch.created_count,
+            'error_count': batch.error_count, 'progress_percent': percent,
+            'complete': batch.status == StudentImportBatch.Status.COMPLETED,
+            'next_offset': batch.processed_rows,
+            'message': (batch.summary or {}).get('failure_message') or 'Annual enrolment import staged successfully.',
+        }
+
+
+class EnrolmentImportProcessChunkView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+    parser_classes = [JSONParser, FormParser]
+
+    def post(self, request, batch_id):
         try:
-            records = validate_enrolments(content)
-            summary = serialise_preview(records, 'ENROLMENT')
-            if summary['error_count']:
-                return Response({'success': False, 'message': 'The workbook contains validation errors. Correct them and preview again.', 'data': summary}, status=status.HTTP_400_BAD_REQUEST)
-            batch, created = commit_enrolments(records, uploaded.name, actual_fingerprint, request.user)
+            chunk_size = int(request.data.get('chunk_size') or 20)
+        except (TypeError, ValueError):
+            chunk_size = 20
+        if chunk_size < 1 or chunk_size > 30:
+            return Response({'success': False, 'message': 'Chunk size must be between 1 and 30.'}, status=status.HTTP_400_BAD_REQUEST)
+        batch = StudentImportBatch.objects.filter(pk=batch_id, import_type=StudentImportBatch.ImportType.ENROLMENT).first()
+        if not batch:
+            return Response({'success': False, 'message': 'Annual enrolment batch was not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if batch.status == StudentImportBatch.Status.COMPLETED:
+            return Response(self._response(batch))
+        if not batch.payload:
+            return Response({'success': False, 'message': 'The staged annual enrolment payload is missing.'}, status=status.HTTP_409_CONFLICT)
+        if batch.status in [StudentImportBatch.Status.QUEUED, StudentImportBatch.Status.FAILED]:
+            batch.status = StudentImportBatch.Status.PROCESSING
+            batch.save(update_fields=['status', 'updated_at'])
+        try:
+            updated = commit_enrolment_chunk(
+                payload=batch.payload, filename=batch.filename, fingerprint=batch.fingerprint,
+                uploaded_by=request.user, offset=batch.processed_rows, chunk_size=chunk_size,
+            )
+            if updated.status == StudentImportBatch.Status.COMPLETED:
+                updated.payload = []
+                updated.save(update_fields=['payload', 'updated_at'])
+            return Response(self._response(updated))
         except Exception as exc:
-            return Response({'success': False, 'message': f'Enrolment import was rolled back: {exc}'}, status=status.HTTP_400_BAD_REQUEST)
-        return Response({
-            'success': True, 'message': f'Successfully created {len(created)} annual enrolment(s).',
-            'batch_id': str(batch.pk), 'created_count': len(created), 'created': created,
-        }, status=status.HTTP_201_CREATED)
+            failed = StudentImportBatch.objects.get(pk=batch.pk)
+            failed.status = StudentImportBatch.Status.FAILED
+            failed.error_count = max(failed.error_count, 1)
+            failed.summary = {**(failed.summary or {}), 'failure_message': str(exc)[:2000]}
+            failed.save(update_fields=['status', 'error_count', 'summary', 'updated_at'])
+            return Response(self._response(failed, str(exc)[:2000]))
+
+    @staticmethod
+    def _response(batch, message=None):
+        percent = round((batch.processed_rows / batch.total_rows) * 100, 1) if batch.total_rows else 100
+        complete = batch.status == StudentImportBatch.Status.COMPLETED
+        return {
+            'success': batch.status != StudentImportBatch.Status.FAILED,
+            'batch_id': str(batch.pk), 'status': batch.status, 'total_rows': batch.total_rows,
+            'processed_rows': batch.processed_rows, 'created_count': batch.created_count,
+            'error_count': batch.error_count, 'progress_percent': percent, 'complete': complete,
+            'next_offset': batch.processed_rows,
+            'message': message or (batch.summary or {}).get('failure_message') or ('Annual enrolment import completed successfully.' if complete else 'Annual enrolment records processed.'),
+        }
+
+
+class StudentImportCredentialsExportView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+
+    def get(self, request, batch_id):
+        batch = StudentImportBatch.objects.filter(
+            pk=batch_id, import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
+        ).first()
+        if not batch:
+            return Response({'success': False, 'message': 'Student import batch was not found.'}, status=status.HTTP_404_NOT_FOUND)
+        if batch.status != StudentImportBatch.Status.COMPLETED:
+            return Response({'success': False, 'message': 'Student data can only be exported after the import is completed.'}, status=status.HTTP_409_CONFLICT)
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = 'Imported Students'
+        sheet.append(['Login ID / Student ID', 'First Name', 'Middle Name', 'Last Name', 'Gender'])
+        exported_rows = (batch.summary or {}).get('imported_students', [])
+        if not exported_rows:
+            processed_ids = (batch.summary or {}).get('processed_login_ids', [])
+            exported_rows = [
+                {
+                    'login_id': student.user.login_id,
+                    'first_name': student.first_name,
+                    'middle_name': student.middle_name or '',
+                    'last_name': student.last_name,
+                    'gender': student.gender or '',
+                }
+                for student in Student.objects.select_related('user').annotate(
+                    normalized_login_id=Lower('user__login_id'),
+                ).filter(normalized_login_id__in=processed_ids).order_by('user__login_id')
+            ]
+        for student in exported_rows:
+            sheet.append([student.get('login_id', ''), student.get('first_name', ''), student.get('middle_name', ''), student.get('last_name', ''), student.get('gender', '')])
+        output = BytesIO()
+        workbook.save(output)
+        response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
+        response['Content-Disposition'] = f'attachment; filename="student_import_{batch.pk}_records.xlsx"'
+        return response
 
 
 class StudentImportBatchStatusView(APIView):
