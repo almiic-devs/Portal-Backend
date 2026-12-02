@@ -234,7 +234,16 @@ class StaffProvisioningSerializer(serializers.Serializer):
     documents = InitialDocumentInputSerializer(many=True, required=False)
 
     def to_internal_value(self, data):
-        mutable = data.copy() if hasattr(data, 'copy') else dict(data)
+        # Convert multipart QueryDict/MultiValueDict into a plain mapping before
+        # passing nested JSON objects to DRF. Nested serializers treat QueryDict
+        # as HTML form input and look for keys such as employment.department,
+        # which would otherwise hide the JSON string stored under `employment`.
+        # Keep uploaded file objects intact while normalising the mapping.
+        mutable = {
+            key: data.get(key)
+            for key in data.keys()
+        } if hasattr(data, 'keys') else dict(data)
+
         for field_name, expected_type in (('employment', dict), ('qualifications', list), ('documents', list)):
             raw_value = mutable.get(field_name)
             if isinstance(raw_value, str):

@@ -1,10 +1,15 @@
 from io import BytesIO
+from unittest.mock import patch
 
 from django.test import TestCase
 from openpyxl import Workbook
 
 from apps.academics.models import AcademicSession
-from .importers import validate_enrolments, validate_student_master
+from .importers import (
+    student_import_temporary_password,
+    validate_enrolments,
+    validate_student_master,
+)
 
 
 def make_workbook(headers, rows):
@@ -74,3 +79,21 @@ class AnnualEnrolmentImportValidationTests(TestCase):
 
         self.assertTrue(any("does not exist" in error and "1900/1901" in error for error in records[0]["errors"]))
         self.assertEqual(AcademicSession.objects.count(), before_count)
+
+
+
+class StudentImportTemporaryCredentialTests(TestCase):
+    @patch.dict('os.environ', {'STUDENT_IMPORT_CREDENTIAL_SECRET': 'test-import-secret-that-is-long-and-stable'})
+    def test_temporary_password_is_stable_for_same_account(self):
+        first = student_import_temporary_password('user-1', 'ALMIIC/2026/0001')
+        second = student_import_temporary_password('user-1', 'ALMIIC/2026/0001')
+
+        self.assertEqual(first, second)
+        self.assertGreaterEqual(len(first), 20)
+
+    @patch.dict('os.environ', {'STUDENT_IMPORT_CREDENTIAL_SECRET': 'test-import-secret-that-is-long-and-stable'})
+    def test_temporary_password_is_different_for_each_account(self):
+        first = student_import_temporary_password('user-1', 'ALMIIC/2026/0001')
+        second = student_import_temporary_password('user-2', 'ALMIIC/2026/0002')
+
+        self.assertNotEqual(first, second)

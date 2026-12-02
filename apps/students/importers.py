@@ -9,9 +9,13 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from hashlib import sha256
+import base64
+import hmac
+import os
 from io import BytesIO
 import re
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.db import transaction
 from django.db.models import Q
@@ -29,6 +33,22 @@ from .models import Student, StudentEnrollment, StudentEnrollmentSubject, Studen
 User = get_user_model()
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_IMPORT_ROWS = 5000
+
+
+
+
+def student_import_temporary_password(user_id, login_id):
+    """Return a stable, per-account temporary credential for a student import.
+
+    The credential is derived with HMAC from a deployment secret and the
+    immutable account identifier. It is never stored in plaintext, but an
+    authorised import export can reproduce it while the account still
+    requires its first password change.
+    """
+    secret = os.environ.get('STUDENT_IMPORT_CREDENTIAL_SECRET') or settings.SECRET_KEY
+    message = f'almiic-student-import-v1:{user_id}:{str(login_id).strip().casefold()}'.encode('utf-8')
+    digest = hmac.new(str(secret).encode('utf-8'), message, digestmod='sha256').digest()
+    return base64.urlsafe_b64encode(digest).decode('ascii').rstrip('=')[:24]
 
 
 def file_fingerprint(content: bytes) -> str:
@@ -376,91 +396,100 @@ def _student_import_progress(batch):
     }
 
 
-@transaction.atomic
-def commit_student_master_chunk(records, filename, fingerprint, uploaded_by, offset=0, chunk_size=25):
-    """Commit one resumable chunk. Repeating a completed chunk is idempotent."""
-    IdentitySettings.objects.get_or_create(
-        pk=1,
-        defaults={
-            'student_prefix': 'STU',
-            'staff_prefix': 'STF',
-            'admin_prefix': 'ADM',
-            'super_admin_prefix': 'SUP',
-        },
-    )
-    IdentitySettings.objects.select_for_update().get(pk=1)
+def commit_student_master_chunk(records, filename, fingerprint, uploaded_by, offset=0, chunk_size=3):
+    """Commit one short, resumable chunk.
 
-    batch = StudentImportBatch.objects.select_for_update().filter(
-        import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
-        fingerprint=fingerprint,
-    ).first()
+    Expensive password hashing is deliberately performed before the final
+    database transaction so database locks are not held during PBKDF2 work.
+    The batch offset is rechecked under lock before any rows are written,
+    making concurrent/replayed requests safe.
+    """
+    # Resolve and reserve IDs in a short transaction. The identity sequence
+    # helper also locks its sequence row, so generated IDs remain unique.
+    with transaction.atomic():
+        IdentitySettings.objects.get_or_create(
+            pk=1,
+            defaults={
+                'student_prefix': 'STU',
+                'staff_prefix': 'STF',
+                'admin_prefix': 'ADM',
+                'super_admin_prefix': 'SUP',
+            },
+        )
+        IdentitySettings.objects.select_for_update().get(pk=1)
 
-    if batch and batch.status == StudentImportBatch.Status.COMPLETED:
-        return batch, [], _student_import_progress(batch)
-
-    if batch is None:
-        batch = StudentImportBatch.objects.create(
+        batch = StudentImportBatch.objects.select_for_update().filter(
             import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
-            filename=filename[:255],
             fingerprint=fingerprint,
-            status=StudentImportBatch.Status.PROCESSING,
-            total_rows=len(records),
-            created_count=0,
-            processed_rows=0,
-            error_count=0,
-            summary={'processed_login_ids': []},
-            uploaded_by=uploaded_by,
-        )
-    elif batch.status == StudentImportBatch.Status.FAILED:
-        raise ValueError('This import batch has failed. Review its history and contact an administrator before retrying.')
+        ).first()
 
-    # A retry after a network timeout may repeat the last offset. Return persisted progress
-    # instead of creating the same users again.
-    if offset < batch.processed_rows:
-        return batch, [], _student_import_progress(batch)
-    if offset > batch.processed_rows:
-        raise ValueError(
-            f'Import is awaiting chunk starting at row {batch.processed_rows + 1}; '
-            f'the submitted chunk starts at row {offset + 1}.'
-        )
-    if offset >= len(records):
-        batch.status = StudentImportBatch.Status.COMPLETED
-        batch.save(update_fields=['status', 'updated_at'])
-        return batch, [], _student_import_progress(batch)
+        if batch and batch.status == StudentImportBatch.Status.COMPLETED:
+            return batch, [], _student_import_progress(batch)
+        if batch is None:
+            batch = StudentImportBatch.objects.create(
+                import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
+                filename=filename[:255],
+                fingerprint=fingerprint,
+                status=StudentImportBatch.Status.PROCESSING,
+                total_rows=len(records),
+                created_count=0,
+                processed_rows=0,
+                error_count=0,
+                summary={'processed_login_ids': []},
+                uploaded_by=uploaded_by,
+            )
+        elif batch.status == StudentImportBatch.Status.FAILED:
+            raise ValueError('This import batch has failed. Review its history and resume it from Import History.')
 
-    chunk = records[offset:offset + chunk_size]
-    if not chunk:
-        raise ValueError('There are no records in the requested import chunk.')
+        if offset < batch.processed_rows:
+            return batch, [], _student_import_progress(batch)
+        if offset > batch.processed_rows:
+            raise ValueError(
+                f'Import is awaiting chunk starting at row {batch.processed_rows + 1}; '
+                f'the submitted chunk starts at row {offset + 1}.'
+            )
+        if offset >= len(records):
+            batch.status = StudentImportBatch.Status.COMPLETED
+            batch.save(update_fields=['status', 'updated_at'])
+            return batch, [], _student_import_progress(batch)
 
-    supplied_ids = [row['login_id'] for row in records if row['login_id']]
-    processed_ids = set(batch.summary.get('processed_login_ids', []))
-    role, _ = Role.objects.get_or_create(
-        name=Role.RoleChoices.STUDENT,
-        defaults={'description': 'Student with access to the student portal.'},
-    )
+        chunk = records[offset:offset + chunk_size]
+        if not chunk:
+            raise ValueError('There are no records in the requested import chunk.')
 
-    # Generate missing identifiers while holding the singleton identity lock.
-    assigned = []
-    for row in chunk:
-        login_id = row['login_id'] or generate_login_id(
-            Role.RoleChoices.STUDENT,
-            reserved_ids=supplied_ids + [item['login_id'] for item in assigned],
-        )
-        assigned.append({'row': row, 'login_id': login_id})
-
-    chunk_ids = [item['login_id'] for item in assigned]
-    existing = set(
-        User.objects.annotate(normalized_login_id=Lower('login_id'))
-        .filter(normalized_login_id__in=[value.casefold() for value in chunk_ids])
-        .values_list('normalized_login_id', flat=True)
-    )
-    conflicts = [value for value in chunk_ids if value.casefold() in existing and value.casefold() not in processed_ids]
-    if conflicts:
-        raise ValueError(
-            'These Login IDs became assigned after preview: ' + ', '.join(conflicts[:10])
-            + '. No records in this chunk were created.'
+        supplied_ids = [row['login_id'] for row in records if row['login_id']]
+        processed_ids = set((batch.summary or {}).get('processed_login_ids', []))
+        role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.STUDENT,
+            defaults={'description': 'Student with access to the student portal.'},
         )
 
+        assigned = []
+        for row in chunk:
+            login_id = row['login_id'] or generate_login_id(
+                Role.RoleChoices.STUDENT,
+                reserved_ids=supplied_ids + [item['login_id'] for item in assigned],
+            )
+            assigned.append({'row': row, 'login_id': login_id})
+
+        chunk_ids = [item['login_id'] for item in assigned]
+        existing = set(
+            User.objects.annotate(normalized_login_id=Lower('login_id'))
+            .filter(normalized_login_id__in=[value.casefold() for value in chunk_ids])
+            .values_list('normalized_login_id', flat=True)
+        )
+        conflicts = [
+            value for value in chunk_ids
+            if value.casefold() in existing and value.casefold() not in processed_ids
+        ]
+        if conflicts:
+            raise ValueError(
+                'These Login IDs became assigned after preview: ' + ', '.join(conflicts[:10])
+                + '. No records in this chunk were created.'
+            )
+
+    # PBKDF2 is intentionally outside transaction.atomic. Each account still
+    # receives a different, cryptographically derived temporary password.
     users = []
     for item in assigned:
         row = item['row']
@@ -469,76 +498,117 @@ def commit_student_master_chunk(records, filename, fingerprint, uploaded_by, off
             login_id=login_id,
             email=None,
             username=str(uuid.uuid4()),
-            password=make_password(login_id),
             first_name=row['first_name'],
             last_name=row['last_name'],
             is_active=True,
             is_verified=False,
             must_change_password=True,
         )
+        temporary_password = student_import_temporary_password(
+            user_id=user.pk,
+            login_id=login_id,
+        )
+        user.password = make_password(temporary_password)
         users.append(user)
 
-    User.objects.bulk_create(users, batch_size=100)
+    # Keep the actual writes and progress update atomic. Recheck the batch
+    # offset and login IDs because another request may have won the race while
+    # password hashes were being calculated.
+    with transaction.atomic():
+        batch = StudentImportBatch.objects.select_for_update().get(
+            import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
+            fingerprint=fingerprint,
+        )
+        if batch.status == StudentImportBatch.Status.COMPLETED:
+            return batch, [], _student_import_progress(batch)
+        if offset < batch.processed_rows:
+            return batch, [], _student_import_progress(batch)
+        if offset > batch.processed_rows:
+            raise ValueError(
+                f'Import is awaiting chunk starting at row {batch.processed_rows + 1}; '
+                f'the submitted chunk starts at row {offset + 1}.'
+            )
+        if batch.status == StudentImportBatch.Status.FAILED:
+            raise ValueError('This import batch has failed. Resume it from Import History.')
 
-    UserRole.objects.bulk_create(
-        [UserRole(user_id=user.pk, role_id=role.pk) for user in users],
-        batch_size=100,
-    )
+        chunk_ids = [item['login_id'] for item in assigned]
+        existing = set(
+            User.objects.annotate(normalized_login_id=Lower('login_id'))
+            .filter(normalized_login_id__in=[value.casefold() for value in chunk_ids])
+            .values_list('normalized_login_id', flat=True)
+        )
+        processed_ids = set((batch.summary or {}).get('processed_login_ids', []))
+        conflicts = [
+            value for value in chunk_ids
+            if value.casefold() in existing and value.casefold() not in processed_ids
+        ]
+        if conflicts:
+            raise ValueError(
+                'These Login IDs became assigned before this chunk committed: '
+                + ', '.join(conflicts[:10]) + '. No records in this chunk were created.'
+            )
 
-    students = []
-    for item, user in zip(assigned, users):
-        row = item['row']
-        students.append(Student(
-            user_id=user.pk,
-            first_name=row['first_name'],
-            middle_name=row['middle_name'],
-            last_name=row['last_name'],
-            date_of_birth=row['date_of_birth'],
-            gender=row['gender'],
-            nationality=row['nationality'],
-            state_of_origin=row['state_of_origin'],
-            lga=row['lga'],
-            residential_address=row['residential_address'],
-            admission_date=row['admission_date'],
-            status=Student.StatusChoices.ACTIVE,
-        ))
-    Student.objects.bulk_create(students, batch_size=100)
+        User.objects.bulk_create(users, batch_size=5)
+        UserRole.objects.bulk_create(
+            [UserRole(user_id=user.pk, role_id=role.pk) for user in users],
+            batch_size=5,
+        )
 
-    created = [
-        {
-            'row_number': item['row']['row_number'],
-            'student_id': str(student.pk),
-            'name': f"{student.first_name} {student.last_name}",
-            'login_id': item['login_id'],
+        students = []
+        for item, user in zip(assigned, users):
+            row = item['row']
+            students.append(Student(
+                user_id=user.pk,
+                first_name=row['first_name'],
+                middle_name=row['middle_name'],
+                last_name=row['last_name'],
+                date_of_birth=row['date_of_birth'],
+                gender=row['gender'],
+                nationality=row['nationality'],
+                state_of_origin=row['state_of_origin'],
+                lga=row['lga'],
+                residential_address=row['residential_address'],
+                admission_date=row['admission_date'],
+                status=Student.StatusChoices.ACTIVE,
+            ))
+        Student.objects.bulk_create(students, batch_size=5)
+
+        created = [
+            {
+                'row_number': item['row']['row_number'],
+                'student_id': str(student.pk),
+                'name': f"{student.first_name} {student.last_name}",
+                'login_id': item['login_id'],
+            }
+            for item, student in zip(assigned, students)
+        ]
+
+        processed_ids.update(value.casefold() for value in chunk_ids)
+        imported_students = list((batch.summary or {}).get('imported_students', []))
+        imported_students.extend([
+            {
+                'login_id': item['login_id'],
+                'first_name': item['row']['first_name'],
+                'middle_name': item['row'].get('middle_name') or '',
+                'last_name': item['row']['last_name'],
+                'gender': item['row'].get('gender') or '',
+            }
+            for item in assigned
+        ])
+        batch.summary = {
+            **(batch.summary or {}),
+            'processed_login_ids': sorted(processed_ids),
+            'imported_students': imported_students,
+            'student_import_credential_scheme': 'HMAC_V1',
         }
-        for item, student in zip(assigned, students)
-    ]
-
-    processed_ids.update(value.casefold() for value in chunk_ids)
-    imported_students = list((batch.summary or {}).get('imported_students', []))
-    imported_students.extend([
-        {
-            'login_id': item['login_id'],
-            'first_name': item['row']['first_name'],
-            'middle_name': item['row'].get('middle_name') or '',
-            'last_name': item['row']['last_name'],
-            'gender': item['row'].get('gender') or '',
-        }
-        for item in assigned
-    ])
-    batch.summary = {
-        **(batch.summary or {}),
-        'processed_login_ids': sorted(processed_ids),
-        'imported_students': imported_students,
-    }
-    batch.processed_rows += len(chunk)
-    batch.created_count += len(chunk)
-    if batch.processed_rows >= batch.total_rows:
-        batch.status = StudentImportBatch.Status.COMPLETED
-    batch.save(update_fields=[
-        'summary', 'processed_rows', 'created_count', 'status', 'updated_at',
-    ])
-    return batch, created, _student_import_progress(batch)
+        batch.processed_rows += len(chunk)
+        batch.created_count += len(chunk)
+        if batch.processed_rows >= batch.total_rows:
+            batch.status = StudentImportBatch.Status.COMPLETED
+        batch.save(update_fields=[
+            'summary', 'processed_rows', 'created_count', 'status', 'updated_at',
+        ])
+        return batch, created, _student_import_progress(batch)
 
 
 @transaction.atomic

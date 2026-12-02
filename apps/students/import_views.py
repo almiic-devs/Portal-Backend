@@ -6,6 +6,7 @@ from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from django.contrib.auth import get_user_model
+from django.contrib.auth.hashers import check_password
 from django.db import transaction
 from django.db.models.functions import Lower
 from datetime import date, datetime
@@ -13,8 +14,8 @@ from datetime import date, datetime
 from apps.accounts.permissions import IsAdminOrSuperAdmin
 from .importers import (
     MAX_UPLOAD_BYTES, commit_enrolment_chunk, commit_student_master_chunk,
-    file_fingerprint, serialise_preview, validate_enrolments,
-    validate_student_master,
+    file_fingerprint, serialise_preview, student_import_temporary_password,
+    validate_enrolments, validate_student_master,
 )
 from .models import Student, StudentImportBatch
 from openpyxl import Workbook
@@ -267,11 +268,11 @@ class StudentMasterImportProcessChunkView(APIView):
 
     def post(self, request, batch_id):
         try:
-            chunk_size = int(request.data.get('chunk_size') or 20)
+            chunk_size = int(request.data.get('chunk_size') or 3)
         except (TypeError, ValueError):
-            chunk_size = 20
-        if chunk_size < 1 or chunk_size > 30:
-            return Response({'success': False, 'message': 'Chunk size must be between 1 and 30.'}, status=status.HTTP_400_BAD_REQUEST)
+            chunk_size = 3
+        if chunk_size < 1 or chunk_size > 5:
+            return Response({'success': False, 'message': 'Student profile import chunk size must be between 1 and 5.'}, status=status.HTTP_400_BAD_REQUEST)
 
         batch = StudentImportBatch.objects.filter(
             pk=batch_id, import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
@@ -478,6 +479,7 @@ class EnrolmentImportProcessChunkView(APIView):
 
 
 class StudentImportCredentialsExportView(APIView):
+    """Export imported student details and, for new batches, first-login credentials."""
     permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
 
     def get(self, request, batch_id):
@@ -488,11 +490,8 @@ class StudentImportCredentialsExportView(APIView):
             return Response({'success': False, 'message': 'Student import batch was not found.'}, status=status.HTTP_404_NOT_FOUND)
         if batch.status != StudentImportBatch.Status.COMPLETED:
             return Response({'success': False, 'message': 'Student data can only be exported after the import is completed.'}, status=status.HTTP_409_CONFLICT)
-        workbook = Workbook()
-        sheet = workbook.active
-        sheet.title = 'Imported Students'
-        sheet.append(['Login ID / Student ID', 'First Name', 'Middle Name', 'Last Name', 'Gender'])
-        exported_rows = (batch.summary or {}).get('imported_students', [])
+
+        exported_rows = list((batch.summary or {}).get('imported_students', []))
         if not exported_rows:
             processed_ids = (batch.summary or {}).get('processed_login_ids', [])
             exported_rows = [
@@ -507,12 +506,68 @@ class StudentImportCredentialsExportView(APIView):
                     normalized_login_id=Lower('user__login_id'),
                 ).filter(normalized_login_id__in=processed_ids).order_by('user__login_id')
             ]
-        for student in exported_rows:
-            sheet.append([student.get('login_id', ''), student.get('first_name', ''), student.get('middle_name', ''), student.get('last_name', ''), student.get('gender', '')])
+
+        workbook = Workbook()
+        sheet = workbook.active
+        sheet.title = 'Imported Students'
+        sheet.append([
+            'Login ID / Student ID', 'First Name', 'Middle Name',
+            'Last Name', 'Gender', 'Temporary Password',
+        ])
+
+        login_ids = [str(row.get('login_id') or '').strip() for row in exported_rows if row.get('login_id')]
+        users_by_login = {
+            user.login_id.casefold(): user
+            for user in get_user_model().objects.filter(login_id__in=login_ids)
+        }
+        # The summary is case-preserving; use a case-insensitive fallback for
+        # accounts whose login IDs were normalised after import.
+        if len(users_by_login) != len(login_ids):
+            users_by_login = {
+                user.login_id.casefold(): user
+                for user in get_user_model().objects.annotate(
+                    normalized_login_id=Lower('login_id'),
+                ).filter(normalized_login_id__in=[value.casefold() for value in login_ids])
+            }
+
+        has_recoverable_credentials = (
+            (batch.summary or {}).get('student_import_credential_scheme') == 'HMAC_V1'
+        )
+        for row in exported_rows:
+            login_id = str(row.get('login_id') or '').strip()
+            user = users_by_login.get(login_id.casefold())
+            temporary_password = ''
+            if has_recoverable_credentials and user and getattr(user, 'must_change_password', False):
+                candidate_password = student_import_temporary_password(user.pk, user.login_id)
+                # Only export it if it still matches the stored hash. This avoids
+                # showing a stale import password after an administrator reset.
+                if check_password(candidate_password, user.password):
+                    temporary_password = candidate_password
+            sheet.append([
+                login_id,
+                row.get('first_name', ''),
+                row.get('middle_name', ''),
+                row.get('last_name', ''),
+                row.get('gender', ''),
+                temporary_password,
+            ])
+
+        notes = workbook.create_sheet('Read me')
+        notes.append(['Important credential handling'])
+        notes.append(['Temporary passwords are populated only for accounts created by the current secure-import version.'])
+        notes.append(['Blank temporary password means this account predates the credential export change, is no longer awaiting first login, or could not be matched.'])
+        notes.append(['Distribute this workbook only to authorised recipients and delete local copies after credentials have been delivered.'])
+        notes.column_dimensions['A'].width = 110
+
         output = BytesIO()
         workbook.save(output)
-        response = HttpResponse(output.getvalue(), content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet')
-        response['Content-Disposition'] = f'attachment; filename="student_import_{batch.pk}_records.xlsx"'
+        response = HttpResponse(
+            output.getvalue(),
+            content_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        )
+        response['Content-Disposition'] = f'attachment; filename="student_import_{batch.pk}_records_and_credentials.xlsx"'
+        response['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
+        response['Pragma'] = 'no-cache'
         return response
 
 
