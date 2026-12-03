@@ -1,3 +1,4 @@
+from apps.accounts.role_utils import has_role, has_any_role
 from rest_framework import permissions
 
 class IsAdminPortalUser(permissions.BasePermission):
@@ -12,7 +13,7 @@ class IsAdminPortalUser(permissions.BasePermission):
             return False
         if user.is_superuser:
             return True
-        return user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists()
+        return has_any_role(user, {'SUPER_ADMIN', 'ADMIN'})
 
 
 class IsStaffPortalUser(permissions.BasePermission):
@@ -26,7 +27,7 @@ class IsStaffPortalUser(permissions.BasePermission):
         if not user or not user.is_authenticated:
             return False
         return (
-            user.roles.filter(name='STAFF').exists()
+            has_role(user, 'STAFF')
             and hasattr(user, 'staff_profile')
             and user.staff_profile is not None
         )
@@ -43,7 +44,7 @@ class IsStudentPortalUser(permissions.BasePermission):
         if not user or not user.is_authenticated:
             return False
         return (
-            user.roles.filter(name='STUDENT').exists()
+            has_role(user, 'STUDENT')
             and hasattr(user, 'student_profile')
             and user.student_profile is not None
         )
@@ -58,4 +59,4 @@ class IsParentPortalUser(permissions.BasePermission):
         user = request.user
         if not user or not user.is_authenticated:
             return False
-        return user.roles.filter(name='PARENT').exists()
+        return has_role(user, 'PARENT')

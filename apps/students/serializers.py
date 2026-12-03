@@ -109,6 +109,100 @@ class StudentReadSerializer(StudentSerializer):
         read_only_fields = fields
 
 
+class StudentListSessionSerializer(serializers.ModelSerializer):
+    """Small session representation used by student directory rows."""
+    class Meta:
+        model = AcademicSession
+        fields = ['id', 'name']
+        read_only_fields = fields
+
+
+class StudentListClassSerializer(serializers.ModelSerializer):
+    """Small class representation used by student directory rows."""
+    class Meta:
+        model = Class
+        fields = ['id', 'name', 'code']
+        read_only_fields = fields
+
+
+class StudentListClassArmSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = ClassArm
+        fields = ['id', 'name']
+        read_only_fields = fields
+
+
+class StudentListEnrollmentSerializer(serializers.ModelSerializer):
+    academic_session_details = StudentListSessionSerializer(source='academic_session', read_only=True)
+    class_details = StudentListClassSerializer(source='class_obj', read_only=True)
+    class_arm_details = StudentListClassArmSerializer(source='class_arm', read_only=True)
+
+    class Meta:
+        model = StudentEnrollment
+        fields = [
+            'id', 'academic_session', 'academic_session_details', 'class_obj',
+            'class_details', 'class_arm', 'class_arm_details', 'enrollment_date', 'status'
+        ]
+        read_only_fields = fields
+
+
+class StudentListUserSerializer(serializers.ModelSerializer):
+    roles = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = ['id', 'login_id', 'email', 'is_verified', 'is_active', 'is_superuser', 'roles']
+        read_only_fields = fields
+
+    def get_roles(self, obj):
+        return [{'id': str(role.pk), 'name': role.name} for role in obj.roles.all()]
+
+
+class StudentListSerializer(serializers.ModelSerializer):
+    """Minimal student directory row. Full profile data remains on retrieve."""
+    admission_number = serializers.CharField(source='user.login_id', read_only=True)
+    email = serializers.EmailField(source='user.email', read_only=True)
+    gender_display = serializers.CharField(source='get_gender_display', read_only=True)
+    status_display = serializers.CharField(source='get_status_display', read_only=True)
+    is_super_admin = serializers.SerializerMethodField()
+    current_enrollment = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Student
+        fields = [
+            'id', 'admission_number', 'email', 'first_name', 'middle_name',
+            'last_name', 'gender', 'gender_display', 'passport_photograph',
+            'admission_date', 'status', 'status_display', 'is_super_admin',
+            'current_enrollment',
+        ]
+        read_only_fields = fields
+
+    def get_is_super_admin(self, obj):
+        user = obj.user
+        if user.is_superuser:
+            return True
+        return any(role.name == 'SUPER_ADMIN' for role in user.roles.all())
+
+    def get_current_enrollment(self, obj):
+        # The view prefetches at most one enrollment and its three lookup relations.
+        records = getattr(obj, '_list_enrollments', None) or []
+        if not records:
+            return None
+        record = records[0]
+        return {
+            'id': str(record.pk),
+            'academic_session_id': str(record.academic_session_id) if record.academic_session_id else None,
+            'academic_session_name': record.academic_session.name if record.academic_session_id else None,
+            'class_id': str(record.class_obj_id) if record.class_obj_id else None,
+            'class_name': record.class_obj.name if record.class_obj_id else None,
+            'class_code': record.class_obj.code if record.class_obj_id else None,
+            'class_arm_id': str(record.class_arm_id) if record.class_arm_id else None,
+            'class_arm_name': record.class_arm.name if record.class_arm_id else None,
+            'enrollment_date': record.enrollment_date,
+            'status': record.status,
+        }
+
+
 class InitialEnrollmentInputSerializer(serializers.Serializer):
     class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=True)
     class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)

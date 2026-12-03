@@ -152,6 +152,21 @@ class ClassSubjectSerializer(serializers.ModelSerializer):
         return attrs
 
 
+class ClassListSerializer(serializers.ModelSerializer):
+    """Compact class directory representation with database-computed counts."""
+    education_level_display = serializers.CharField(source='get_education_level_display', read_only=True)
+    arms_count = serializers.IntegerField(read_only=True)
+    class_subjects_count = serializers.IntegerField(read_only=True)
+
+    class Meta:
+        model = Class
+        fields = [
+            'id', 'name', 'code', 'education_level', 'education_level_display',
+            'description', 'is_active', 'arms_count', 'class_subjects_count'
+        ]
+        read_only_fields = fields
+
+
 class ClassSerializer(serializers.ModelSerializer):
     arms = ClassArmSerializer(many=True, read_only=True)
     class_subjects = ClassSubjectSerializer(many=True, read_only=True)

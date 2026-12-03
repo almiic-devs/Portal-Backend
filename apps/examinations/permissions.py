@@ -1,3 +1,4 @@
+from apps.accounts.role_utils import has_role, has_any_role
 from rest_framework import permissions
 from django.db.models import Q
 from apps.students.models import StudentGuardian
@@ -17,7 +18,7 @@ class IsExamAdminOrReadOnly(permissions.BasePermission):
             return True
         if request.user.is_superuser:
             return True
-        return request.user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists()
+        return has_any_role(request.user, {'SUPER_ADMIN', 'ADMIN'})
 
 
 class IsTeacherOrExamAdmin(permissions.BasePermission):
@@ -31,10 +32,10 @@ class IsTeacherOrExamAdmin(permissions.BasePermission):
         user = request.user
         if not user or not user.is_authenticated:
             return False
-        if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
             return True
 
-        is_teacher = user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile')
+        is_teacher = has_role(user, 'STAFF') and hasattr(user, 'staff_profile')
         if not is_teacher:
             return False
 
@@ -59,18 +60,18 @@ class CanAccessResultRecord(permissions.BasePermission):
         if not user or not user.is_authenticated:
             return False
 
-        if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
             return True
 
         # Staff, students and parents are read-only on result resources.
-        if user.roles.filter(name__in=['STAFF', 'STUDENT', 'PARENT']).exists():
+        if has_any_role(user, {'STAFF', 'STUDENT', 'PARENT'}):
             return request.method in permissions.SAFE_METHODS
 
         return False
 
     def has_object_permission(self, request, view, obj):
         user = request.user
-        if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
             return True
 
         if request.method not in permissions.SAFE_METHODS:
@@ -80,7 +81,7 @@ class CanAccessResultRecord(permissions.BasePermission):
         student = enrollment.student
 
         # Staff check: assigned to the class or subject in that session
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             assignments = TeacherAssignment.objects.filter(
                 staff=user.staff_profile,
                 academic_session=enrollment.academic_session,
@@ -100,14 +101,14 @@ class CanAccessResultRecord(permissions.BasePermission):
             return assignments.exists()
 
         # Student check: must own the profile AND result must be published
-        if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
+        if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
             return (
                 user.student_profile.id == student.id
                 and obj.status in self.PUBLISHED_STATES
             )
 
         # Parent check: must be linked via StudentGuardian AND result must be published
-        if user.roles.filter(name='PARENT').exists():
+        if has_role(user, 'PARENT'):
             is_linked = StudentGuardian.objects.filter(
                 student=student,
                 guardian=user

@@ -1,3 +1,4 @@
+from apps.accounts.role_utils import has_role, has_any_role
 from django.db.models import Q
 from rest_framework import permissions
 
@@ -49,17 +50,17 @@ class IsStudentAdminOrAuthorizedStaff(permissions.BasePermission):
         user = request.user
         if not user or not user.is_authenticated:
             return False
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return True
 
-        if user.roles.filter(name__in=['STAFF', 'STUDENT', 'PARENT']).exists():
+        if has_any_role(user, {'STAFF', 'STUDENT', 'PARENT'}):
             return request.method in permissions.SAFE_METHODS
 
         return False
 
     def has_object_permission(self, request, view, obj):
         user = request.user
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return True
 
         if request.method not in permissions.SAFE_METHODS:
@@ -71,16 +72,16 @@ class IsStudentAdminOrAuthorizedStaff(permissions.BasePermission):
         if not student:
             return False
 
-        if user.roles.filter(name='STAFF').exists():
+        if has_role(user, 'STAFF'):
             return get_staff_authorized_student_queryset(
                 user,
                 Student.objects.filter(pk=student.pk),
             ).exists()
 
-        if user.roles.filter(name='STUDENT').exists():
+        if has_role(user, 'STUDENT'):
             return hasattr(user, 'student_profile') and user.student_profile == student
 
-        if user.roles.filter(name='PARENT').exists():
+        if has_role(user, 'PARENT'):
             return StudentGuardian.objects.filter(student=student, guardian=user).exists()
 
         return False

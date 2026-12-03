@@ -160,6 +160,65 @@ class StaffSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'user', 'staff_id', 'email', 'created_at', 'updated_at']
 
 
+class StaffListUserSerializer(serializers.ModelSerializer):
+    """Small account summary required by the staff directory UI."""
+    is_super_admin = serializers.SerializerMethodField()
+
+    class Meta:
+        model = User
+        fields = [
+            'id', 'login_id', 'email', 'is_verified',
+            'is_active', 'is_superuser', 'is_super_admin',
+        ]
+        read_only_fields = fields
+
+    def get_is_super_admin(self, obj):
+        # StaffViewSet prefetches user__roles for list requests, so this
+        # check uses the prefetched role collection rather than an N+1 query.
+        return any(role.name == 'SUPER_ADMIN' for role in obj.roles.all())
+
+
+class StaffListSerializer(serializers.ModelSerializer):
+    """Compact staff directory row with account and latest-employment summaries."""
+    user = StaffListUserSerializer(read_only=True)
+    current_employment = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Staff
+        fields = [
+            'id', 'user', 'first_name', 'middle_name', 'last_name',
+            'gender', 'passport_photograph', 'phone_number',
+            'current_employment',
+        ]
+        read_only_fields = fields
+
+    def get_current_employment(self, obj):
+        records = getattr(obj, '_list_employment_records', None) or []
+        if not records:
+            return None
+        record = records[0]
+        return {
+            'department': {
+                'id': str(record.department_id),
+                'name': record.department.name,
+            } if record.department_id else None,
+            'designation': {
+                'id': str(record.designation_id),
+                'name': record.designation.name,
+            } if record.designation_id else None,
+            'employment_type': record.employment_type,
+            'start_date': record.start_date,
+            'end_date': record.end_date,
+            'status': record.status,
+            'status_display': record.get_status_display(),
+        }
+
+
+class StaffDetailSerializer(StaffSerializer):
+    """Explicit full staff detail representation."""
+    pass
+
+
 class StaffReadSerializer(StaffSerializer):
     """Read serializer for staff self-access; excludes internal admin notes."""
 

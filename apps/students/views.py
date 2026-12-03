@@ -6,7 +6,7 @@ from rest_framework.exceptions import MethodNotAllowed, ValidationError
 from drf_spectacular.utils import extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.filters import SearchFilter, OrderingFilter
 
@@ -16,6 +16,7 @@ from .models import Student, StudentGuardian, StudentEnrollment, StudentDocument
 from .serializers import (
     StudentSerializer,
     StudentReadSerializer,
+    StudentListSerializer,
     StudentProvisioningSerializer,
     StudentDocumentSerializer,
     StudentPromotionSerializer,
@@ -59,10 +60,7 @@ class IsStudentEnrollmentAccess(permissions.BasePermission):
 
 
 class StudentViewSet(viewsets.ModelViewSet):
-    queryset = Student.objects.select_related('user').prefetch_related(
-        'guardians__guardian', 'enrollments__academic_session',
-        'enrollments__class_obj', 'enrollments__class_arm', 'documents'
-    ).all()
+    queryset = Student.objects.select_related('user').all()
     serializer_class = StudentSerializer
     permission_classes = [permissions.IsAuthenticated, IsStudentAdminOrAuthorizedStaff]
     filterset_class = StudentFilter
@@ -89,6 +87,8 @@ class StudentViewSet(viewsets.ModelViewSet):
         )
 
     def get_serializer_class(self):
+        if self.action == 'list':
+            return StudentListSerializer
         user = self.request.user
         roles = getattr(user, 'roles', None)
         if getattr(user, 'is_superuser', False) or (roles and roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()):
@@ -98,7 +98,21 @@ class StudentViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
+        qs = super().get_queryset().select_related('user').prefetch_related(None)
+        if self.action == 'list':
+            list_enrollments = StudentEnrollment.objects.select_related(
+                'academic_session', 'class_obj', 'class_arm'
+            ).order_by('-academic_session__start_date', '-created_at')[:1]
+            qs = qs.prefetch_related(
+                'user__roles',
+                Prefetch('enrollments', queryset=list_enrollments, to_attr='_list_enrollments')
+            )
+        elif self.action == 'retrieve':
+            qs = qs.prefetch_related(
+                'user__roles', 'guardians__guardian__roles', 'enrollments__academic_session__terms',
+                'enrollments__class_obj__arms', 'enrollments__class_obj__class_subjects__subject',
+                'enrollments__class_arm', 'documents__uploaded_by'
+            )
         if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
             return qs
         if user.roles.filter(name='STAFF').exists():

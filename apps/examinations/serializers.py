@@ -303,10 +303,26 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
         return f"{s.last_name}, {s.first_name} {s.middle_name or ''}".strip()
 
     def get_subject_results(self, obj) -> list[dict]:
-        results = StudentResult.objects.filter(
-            student_enrollment=obj.student_enrollment,
-            academic_term=obj.academic_term
-        ).select_related('subject').order_by('subject__name')
+        # StudentTermSummaryViewSet prefetches all subject results for the
+        # page's enrollments in one query. Filter the prefetched collection
+        # by this summary's term without issuing a per-summary query.
+        results = getattr(
+            obj.student_enrollment,
+            '_prefetched_subject_results',
+            None,
+        )
+        if results is None:
+            # Preserve correctness for serializer use outside the optimised
+            # viewset (for example, isolated serializer usage in tests).
+            results = StudentResult.objects.filter(
+                student_enrollment=obj.student_enrollment,
+                academic_term=obj.academic_term,
+            ).select_related('subject').order_by('subject__name')
+        else:
+            results = [
+                result for result in results
+                if result.academic_term_id == obj.academic_term_id
+            ]
         return StudentResultSerializer(results, many=True).data
 
 

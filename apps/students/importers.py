@@ -509,7 +509,11 @@ def commit_student_master_chunk(records, filename, fingerprint, uploaded_by, off
         )
         IdentitySettings.objects.select_for_update().get(pk=1)
 
-        batch = StudentImportBatch.objects.select_for_update().filter(
+        batch = StudentImportBatch.objects.select_for_update().only(
+            'id', 'import_type', 'fingerprint', 'status',
+            'total_rows', 'processed_rows', 'created_count',
+            'error_count', 'summary',
+        ).filter(
             import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
             fingerprint=fingerprint,
         ).first()
@@ -606,7 +610,11 @@ def commit_student_master_chunk(records, filename, fingerprint, uploaded_by, off
     # offset and login IDs because another request may have won the race while
     # password hashes were being calculated.
     with transaction.atomic():
-        batch = StudentImportBatch.objects.select_for_update().get(
+        batch = StudentImportBatch.objects.select_for_update().only(
+            'id', 'import_type', 'fingerprint', 'status',
+            'total_rows', 'processed_rows', 'created_count',
+            'error_count', 'summary',
+        ).get(
             import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
             fingerprint=fingerprint,
         )
@@ -753,7 +761,11 @@ def commit_enrolments(records, filename, fingerprint, uploaded_by):
 @transaction.atomic
 def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0, chunk_size=5):
     """Commit one resumable annual-enrolment chunk using batched lookups and writes."""
-    batch = StudentImportBatch.objects.select_for_update().filter(
+    batch = StudentImportBatch.objects.select_for_update().only(
+        'id', 'import_type', 'fingerprint', 'status',
+        'total_rows', 'processed_rows', 'created_count',
+        'error_count', 'summary',
+    ).filter(
         import_type=StudentImportBatch.ImportType.ENROLMENT, fingerprint=fingerprint,
     ).first()
     if batch is None:
@@ -780,7 +792,9 @@ def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0
     class_keys = {item['class_name'].casefold() for item in chunk}
 
     students_by_login = {}
-    for student in Student.objects.select_related('user').annotate(
+    for student in Student.objects.select_related('user').only(
+        'id', 'first_name', 'last_name', 'user_id', 'user__id', 'user__login_id',
+    ).annotate(
         _import_key=Lower('user__login_id'),
     ).filter(_import_key__in=login_keys):
         students_by_login.setdefault(student.user.login_id.casefold(), student)

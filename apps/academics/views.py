@@ -1,10 +1,13 @@
+from apps.accounts.role_utils import has_role, has_any_role
 from rest_framework import viewsets, permissions, status
+from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import ValidationError
 from rest_framework.views import APIView
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
+from django.db.models import Count, Q
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -24,6 +27,7 @@ from .serializers import (
     AcademicSessionSerializer,
     AcademicTermSerializer,
     ClassSerializer,
+    ClassListSerializer,
     ClassArmSerializer,
     SubjectSerializer,
     ClassSubjectSerializer
@@ -50,7 +54,7 @@ class IsAdminOrReadOnly(permissions.BasePermission):
         if request.method in permissions.SAFE_METHODS:
             return request.user and request.user.is_authenticated
         return request.user and request.user.is_authenticated and (
-            request.user.is_superuser or request.user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()
+            request.user.is_superuser or has_any_role(request.user, {'ADMIN', 'SUPER_ADMIN'})
         )
 
 
@@ -125,13 +129,43 @@ class AcademicTermViewSet(viewsets.ModelViewSet):
 
 
 class ClassViewSet(viewsets.ModelViewSet):
-    queryset = Class.objects.prefetch_related('arms', 'class_subjects').all()
+    queryset = Class.objects.all()
     serializer_class = ClassSerializer
     permission_classes = [IsAdminOrReadOnly]
     filterset_class = ClassFilter
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     search_fields = ['name', 'code']
     ordering_fields = ['display_order', 'name']
+
+    def get_serializer_class(self):
+        if self.action == 'list' and self.request.query_params.get('compact', '').lower() in {'1', 'true', 'yes'}:
+            return ClassListSerializer
+        return ClassSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        if self.action == 'list' and self.request.query_params.get('compact', '').lower() in {'1', 'true', 'yes'}:
+            return queryset.annotate(
+                arms_count=Count('arms', distinct=True),
+                class_subjects_count=Count('class_subjects', distinct=True),
+            )
+        if self.action == 'retrieve':
+            return queryset.prefetch_related(
+                'arms', 'class_subjects__subject'
+            )
+        return queryset
+
+    @action(detail=False, methods=['get'], url_path='statistics')
+    def statistics(self, request):
+        'Return class directory totals without downloading every class record.'
+        totals = Class.objects.aggregate(
+            total_classes=Count('id', distinct=True),
+            active_classes=Count('id', distinct=True, filter=Q(is_active=True)),
+            inactive_classes=Count('id', distinct=True, filter=Q(is_active=False)),
+            total_arms=Count('arms', distinct=True),
+            total_assignments=Count('class_subjects', distinct=True),
+        )
+        return Response(totals)
 
     @transaction.atomic
     def perform_update(self, serializer):

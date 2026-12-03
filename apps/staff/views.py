@@ -5,11 +5,12 @@ from rest_framework.exceptions import MethodNotAllowed, ValidationError
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
-from django.db.models import Q
+from django.db.models import Q, Prefetch, Exists, OuterRef
 from django.db.models.deletion import ProtectedError
 
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
+from apps.accounts.role_utils import has_role, has_any_role
 from apps.accounts.profile_permissions import assert_can_edit_user_profile
 from apps.academics.models import SchoolSettings
 from apps.students.models import StudentEnrollment, StudentGuardian
@@ -27,6 +28,8 @@ from .serializers import (
     DesignationSerializer,
     StaffSerializer,
     StaffReadSerializer,
+    StaffListSerializer,
+    StaffDetailSerializer,
     StaffProvisioningSerializer,
     StaffEmploymentSerializer,
     TeacherAssignmentSerializer,
@@ -45,7 +48,7 @@ class IsStaffAdminOrReadOnly(permissions.BasePermission):
         if request.method in permissions.SAFE_METHODS:
             return request.user and request.user.is_authenticated
         return request.user and request.user.is_authenticated and (
-            request.user.is_superuser or request.user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()
+            request.user.is_superuser or has_any_role(request.user, {'ADMIN', 'SUPER_ADMIN'})
         )
 
 
@@ -94,11 +97,7 @@ class DesignationViewSet(viewsets.ModelViewSet):
 
 
 class StaffViewSet(viewsets.ModelViewSet):
-    queryset = Staff.objects.select_related('user').prefetch_related(
-        'employment_records__department', 'employment_records__designation',
-        'teaching_assignments__academic_session', 'teaching_assignments__class_obj',
-        'teaching_assignments__subject', 'qualifications', 'documents'
-    ).all()
+    queryset = Staff.objects.select_related('user').all()
     serializer_class = StaffSerializer
     # Staff members have a dedicated, restricted self-service endpoint under
     # /api/v1/profile/staff/.  The administrative endpoint must not expose
@@ -131,18 +130,41 @@ class StaffViewSet(viewsets.ModelViewSet):
         )
 
     def get_serializer_class(self):
+        if self.action == 'list':
+            return StaffListSerializer
         user = self.request.user
         roles = getattr(user, 'roles', None)
-        if getattr(user, 'is_superuser', False) or (roles and roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()):
-            return StaffSerializer
+        if getattr(user, 'is_superuser', False) or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
+            return StaffDetailSerializer if self.action == 'retrieve' else StaffSerializer
         return StaffReadSerializer
 
     def get_queryset(self):
         user = self.request.user
-        qs = super().get_queryset()
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        qs = super().get_queryset().select_related('user').prefetch_related(None)
+        if self.action == 'list':
+            employment = StaffEmployment.objects.select_related(
+                'department', 'designation'
+            ).only(
+                'id', 'staff_id', 'department_id', 'designation_id',
+                'employment_type', 'start_date', 'end_date', 'status',
+                'department__id', 'department__name',
+                'designation__id', 'designation__name',
+            ).order_by('-start_date', '-created_at')[:1]
+            qs = qs.prefetch_related(
+                'user__roles',
+                Prefetch('employment_records', queryset=employment, to_attr='_list_employment_records')
+            )
+        elif self.action == 'retrieve':
+            qs = qs.prefetch_related(
+                'user__roles', 'employment_records__department', 'employment_records__designation',
+                'teaching_assignments__academic_session__terms', 'teaching_assignments__class_obj__arms',
+                'teaching_assignments__class_obj__class_subjects__subject',
+                'teaching_assignments__class_arm', 'teaching_assignments__subject',
+                'qualifications', 'documents__uploaded_by'
+            )
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return qs.distinct()
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             return qs.filter(pk=user.staff_profile.pk).distinct()
         return qs.none()
 
@@ -222,9 +244,9 @@ class StaffEmploymentViewSet(viewsets.ModelViewSet):
         staff_id = self.request.query_params.get('staff')
         if staff_id:
             qs = qs.filter(staff_id=staff_id)
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return qs
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             return qs.filter(staff=user.staff_profile)
         return qs.none()
 
@@ -252,9 +274,9 @@ class StaffQualificationViewSet(viewsets.ModelViewSet):
         staff_id = self.request.query_params.get('staff')
         if staff_id:
             qs = qs.filter(staff_id=staff_id)
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return qs
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             return qs.filter(staff=user.staff_profile)
         return qs.none()
 
@@ -286,9 +308,9 @@ class StaffDocumentViewSet(viewsets.ModelViewSet):
         staff_id = self.request.query_params.get('staff')
         if staff_id:
             qs = qs.filter(staff_id=staff_id)
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return qs
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             return qs.filter(staff=user.staff_profile)
         return qs.none()
 
@@ -323,18 +345,18 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
         user = self.request.user
         queryset = super().get_queryset()
 
-        if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'ADMIN', 'SUPER_ADMIN'}):
             return queryset
 
-        if user.roles.filter(name='STAFF').exists():
+        if has_role(user, 'STAFF'):
             if hasattr(user, 'staff_profile'):
                 return queryset.filter(staff=user.staff_profile)
             return queryset.none()
 
         student_ids = set()
-        if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
+        if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
             student_ids.add(user.student_profile.id)
-        if user.roles.filter(name='PARENT').exists():
+        if has_role(user, 'PARENT'):
             student_ids.update(
                 StudentGuardian.objects.filter(guardian=user).values_list('student_id', flat=True)
             )
@@ -347,24 +369,24 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
                 StudentEnrollment.EnrollmentStatus.ENROLLED,
                 StudentEnrollment.EnrollmentStatus.REPEATING,
             ],
+            academic_session_id=OuterRef('academic_session_id'),
+            class_obj_id=OuterRef('class_obj_id'),
+        ).filter(
+            Q(class_arm__isnull=True) | Q(class_arm_id=OuterRef('class_arm_id'))
         )
+
         current_session_id = SchoolSettings.load().current_session_id
         if current_session_id:
             enrollments = enrollments.filter(academic_session_id=current_session_id)
 
-        assignment_scope = Q(pk__in=[])
-        for enrollment in enrollments.values('academic_session_id', 'class_obj_id', 'class_arm_id'):
-            scope = Q(
-                academic_session_id=enrollment['academic_session_id'],
-                class_obj_id=enrollment['class_obj_id'],
-            )
-            if enrollment['class_arm_id']:
-                scope &= Q(class_arm__isnull=True) | Q(class_arm_id=enrollment['class_arm_id'])
-            else:
-                scope &= Q(class_arm__isnull=True)
-            assignment_scope |= scope
-
-        return queryset.filter(is_active=True).filter(assignment_scope).distinct()
+        # Keep the assignment-to-enrolment scope in SQL. The previous Python
+        # loop materialised every matching enrolment and generated a potentially
+        # large OR expression for the assignment query.
+        return queryset.filter(
+            is_active=True
+        ).filter(
+            Exists(enrollments)
+        )
 
 
     def perform_create(self, serializer):

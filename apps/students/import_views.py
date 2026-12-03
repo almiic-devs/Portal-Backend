@@ -216,7 +216,12 @@ class StudentMasterImportCommitView(APIView):
     def post(self, request):
         batch_id = request.data.get('batch_id')
         fingerprint = str(request.data.get('fingerprint') or '')
-        query = StudentImportBatch.objects.filter(import_type=StudentImportBatch.ImportType.STUDENT_MASTER)
+        query = StudentImportBatch.objects.filter(
+            import_type=StudentImportBatch.ImportType.STUDENT_MASTER,
+        ).only(
+            'id', 'import_type', 'fingerprint', 'status', 'total_rows',
+            'processed_rows', 'created_count', 'error_count', 'summary',
+        )
         batch = query.filter(pk=batch_id).first() if batch_id else query.filter(fingerprint=fingerprint).first()
         if not batch:
             return Response({'success': False, 'message': 'The validated import job was not found. Upload and validate the workbook again.'}, status=status.HTTP_404_NOT_FOUND)
@@ -401,10 +406,14 @@ class EnrolmentImportCommitView(APIView):
     def post(self, request):
         batch_id = request.data.get('batch_id')
         fingerprint = str(request.data.get('fingerprint') or '')
-        batch = StudentImportBatch.objects.filter(
-            pk=batch_id, import_type=StudentImportBatch.ImportType.ENROLMENT,
-        ).first() if batch_id else StudentImportBatch.objects.filter(
-            fingerprint=fingerprint, import_type=StudentImportBatch.ImportType.ENROLMENT,
+        batch_query = StudentImportBatch.objects.filter(
+            import_type=StudentImportBatch.ImportType.ENROLMENT,
+        ).only(
+            'id', 'import_type', 'fingerprint', 'status', 'total_rows',
+            'processed_rows', 'created_count', 'error_count', 'summary',
+        )
+        batch = batch_query.filter(pk=batch_id).first() if batch_id else batch_query.filter(
+            fingerprint=fingerprint,
         ).first()
         if not batch:
             return Response({'success': False, 'message': 'The validated annual enrolment job was not found.'}, status=status.HTTP_404_NOT_FOUND)
@@ -601,14 +610,22 @@ class StudentImportBatchListView(APIView):
     permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
 
     def get(self, request):
-        batches = StudentImportBatch.objects.select_related('uploaded_by')[:50]
+        batches = StudentImportBatch.objects.select_related('uploaded_by').only(
+            'id', 'import_type', 'filename', 'status', 'total_rows',
+            'processed_rows', 'created_count', 'error_count', 'created_at',
+            'summary', 'uploaded_by_id',
+            'uploaded_by__id', 'uploaded_by__first_name', 'uploaded_by__last_name',
+        ).order_by('-created_at')[:50]
         return Response({
             'count': len(batches),
             'results': [{
                 'id': str(batch.pk), 'import_type': batch.import_type,
                 'filename': batch.filename, 'status': batch.status,
                 'total_rows': batch.total_rows, 'processed_rows': batch.processed_rows, 'created_count': batch.created_count,
-                'resumable': bool(batch.payload) and batch.status != StudentImportBatch.Status.COMPLETED,
+                'resumable': (
+                    batch.status != StudentImportBatch.Status.COMPLETED
+                    and batch.processed_rows < batch.total_rows
+                ),
                 'error_count': batch.error_count, 'created_at': batch.created_at,
                 'uploaded_by': batch.uploaded_by.get_full_name() if batch.uploaded_by else None,
                 'summary': {'failure_message': (batch.summary or {}).get('failure_message', '')},

@@ -5,7 +5,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
-from django.db.models import Q
+from django.db.models import Q, Prefetch
 from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.shortcuts import get_object_or_404
@@ -18,6 +18,7 @@ from drf_spectacular.utils import (
 from drf_spectacular.types import OpenApiTypes
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
+from apps.accounts.role_utils import has_role, has_any_role
 from apps.academics.models import AcademicTerm, Class, ClassArm, Subject
 from apps.students.models import StudentGuardian, StudentEnrollment
 from apps.staff.models import TeacherAssignment
@@ -443,7 +444,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = super().get_queryset()
-        if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
             return qs
         if hasattr(user, 'staff_profile'):
             # Keep each assignment's session/class/subject/arm tuple intact.
@@ -565,10 +566,10 @@ class StudentResultViewSet(viewsets.ReadOnlyModelViewSet):
         qs = super().get_queryset()
         published_states = [ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED]
 
-        if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
             return qs
 
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             assignments = TeacherAssignment.objects.filter(
                 staff=user.staff_profile,
                 is_active=True,
@@ -591,13 +592,13 @@ class StudentResultViewSet(viewsets.ReadOnlyModelViewSet):
                 assignment_scope |= scope
             return qs.filter(assignment_scope)
 
-        if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
+        if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
             return qs.filter(
                 student_enrollment__student=user.student_profile,
                 status__in=published_states
             )
 
-        if user.roles.filter(name='PARENT').exists():
+        if has_role(user, 'PARENT'):
             linked_students = StudentGuardian.objects.filter(guardian=user).values_list('student_id', flat=True)
             return qs.filter(
                 student_enrollment__student_id__in=linked_students,
@@ -636,6 +637,12 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
         'student_enrollment__class_obj',
         'student_enrollment__class_arm',
         'academic_term',
+    ).prefetch_related(
+        Prefetch(
+            'student_enrollment__subject_results',
+            queryset=StudentResult.objects.select_related('subject').order_by('subject__name'),
+            to_attr='_prefetched_subject_results',
+        )
     ).all()
     serializer_class = StudentTermSummarySerializer
     permission_classes = [permissions.IsAuthenticated, CanAccessResultRecord]
@@ -653,10 +660,10 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
         qs = super().get_queryset()
         published_states = [ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED]
 
-        if user.is_superuser or user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists():
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
             return qs
 
-        if user.roles.filter(name='STAFF').exists() and hasattr(user, 'staff_profile'):
+        if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             assignments = TeacherAssignment.objects.filter(
                 staff=user.staff_profile,
                 is_active=True,
@@ -672,13 +679,13 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                 assignment_scope |= scope
             return qs.filter(assignment_scope)
 
-        if user.roles.filter(name='STUDENT').exists() and hasattr(user, 'student_profile'):
+        if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
             return qs.filter(
                 student_enrollment__student=user.student_profile,
                 status__in=published_states
             )
 
-        if user.roles.filter(name='PARENT').exists():
+        if has_role(user, 'PARENT'):
             linked_students = StudentGuardian.objects.filter(guardian=user).values_list('student_id', flat=True)
             return qs.filter(
                 student_enrollment__student_id__in=linked_students,
