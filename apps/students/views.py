@@ -659,14 +659,23 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         track_filter = request.query_params.get('academic_track')
         if track_filter:
             enrollments = enrollments.filter(academic_track=track_filter)
+        # Fetch destination-session memberships in one query instead of issuing
+        # one EXISTS query per source enrolment (N+1 query pattern).
+        destination_student_ids = set()
+        if destination_session:
+            destination_student_ids = set(
+                StudentEnrollment.objects.filter(
+                    academic_session_id=destination_session,
+                    student_id__in=enrollments.values('student_id'),
+                ).values_list('student_id', flat=True)
+            )
+
         rows = []
         for enrollment in enrollments:
             reason = None
             if enrollment.student.status != Student.StatusChoices.ACTIVE:
                 reason = 'Student record is not active.'
-            elif destination_session and StudentEnrollment.objects.filter(
-                student=enrollment.student, academic_session_id=destination_session,
-            ).exists():
+            elif enrollment.student_id in destination_student_ids:
                 reason = 'Student already has an enrollment record in the destination session.'
             rows.append({
                 'student_id': str(enrollment.student_id),

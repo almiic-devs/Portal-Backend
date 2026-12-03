@@ -242,7 +242,7 @@ def promote_students_service(validated_data, admin_user=None):
         StudentEnrollment.EnrollmentStatus.ENROLLED,
         StudentEnrollment.EnrollmentStatus.REPEATING,
     ]
-    source_enrollments = list(StudentEnrollment.objects.select_for_update().filter(
+    source_enrollments = list(StudentEnrollment.objects.select_for_update(of=('self',)).filter(
         student_id__in=student_ids,
         academic_session=source_session,
         status__in=active_statuses,
