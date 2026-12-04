@@ -4,6 +4,7 @@ from io import BytesIO
 from types import SimpleNamespace
 
 from django.core.files.uploadedfile import SimpleUploadedFile
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.test import SimpleTestCase, TestCase
 from rest_framework.test import APIClient, APIRequestFactory
 from PIL import Image
@@ -151,6 +152,34 @@ class TeacherAssignmentValidationTests(TestCase):
         duplicate = TeacherAssignmentSerializer(data=self.assignment_payload())
         self.assertFalse(duplicate.is_valid())
         self.assertTrue(duplicate.errors)
+
+    def test_save_rechecks_duplicate_after_two_requests_validate_concurrently(self):
+        # Both serializers validate before either row is persisted. The model
+        # save path must re-check under the class-row lock so the second write
+        # cannot slip through a race between serializer validation and save.
+        first = TeacherAssignmentSerializer(data=self.assignment_payload())
+        second = TeacherAssignmentSerializer(data=self.assignment_payload())
+        self.assertTrue(first.is_valid(), first.errors)
+        self.assertTrue(second.is_valid(), second.errors)
+
+        first.save()
+        with self.assertRaises(DjangoValidationError):
+            second.save()
+
+    def test_save_rechecks_class_teacher_conflict_after_validation(self):
+        payload = self.assignment_payload(
+            subject=None,
+            assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER,
+            is_class_teacher=True,
+        )
+        first = TeacherAssignmentSerializer(data=payload)
+        second = TeacherAssignmentSerializer(data=payload)
+        self.assertTrue(first.is_valid(), first.errors)
+        self.assertTrue(second.is_valid(), second.errors)
+
+        first.save()
+        with self.assertRaises(DjangoValidationError):
+            second.save()
 
     def test_only_one_active_class_teacher_can_be_assigned_to_same_class_arm(self):
         payload = self.assignment_payload(

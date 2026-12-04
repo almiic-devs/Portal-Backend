@@ -304,12 +304,24 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             enrollments = enrollments.filter(class_arm=class_arm)
 
         enrollment_rows = list(enrollments)
-        existing_scores = StudentScore.objects.filter(
-            student_enrollment__in=enrollment_rows,
+        # Filter saved marks through the same enrollment scope instead of
+        # constructing a potentially large IN (...) list of enrollment UUIDs.
+        existing_scores_qs = StudentScore.objects.filter(
+            student_enrollment__academic_session=academic_term.session,
+            student_enrollment__class_obj=class_obj,
+            student_enrollment__status__in=enrollment_statuses,
             academic_term=academic_term,
             subject=subject,
             assessment_component=component,
-        ).select_related('assessment_component')
+        )
+        if class_arm:
+            existing_scores_qs = existing_scores_qs.filter(
+                student_enrollment__class_arm=class_arm
+            )
+        existing_scores = existing_scores_qs.only(
+            'id', 'student_enrollment_id', 'score', 'is_absent',
+            'is_exempted', 'remarks', 'status', 'submitted_at',
+        )
         score_by_enrollment = {
             score.student_enrollment_id: score for score in existing_scores
         }

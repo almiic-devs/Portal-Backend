@@ -5,6 +5,7 @@ from rest_framework.exceptions import MethodNotAllowed, ValidationError
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
+from django.db import transaction
 from django.db.models import Q, Prefetch, Exists, OuterRef
 from django.db.models.deletion import ProtectedError
 
@@ -388,6 +389,76 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
             Exists(enrollments)
         )
 
+
+    @action(detail=False, methods=['post'], url_path='bulk-create')
+    def bulk_create(self, request):
+        """Create a group of assignments in one atomic API request.
+
+        The normal model save path is intentionally retained for every row so
+        model validation and post-save audit/dashboard signals still run.
+        """
+        if not isinstance(request.data, list):
+            raise ValidationError({'detail': 'Expected a JSON array of assignment objects.'})
+        if not request.data:
+            raise ValidationError({'detail': 'At least one assignment is required.'})
+        if len(request.data) > 100:
+            raise ValidationError({'detail': 'A maximum of 100 assignments can be created per request.'})
+
+        serializers_to_save = []
+        requested_keys = set()
+        class_teacher_keys = set()
+
+        # Catch duplicate combinations in the submitted batch before any writes.
+        for index, payload in enumerate(request.data):
+            if not isinstance(payload, dict):
+                raise ValidationError({'index': index, 'detail': 'Each assignment must be an object.'})
+
+            if payload.get('is_active', True):
+                key = (
+                    str(payload.get('staff', '')),
+                    str(payload.get('academic_session', '')),
+                    str(payload.get('class_obj', '')),
+                    str(payload.get('class_arm') or ''),
+                    str(payload.get('subject') or ''),
+                    str(payload.get('assignment_type') or 'SUBJECT_TEACHER'),
+                )
+                if key in requested_keys:
+                    raise ValidationError({
+                        'index': index,
+                        'detail': 'The batch contains the same active staff/class/arm/subject assignment more than once.',
+                    })
+                requested_keys.add(key)
+
+                if payload.get('is_class_teacher'):
+                    class_teacher_key = (
+                        str(payload.get('academic_session', '')),
+                        str(payload.get('class_obj', '')),
+                        str(payload.get('class_arm') or ''),
+                    )
+                    if class_teacher_key in class_teacher_keys:
+                        raise ValidationError({
+                            'index': index,
+                            'detail': 'The batch assigns more than one class teacher to the same class and arm.',
+                        })
+                    class_teacher_keys.add(class_teacher_key)
+
+        # Validate every row before writing, then persist inside one transaction.
+        for index, payload in enumerate(request.data):
+            serializer = self.get_serializer(data=payload)
+            try:
+                serializer.is_valid(raise_exception=True)
+            except ValidationError as exc:
+                raise ValidationError({'index': index, 'errors': exc.detail}) from exc
+            staff = serializer.validated_data.get('staff')
+            if staff:
+                assert_can_edit_user_profile(request.user, staff.user)
+            serializers_to_save.append(serializer)
+
+        with transaction.atomic():
+            created = [serializer.save() for serializer in serializers_to_save]
+
+        output = TeacherAssignmentSerializer(created, many=True, context=self.get_serializer_context())
+        return Response(output.data, status=status.HTTP_201_CREATED)
 
     def perform_create(self, serializer):
         staff = serializer.validated_data.get('staff')

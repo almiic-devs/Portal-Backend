@@ -34,13 +34,13 @@ class StaffFilter(django_filters.FilterSet):
 
 class TeacherAssignmentFilter(django_filters.FilterSet):
     staff = django_filters.UUIDFilter()
+    staff_login_id = django_filters.CharFilter(field_name="staff__user__login_id", lookup_expr="iexact")
     academic_session = django_filters.UUIDFilter()
     class_obj = django_filters.UUIDFilter()
     subject = django_filters.UUIDFilter()
-    assignment_type = django_filters.CharFilter(lookup_expr='iexact')
     is_class_teacher = django_filters.BooleanFilter()
     is_active = django_filters.BooleanFilter()
 
     class Meta:
         model = TeacherAssignment
-        fields = ['staff', 'academic_session', 'class_obj', 'subject', 'assignment_type', 'is_class_teacher', 'is_active']
+        fields = ['staff', 'academic_session', 'class_obj', 'subject', 'staff_login_id', 'is_class_teacher', 'is_active']

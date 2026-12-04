@@ -44,6 +44,7 @@ INSTALLED_APPS = [
     'apps.students',
     'apps.parents',
     'apps.staff',
+    'apps.timetables',
     'apps.examinations',
     'apps.dashboard',
     'apps.audit',

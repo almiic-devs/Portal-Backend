@@ -29,6 +29,7 @@ urlpatterns = [
     path('api/v1/students/', include('apps.students.urls')),
     path('api/v1/parents/', include('apps.parents.urls')),
     path('api/v1/staff/', include('apps.staff.urls')),
+    path('api/v1/timetables/', include('apps.timetables.urls')),
     path('api/v1/examinations/', include('apps.examinations.urls')),
     path('api/v1/audit/', include('apps.audit.urls')),
 

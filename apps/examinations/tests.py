@@ -246,6 +246,47 @@ class SubmitSubjectScoresTests(TestCase):
         self.assertEqual(ResultWorkflowAudit.objects.filter(class_arm=self.arm_b).count(), 0)
 
     @patch('apps.examinations.services.log_audit_event')
+    def test_bulk_score_entry_batches_create_and_update(self, _log_audit_event):
+        second_score = self.create_score('STU-TEST-003', self.arm_a, 'Student C')
+
+        saved = record_bulk_student_scores({
+            'academic_term': self.term.id,
+            'class_obj': self.class_obj.id,
+            'class_arm': self.arm_a.id,
+            'subject': self.subject.id,
+            'assessment_component': self.component.id,
+            'scores': [
+                {
+                    'student_enrollment': self.score_a.student_enrollment_id,
+                    'score': Decimal('9.00'),
+                    'is_absent': False,
+                    'is_exempted': False,
+                },
+                {
+                    'student_enrollment': second_score.student_enrollment_id,
+                    'score': Decimal('7.50'),
+                    'is_absent': False,
+                    'is_exempted': False,
+                },
+            ],
+        }, self.user)
+
+        self.assertEqual(len(saved), 2)
+        self.score_a.refresh_from_db()
+        second_score.refresh_from_db()
+        self.assertEqual(self.score_a.score, Decimal('9.00'))
+        self.assertEqual(second_score.score, Decimal('7.50'))
+        self.assertEqual(
+            StudentScore.objects.filter(
+                student_enrollment__in=[self.score_a.student_enrollment, second_score.student_enrollment],
+                academic_term=self.term,
+                subject=self.subject,
+                assessment_component=self.component,
+            ).count(),
+            2,
+        )
+
+    @patch('apps.examinations.services.log_audit_event')
     def test_score_changes_invalidate_previously_computed_class_results(self, _log_audit_event):
         result = StudentResult.objects.create(
             student_enrollment=self.score_a.student_enrollment,

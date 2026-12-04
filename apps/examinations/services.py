@@ -204,11 +204,13 @@ def resolve_grade_for_score(score: Decimal, academic_session: AcademicSession, e
 
 @transaction.atomic
 def record_bulk_student_scores(validated_data, user):
-    """
-    Atomically validates and saves raw marks for one assessment component.
+    """Atomically validate and persist a score sheet using batched queries/writes.
 
-    All cross-model scope checks are repeated here so callers cannot bypass
-    validation by posting directly to the API.
+    The original implementation performed one enrollment lookup, one score
+    get_or_create and one save per student. This implementation resolves the
+    full enrollment set and existing score set in two queries, then persists
+    new and changed records with bulk_create/bulk_update. All business rules
+    remain enforced before any write occurs.
     """
     academic_term = AcademicTerm.objects.select_related('session').get(
         pk=validated_data['academic_term']
@@ -287,34 +289,51 @@ def record_bulk_student_scores(validated_data, user):
             "An administrator must reopen the result workflow before scores can be changed."
         )
 
-    saved_scores = []
     active_enrollment_statuses = [
         StudentEnrollment.EnrollmentStatus.ENROLLED,
         StudentEnrollment.EnrollmentStatus.REPEATING,
     ]
+    enrollment_ids = [item['student_enrollment'] for item in scores_payload]
+    enrollment_qs = StudentEnrollment.objects.select_for_update().select_related(
+        'student', 'student__user', 'class_obj', 'class_arm'
+    ).filter(
+        pk__in=enrollment_ids,
+        academic_session=academic_session,
+        class_obj=class_obj,
+        status__in=active_enrollment_statuses,
+    )
+    if class_arm:
+        enrollment_qs = enrollment_qs.filter(class_arm=class_arm)
+    enrollments_by_id = {row.id: row for row in enrollment_qs}
 
+    missing_ids = [str(enrollment_id) for enrollment_id in enrollment_ids
+                   if enrollment_id not in enrollments_by_id]
+    if missing_ids:
+        raise ValidationError(
+            "One or more student enrollments are not active for the selected "
+            f"class/arm and academic session: {', '.join(missing_ids[:10])}."
+        )
+
+    existing_scores = StudentScore.objects.select_for_update().filter(
+        student_enrollment_id__in=enrollment_ids,
+        academic_term=academic_term,
+        subject=subject,
+        assessment_component=component,
+    )
+    existing_by_enrollment = {
+        score.student_enrollment_id: score for score in existing_scores
+    }
+
+    # Validate the entire batch before writing anything. This preserves the
+    # all-or-nothing behaviour of the atomic service while avoiding per-row DB
+    # lookups and per-row model saves.
+    now = timezone.now()
+    to_create = []
+    to_update = []
+    saved_ids = []
     for item in scores_payload:
         enrollment_id = item['student_enrollment']
-        enrollment = StudentEnrollment.objects.select_related(
-            'student', 'class_obj', 'class_arm'
-        ).filter(
-            pk=enrollment_id,
-            academic_session=academic_session,
-            class_obj=class_obj,
-            status__in=active_enrollment_statuses,
-        ).first()
-
-        if not enrollment:
-            raise ValidationError(
-                f"Student enrollment '{enrollment_id}' is not an active enrollment "
-                f"for class '{class_obj.name}' in session '{academic_session.name}'."
-            )
-
-        if class_arm and enrollment.class_arm_id != class_arm.id:
-            raise ValidationError(
-                f"Student '{enrollment.student}' does not belong to class arm '{class_arm.name}'."
-            )
-
+        enrollment = enrollments_by_id[enrollment_id]
         raw_score = item.get('score')
         is_absent = item.get('is_absent', False)
         is_exempted = item.get('is_exempted', False)
@@ -334,24 +353,24 @@ def record_bulk_student_scores(validated_data, user):
                     f"and {component.maximum_score} for {component.code}."
                 )
 
-        score_obj, created = StudentScore.objects.get_or_create(
-            student_enrollment=enrollment,
-            academic_term=academic_term,
-            subject=subject,
-            assessment_component=component,
-            defaults={
-                'score': None if (is_absent or is_exempted) else raw_score,
-                'is_absent': is_absent,
-                'is_exempted': is_exempted,
-                'max_score_snapshot': component.maximum_score,
-                'weight_snapshot': component.weight_percentage,
-                'entered_by': user,
-                'last_modified_by': user,
-                'remarks': item.get('remarks', ''),
-            }
-        )
-
-        if not created:
+        score_obj = existing_by_enrollment.get(enrollment_id)
+        if score_obj is None:
+            score_obj = StudentScore(
+                student_enrollment=enrollment,
+                academic_term=academic_term,
+                subject=subject,
+                assessment_component=component,
+                score=None if (is_absent or is_exempted) else raw_score,
+                is_absent=is_absent,
+                is_exempted=is_exempted,
+                max_score_snapshot=component.maximum_score,
+                weight_snapshot=component.weight_percentage,
+                entered_by=user,
+                last_modified_by=user,
+                remarks=item.get('remarks', ''),
+            )
+            to_create.append(score_obj)
+        else:
             if (
                 score_obj.status == StudentScore.ScoreSubmissionStatus.SUBMITTED
                 and not is_admin_user(user)
@@ -364,23 +383,34 @@ def record_bulk_student_scores(validated_data, user):
             score_obj.is_absent = is_absent
             score_obj.is_exempted = is_exempted
             score_obj.last_modified_by = user
+            score_obj.updated_at = now
             if 'remarks' in item:
                 score_obj.remarks = item['remarks']
+            to_update.append(score_obj)
+        saved_ids.append(score_obj.pk)
 
-        score_obj.full_clean()
-        score_obj.save()
-        saved_scores.append(score_obj)
+    if to_create:
+        StudentScore.objects.bulk_create(to_create, batch_size=500)
+    if to_update:
+        StudentScore.objects.bulk_update(
+            to_update,
+            fields=[
+                'score', 'is_absent', 'is_exempted', 'last_modified_by',
+                'remarks', 'updated_at',
+            ],
+            batch_size=500,
+        )
 
-    if saved_scores:
+    if saved_ids:
         invalidate_results_after_score_change(
-            saved_scores[0].student_enrollment, academic_term, user
+            enrollments_by_id[enrollment_ids[0]], academic_term, user
         )
 
     log_audit_event(
         action=AuditAction.CREATE,
         category=AuditCategory.EXAMINATIONS,
         description=(
-            f"Recorded/updated {len(saved_scores)} student score(s) "
+            f"Recorded/updated {len(saved_ids)} student score(s) "
             f"for component {component.code}."
         ),
         actor=user,
@@ -391,10 +421,24 @@ def record_bulk_student_scores(validated_data, user):
             "subject_id": str(subject.id),
             "component_id": str(component.id),
             "component_code": component.code,
-            "scores_count": len(saved_scores),
+            "scores_count": len(saved_ids),
+            "created_count": len(to_create),
+            "updated_count": len(to_update),
         },
     )
-    return saved_scores
+
+    # Re-fetch with all serializer relations preloaded to avoid response-time
+    # N+1 queries after bulk_create/bulk_update.
+    refreshed_by_id = {
+        score.pk: score
+        for score in StudentScore.objects.select_related(
+            'student_enrollment__student__user',
+            'student_enrollment__class_obj',
+            'student_enrollment__class_arm',
+            'academic_term', 'subject', 'assessment_component',
+        ).filter(pk__in=saved_ids)
+    }
+    return [refreshed_by_id[score_id] for score_id in saved_ids]
 
 
 @transaction.atomic

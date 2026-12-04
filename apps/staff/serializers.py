@@ -65,6 +65,55 @@ class StaffEmploymentSerializer(serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
 
+
+class AssignmentNameSerializer(serializers.ModelSerializer):
+    """Small related-object projection for the assignment table."""
+    class Meta:
+        fields = ("id", "name", "code")
+        read_only_fields = fields
+
+
+class TeacherAssignmentListSerializer(serializers.ModelSerializer):
+    """Lean list payload; avoids serializing full class/session/subject graphs."""
+    staff_name = serializers.ReadOnlyField(source="staff.__str__")
+    staff_login_id = serializers.CharField(source="staff.user.login_id", read_only=True)
+    academic_session_details = serializers.SerializerMethodField()
+    class_details = serializers.SerializerMethodField()
+    class_arm_details = serializers.SerializerMethodField()
+    subject_details = serializers.SerializerMethodField()
+
+    @staticmethod
+    def _summary(obj):
+        if not obj:
+            return None
+        result = {"id": str(obj.pk), "name": obj.name}
+        if hasattr(obj, "code"):
+            result["code"] = obj.code
+        return result
+
+    def get_academic_session_details(self, obj):
+        return self._summary(obj.academic_session)
+
+    def get_class_details(self, obj):
+        return self._summary(obj.class_obj)
+
+    def get_class_arm_details(self, obj):
+        return self._summary(obj.class_arm)
+
+    def get_subject_details(self, obj):
+        return self._summary(obj.subject)
+
+    class Meta:
+        model = TeacherAssignment
+        fields = [
+            "id", "staff", "staff_name", "staff_login_id",
+            "academic_session", "academic_session_details",
+            "class_obj", "class_details", "class_arm", "class_arm_details",
+            "subject", "subject_details", "assignment_type", "is_class_teacher",
+            "is_active", "remarks", "created_at",
+        ]
+        read_only_fields = fields
+
 class TeacherAssignmentSerializer(serializers.ModelSerializer):
     staff = serializers.PrimaryKeyRelatedField(queryset=Staff.objects.filter(user__is_active=True))
     academic_session_details = AcademicSessionSerializer(source='academic_session', read_only=True)

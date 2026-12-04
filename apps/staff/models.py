@@ -140,7 +140,14 @@ class StaffEmployment(TimeStampedUUIDModel):
             raise ValidationError("Employment start date cannot be later than the end date.")
 
     def save(self, *args, **kwargs):
+        # Serialize assignment writes for the same class. Validation in the
+        # serializer is useful for friendly API errors, but it happens before
+        # persistence and cannot by itself prevent two concurrent requests
+        # from both passing the duplicate/class-teacher checks. Locking the
+        # parent Class row makes the final model-level validation authoritative.
         with transaction.atomic():
+            if self.class_obj_id:
+                Class.objects.select_for_update().only('pk').get(pk=self.class_obj_id)
             self.full_clean()
             super().save(*args, **kwargs)
             terminal_statuses = [
@@ -183,6 +190,13 @@ class TeacherAssignment(TimeStampedUUIDModel):
         verbose_name = 'Teacher Assignment'
         verbose_name_plural = 'Teacher Assignments'
         ordering = ['academic_session', 'class_obj', 'class_arm']
+        indexes = [
+            # Supports the assignment list's common session/status and staff filters.
+            models.Index(fields=['academic_session', 'is_active'], name='ta_session_active_idx'),
+            models.Index(fields=['staff', 'academic_session', 'is_active'], name='ta_staff_sess_act_idx'),
+            models.Index(fields=['class_obj', 'class_arm', 'academic_session', 'is_active'], name='ta_class_arm_sess_idx'),
+            models.Index(fields=['subject', 'academic_session', 'is_active'], name='ta_subject_sess_idx'),
+        ]
 
     def __str__(self) -> str:
         subj_str = f" teaching {self.subject.name}" if self.subject else ""
