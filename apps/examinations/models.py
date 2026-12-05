@@ -246,6 +246,48 @@ class GradingScale(TimeStampedUUIDModel):
                     )
 
 
+class PassMarkConfiguration(TimeStampedUUIDModel):
+    """Minimum percentage required for a subject to count as passed.
+
+    Pass marks are independent of letter-grade boundaries and are configured
+    for each academic-session / education-level pair. When no explicit record
+    exists, the computation service retains the legacy 40.00% default.
+    """
+    academic_session = models.ForeignKey(
+        AcademicSession,
+        on_delete=models.CASCADE,
+        related_name='pass_mark_configurations',
+    )
+    education_level = models.CharField(
+        max_length=30,
+        choices=Class.EducationLevel.choices,
+    )
+    pass_mark = models.DecimalField(
+        max_digits=5,
+        decimal_places=2,
+        default=Decimal('40.00'),
+        validators=[
+            MinValueValidator(Decimal('0.00')),
+            MaxValueValidator(Decimal('100.00')),
+        ],
+        help_text='Minimum percentage score required for a subject to count as passed.',
+    )
+
+    class Meta:
+        verbose_name = 'Pass Mark Configuration'
+        verbose_name_plural = 'Pass Mark Configurations'
+        ordering = ['academic_session__start_date', 'education_level']
+        unique_together = ('academic_session', 'education_level')
+
+    def __str__(self) -> str:
+        return f'{self.academic_session.name} · {self.get_education_level_display()}: {self.pass_mark}%'
+
+    def clean(self):
+        super().clean()
+        if self.pass_mark is not None and not Decimal('0.00') <= self.pass_mark <= Decimal('100.00'):
+            raise ValidationError({'pass_mark': 'Pass mark must be between 0 and 100.'})
+
+
 class StudentScore(TimeStampedUUIDModel):
     """
     Stores raw marks obtained by a student for a specific subject and assessment component in a term.
@@ -398,6 +440,70 @@ class StudentScore(TimeStampedUUIDModel):
         super().save(*args, **kwargs)
 
 
+class ScoreCorrectionRequest(TimeStampedUUIDModel):
+    """Auditable request to correct an already-submitted assessment score.
+
+    Teachers cannot directly mutate submitted scores. They submit a proposed
+    replacement value and reason; an administrator must approve or reject it.
+    The original values are snapshotted so the request remains understandable
+    even after an approved correction updates the StudentScore row.
+    """
+
+    class Status(models.TextChoices):
+        PENDING = 'PENDING', 'Pending review'
+        APPROVED = 'APPROVED', 'Approved and applied'
+        REJECTED = 'REJECTED', 'Rejected'
+
+    student_score = models.ForeignKey(
+        StudentScore,
+        on_delete=models.PROTECT,
+        related_name='correction_requests',
+    )
+    original_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    original_is_absent = models.BooleanField(default=False)
+    original_is_exempted = models.BooleanField(default=False)
+    proposed_score = models.DecimalField(max_digits=5, decimal_places=2, null=True, blank=True)
+    proposed_is_absent = models.BooleanField(default=False)
+    proposed_is_exempted = models.BooleanField(default=False)
+    reason = models.TextField()
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PENDING)
+    requested_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='requested_score_corrections',
+    )
+    reviewed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='reviewed_score_corrections',
+    )
+    reviewed_at = models.DateTimeField(null=True, blank=True)
+    review_reason = models.TextField(blank=True, default='')
+    applied_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        verbose_name = 'Score Correction Request'
+        verbose_name_plural = 'Score Correction Requests'
+        ordering = ['-created_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['student_score'],
+                condition=models.Q(status='PENDING'),
+                name='uniq_pending_score_correction',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['status', '-created_at'], name='exam_score_corr_status_idx'),
+        ]
+
+    def __str__(self):
+        return f'Score correction for {self.student_score_id} ({self.get_status_display()})'
+
+
 class StudentResult(TimeStampedUUIDModel):
     """
     Stores computed subject-level results for a student enrollment in a specific term.
@@ -478,6 +584,30 @@ class StudentTermSummary(TimeStampedUUIDModel):
     teacher_remarks = models.TextField(blank=True, null=True)
     principal_remarks = models.TextField(blank=True, null=True)
 
+    # Term-level report-card attendance summary. The current project does not
+    # yet contain a daily attendance register, so these values are entered as
+    # the student's term totals and can be populated from a future register.
+    attendance_total_school_days = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        help_text='Total possible attendance days for this student in the term.',
+    )
+    attendance_days_present = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        help_text='Number of days the student was present during the term.',
+    )
+    affective_assessment = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='Map of report-card affective traits to school-defined rating labels.',
+    )
+    psychomotor_assessment = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='Map of report-card psychomotor traits to school-defined rating labels.',
+    )
+
     status = models.CharField(
         max_length=25,
         choices=ResultWorkflowStatus.choices,
@@ -505,6 +635,22 @@ class StudentTermSummary(TimeStampedUUIDModel):
         verbose_name_plural = 'Student Term Result Summaries'
         unique_together = ('student_enrollment', 'academic_term')
         ordering = ['-academic_term__start_date', '-average_score']
+        constraints = [
+            models.CheckConstraint(
+                condition=(
+                    models.Q(
+                        attendance_total_school_days__isnull=True,
+                        attendance_days_present__isnull=True,
+                    )
+                    | models.Q(
+                        attendance_total_school_days__isnull=False,
+                        attendance_days_present__isnull=False,
+                        attendance_days_present__lte=models.F('attendance_total_school_days'),
+                    )
+                ),
+                name='exam_report_attendance_days_valid',
+            ),
+        ]
 
     def __str__(self) -> str:
         return (

@@ -181,9 +181,11 @@ class TeacherAssignmentValidationTests(TestCase):
         with self.assertRaises(DjangoValidationError):
             second.save()
 
-    def test_only_one_active_class_teacher_can_be_assigned_to_same_class_arm(self):
+    def test_multiple_active_class_teachers_can_be_assigned_to_same_class_arm(self):
+        class_arm = ClassArm.objects.create(class_obj=self.class_one, name='A')
         payload = self.assignment_payload(
             subject=None,
+            class_arm=str(class_arm.id),
             assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER,
             is_class_teacher=True,
         )
@@ -203,9 +205,35 @@ class TeacherAssignmentValidationTests(TestCase):
             gender='MALE',
         )
         payload['staff'] = str(second_staff.id)
+        second = TeacherAssignmentSerializer(data=payload)
+        self.assertTrue(second.is_valid(), second.errors)
+        second.save()
+
+        self.assertEqual(
+            TeacherAssignment.objects.filter(
+                academic_session=self.session,
+                class_obj=self.class_one,
+                class_arm=class_arm,
+                assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER,
+                is_class_teacher=True,
+                is_active=True,
+            ).count(),
+            2,
+        )
+
+    def test_same_staff_cannot_be_assigned_twice_as_class_teacher_in_same_scope(self):
+        payload = self.assignment_payload(
+            subject=None,
+            assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER,
+            is_class_teacher=True,
+        )
+        first = TeacherAssignmentSerializer(data=payload)
+        self.assertTrue(first.is_valid(), first.errors)
+        first.save()
+
         duplicate = TeacherAssignmentSerializer(data=payload)
         self.assertFalse(duplicate.is_valid())
-        self.assertIn('is_class_teacher', duplicate.errors)
+        self.assertTrue(duplicate.errors)
 
     def test_terminated_staff_cannot_receive_new_active_assignment(self):
         department = Department.objects.create(name='Teaching', code='TEACH')

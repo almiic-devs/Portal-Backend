@@ -4,12 +4,15 @@ from .models import (
     Examination,
     AssessmentComponent,
     GradingScale,
+    PassMarkConfiguration,
     StudentScore,
+    ScoreCorrectionRequest,
     StudentResult,
     StudentTermSummary,
     ResultWorkflowAudit,
     ResultWorkflowStatus,
 )
+from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 
 
 def _validate_model_clean(instance):
@@ -86,6 +89,40 @@ class GradingScaleSerializer(serializers.ModelSerializer):
         instance = self.instance.__class__.objects.get(pk=self.instance.pk) if self.instance else GradingScale()
         for attr, value in attrs.items():
             setattr(instance, attr, value)
+        _validate_model_clean(instance)
+        return attrs
+
+
+class PassMarkConfigurationSerializer(serializers.ModelSerializer):
+    session_name = serializers.ReadOnlyField(source='academic_session.name')
+    education_level_display = serializers.ReadOnlyField(source='get_education_level_display')
+
+    class Meta:
+        model = PassMarkConfiguration
+        fields = [
+            'id', 'academic_session', 'session_name', 'education_level',
+            'education_level_display', 'pass_mark', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'session_name', 'education_level_display', 'created_at', 'updated_at']
+
+    def validate(self, attrs):
+        instance = (
+            PassMarkConfiguration.objects.get(pk=self.instance.pk)
+            if self.instance else PassMarkConfiguration()
+        )
+        for attr, value in attrs.items():
+            setattr(instance, attr, value)
+
+        if self.instance:
+            if instance.academic_session_id != self.instance.academic_session_id:
+                raise serializers.ValidationError({
+                    'academic_session': 'The academic-session scope cannot be changed after a pass mark is created.'
+                })
+            if instance.education_level != self.instance.education_level:
+                raise serializers.ValidationError({
+                    'education_level': 'The education-level scope cannot be changed after a pass mark is created.'
+                })
+
         _validate_model_clean(instance)
         return attrs
 
@@ -280,6 +317,7 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
     class_name = serializers.ReadOnlyField(source='student_enrollment.class_obj.name')
     class_arm_name = serializers.ReadOnlyField(source='student_enrollment.class_arm.name')
     subject_results = serializers.SerializerMethodField()
+    report_card_details_complete = serializers.SerializerMethodField()
 
     class Meta:
         model = StudentTermSummary
@@ -290,6 +328,7 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
             'gpa', 'class_position', 'arm_position', 'total_students_in_class',
             'teacher_remarks', 'principal_remarks', 'status', 'approved_by',
             'approved_at', 'published_by', 'published_at', 'subject_results',
+            'report_card_details_complete',
         ]
         read_only_fields = [
             'id', 'student_enrollment', 'academic_term', 'subjects_offered',
@@ -325,6 +364,72 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
             ]
         return StudentResultSerializer(results, many=True).data
 
+    def get_report_card_details_complete(self, obj) -> bool:
+        attendance_complete = (
+            obj.attendance_total_school_days is not None
+            and obj.attendance_days_present is not None
+        )
+        affective = obj.affective_assessment or {}
+        psychomotor = obj.psychomotor_assessment or {}
+        affective_complete = all(str(affective.get(trait, '')).strip() for trait in AFFECTIVE_TRAITS)
+        psychomotor_complete = all(str(psychomotor.get(trait, '')).strip() for trait in PSYCHOMOTOR_TRAITS)
+        return attendance_complete and affective_complete and psychomotor_complete
+
+
+class ReportCardAssessmentUpdateSerializer(serializers.Serializer):
+    """Validate supplementary report-card data without changing computed marks."""
+
+    attendance_total_school_days = serializers.IntegerField(
+        required=False, allow_null=True, min_value=0, max_value=366,
+    )
+    attendance_days_present = serializers.IntegerField(
+        required=False, allow_null=True, min_value=0, max_value=366,
+    )
+    affective_assessment = serializers.DictField(
+        child=serializers.CharField(max_length=60, allow_blank=True, trim_whitespace=True),
+        required=False,
+    )
+    psychomotor_assessment = serializers.DictField(
+        child=serializers.CharField(max_length=60, allow_blank=True, trim_whitespace=True),
+        required=False,
+    )
+    teacher_remarks = serializers.CharField(
+        required=False, allow_blank=True, max_length=2000, trim_whitespace=True,
+    )
+
+    def validate(self, attrs):
+        summary = self.context.get('summary')
+        total_days = attrs.get('attendance_total_school_days', summary.attendance_total_school_days if summary else None)
+        days_present = attrs.get('attendance_days_present', summary.attendance_days_present if summary else None)
+
+        if (total_days is None) != (days_present is None):
+            raise serializers.ValidationError({
+                'attendance': 'Enter both total school days and days present, or leave both blank.'
+            })
+        if total_days is not None and days_present is not None and days_present > total_days:
+            raise serializers.ValidationError({
+                'attendance_days_present': 'Days present cannot exceed total school days.'
+            })
+
+        for field, allowed_traits in (
+            ('affective_assessment', AFFECTIVE_TRAITS),
+            ('psychomotor_assessment', PSYCHOMOTOR_TRAITS),
+        ):
+            if field not in attrs:
+                continue
+            values = attrs[field]
+            unknown = sorted(set(values) - set(allowed_traits))
+            if unknown:
+                raise serializers.ValidationError({
+                    field: f'Unknown trait(s): {", ".join(unknown)}.'
+                })
+            existing_values = (getattr(self.context.get('summary'), field, {}) or {})
+            attrs[field] = {
+                trait: str(values.get(trait, existing_values.get(trait, ''))).strip()
+                for trait in allowed_traits
+            }
+        return attrs
+
 
 class ResultWorkflowAuditSerializer(serializers.ModelSerializer):
     performed_by_name = serializers.ReadOnlyField(source='performed_by.get_full_name')
@@ -339,6 +444,77 @@ class ResultWorkflowAuditSerializer(serializers.ModelSerializer):
             'performed_by', 'performed_by_name', 'reason', 'created_at',
         ]
         read_only_fields = fields
+
+
+class ScoreCorrectionRequestCreateSerializer(serializers.Serializer):
+    student_score = serializers.UUIDField(required=True)
+    proposed_score = serializers.DecimalField(
+        max_digits=5, decimal_places=2, required=False, allow_null=True,
+    )
+    proposed_is_absent = serializers.BooleanField(required=False, default=False)
+    proposed_is_exempted = serializers.BooleanField(required=False, default=False)
+    reason = serializers.CharField(required=True, allow_blank=False, trim_whitespace=True, min_length=8)
+
+    def validate(self, attrs):
+        absent = attrs.get('proposed_is_absent', False)
+        exempted = attrs.get('proposed_is_exempted', False)
+        if absent and exempted:
+            raise serializers.ValidationError({
+                'proposed_is_exempted': 'A student cannot be marked both absent and exempted.'
+            })
+        if absent or exempted:
+            attrs['proposed_score'] = None
+        elif attrs.get('proposed_score') is None:
+            raise serializers.ValidationError({
+                'proposed_score': 'Enter a proposed score unless the student is marked absent or exempted.'
+            })
+        return attrs
+
+
+class ScoreCorrectionReviewSerializer(serializers.Serializer):
+    review_reason = serializers.CharField(required=False, allow_blank=True, trim_whitespace=True)
+
+
+class ScoreCorrectionRequestSerializer(serializers.ModelSerializer):
+    student_score_id = serializers.UUIDField(read_only=True)
+    academic_session = serializers.ReadOnlyField(source='student_score.student_enrollment.academic_session_id')
+    academic_term = serializers.ReadOnlyField(source='student_score.academic_term_id')
+    class_obj = serializers.ReadOnlyField(source='student_score.student_enrollment.class_obj_id')
+    class_name = serializers.ReadOnlyField(source='student_score.student_enrollment.class_obj.name')
+    class_arm = serializers.ReadOnlyField(source='student_score.student_enrollment.class_arm_id')
+    class_arm_name = serializers.ReadOnlyField(source='student_score.student_enrollment.class_arm.name')
+    subject = serializers.ReadOnlyField(source='student_score.subject_id')
+    subject_name = serializers.ReadOnlyField(source='student_score.subject.name')
+    assessment_component = serializers.ReadOnlyField(source='student_score.assessment_component_id')
+    component_name = serializers.ReadOnlyField(source='student_score.assessment_component.name')
+    component_code = serializers.ReadOnlyField(source='student_score.assessment_component.code')
+    maximum_score = serializers.DecimalField(
+        max_digits=5, decimal_places=2, source='student_score.max_score_snapshot', read_only=True,
+    )
+    student_name = serializers.SerializerMethodField()
+    admission_number = serializers.ReadOnlyField(source='student_score.student_enrollment.student.user.login_id')
+    requested_by_name = serializers.ReadOnlyField(source='requested_by.get_full_name')
+    requested_by_login_id = serializers.ReadOnlyField(source='requested_by.login_id')
+    reviewed_by_name = serializers.ReadOnlyField(source='reviewed_by.get_full_name')
+
+    class Meta:
+        model = ScoreCorrectionRequest
+        fields = [
+            'id', 'student_score_id', 'academic_session', 'academic_term',
+            'class_obj', 'class_name', 'class_arm', 'class_arm_name',
+            'subject', 'subject_name', 'assessment_component', 'component_name',
+            'component_code', 'maximum_score', 'student_name', 'admission_number',
+            'original_score', 'original_is_absent', 'original_is_exempted',
+            'proposed_score', 'proposed_is_absent', 'proposed_is_exempted',
+            'reason', 'status', 'requested_by', 'requested_by_name',
+            'requested_by_login_id', 'created_at', 'reviewed_by',
+            'reviewed_by_name', 'reviewed_at', 'review_reason', 'applied_at',
+        ]
+        read_only_fields = fields
+
+    def get_student_name(self, obj):
+        student = obj.student_score.student_enrollment.student
+        return f"{student.last_name}, {student.first_name} {student.middle_name or ''}".strip()
 
 class ScoreSheetQuerySerializer(serializers.Serializer):
     """Query parameters for the assignment-scoped score sheet endpoint."""

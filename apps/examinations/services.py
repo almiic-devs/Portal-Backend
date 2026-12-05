@@ -1,8 +1,8 @@
 from decimal import Decimal, ROUND_HALF_UP
 from django.db import transaction
-from django.db.models import Avg, Max, Min, Q
+from django.db.models import Q
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError, PermissionDenied
+from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, Subject
 from apps.audit.models import AuditAction, AuditCategory
@@ -13,8 +13,10 @@ from .models import (
     AssessmentCategory,
     AssessmentComponent,
     GradingScale,
+    PassMarkConfiguration,
     ResultWorkflowStatus,
     StudentScore,
+    ScoreCorrectionRequest,
     StudentResult,
     StudentTermSummary,
     ResultWorkflowAudit,
@@ -152,6 +154,303 @@ def invalidate_results_after_score_change(enrollment, academic_term, user):
     return {"subject_results": result_count, "term_summaries": summary_count}
 
 
+
+@transaction.atomic
+def request_score_correction(
+    *, student_score_id, proposed_score, proposed_is_absent=False,
+    proposed_is_exempted=False, reason, user,
+):
+    """Create a teacher-requested correction for an already-submitted score.
+
+    The current score is snapshotted and never changed by this operation.
+    Only the teacher assigned to the exact subject/class/arm may request it.
+    """
+    if is_admin_user(user) or not hasattr(user, 'staff_profile'):
+        raise PermissionDenied('Only the assigned subject teacher can request a score correction.')
+
+    if not reason or not str(reason).strip():
+        raise ValidationError({'reason': 'A reason is required for every score correction request.'})
+    if proposed_is_absent and proposed_is_exempted:
+        raise ValidationError({'proposed_is_exempted': 'A student cannot be both absent and exempted.'})
+
+    try:
+        score = StudentScore.objects.select_for_update(of=('self',)).select_related(
+            'student_enrollment__academic_session',
+            'student_enrollment__class_obj',
+            'student_enrollment__class_arm',
+            'student_enrollment__student__user',
+            'academic_term',
+            'subject',
+            'assessment_component',
+        ).get(pk=student_score_id)
+    except StudentScore.DoesNotExist as exc:
+        raise NotFound('The submitted score record could not be found.') from exc
+
+    if score.status != StudentScore.ScoreSubmissionStatus.SUBMITTED:
+        raise ValidationError('Only submitted scores can be corrected through this request workflow.')
+
+    enrollment = score.student_enrollment
+    verify_teacher_subject_authority(
+        user,
+        enrollment.academic_session,
+        enrollment.class_obj,
+        score.subject,
+        enrollment.class_arm,
+    )
+
+    if proposed_is_absent or proposed_is_exempted:
+        proposed_score = None
+    elif proposed_score is None:
+        raise ValidationError({'proposed_score': 'A proposed numeric score is required.'})
+    else:
+        proposed_score = Decimal(str(proposed_score))
+        maximum = score.max_score_snapshot or score.assessment_component.maximum_score
+        if proposed_score < Decimal('0.00') or proposed_score > maximum:
+            raise ValidationError({
+                'proposed_score': f'Proposed score must be between 0 and {maximum}.'
+            })
+
+    if (
+        score.score == proposed_score
+        and score.is_absent == proposed_is_absent
+        and score.is_exempted == proposed_is_exempted
+    ):
+        raise ValidationError('The proposed correction is identical to the currently submitted score.')
+
+    if ScoreCorrectionRequest.objects.filter(
+        student_score=score,
+        status=ScoreCorrectionRequest.Status.PENDING,
+    ).exists():
+        raise ValidationError('A correction request for this score is already awaiting administrator review.')
+
+    correction = ScoreCorrectionRequest.objects.create(
+        student_score=score,
+        original_score=score.score,
+        original_is_absent=score.is_absent,
+        original_is_exempted=score.is_exempted,
+        proposed_score=proposed_score,
+        proposed_is_absent=proposed_is_absent,
+        proposed_is_exempted=proposed_is_exempted,
+        reason=str(reason).strip(),
+        requested_by=user,
+    )
+
+    log_audit_event(
+        action=AuditAction.CREATE,
+        category=AuditCategory.EXAMINATIONS,
+        description=(
+            f'Score correction requested for {enrollment.student} in '
+            f'{score.subject.name} ({score.assessment_component.code}).'
+        ),
+        actor=user,
+        affected_object=correction,
+        previous_values={
+            'score': score.score,
+            'is_absent': score.is_absent,
+            'is_exempted': score.is_exempted,
+        },
+        new_values={
+            'score': proposed_score,
+            'is_absent': proposed_is_absent,
+            'is_exempted': proposed_is_exempted,
+        },
+        metadata={
+            'correction_request_id': str(correction.id),
+            'student_score_id': str(score.id),
+            'academic_term_id': str(score.academic_term_id),
+            'class_id': str(enrollment.class_obj_id),
+            'class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
+            'subject_id': str(score.subject_id),
+            'assessment_component_id': str(score.assessment_component_id),
+            'request_reason': correction.reason,
+        },
+    )
+    return correction
+
+
+def _assert_score_correction_context_reopened(score):
+    """Protect published/approved results before a correction can be applied.
+
+    The existing invalidation service recalculates class-wide averages and
+    positions. Therefore the complete class/session/term must be reopened;
+    changing one arm while another arm is locked could otherwise invalidate
+    a published report card in that other arm.
+    """
+    enrollment = score.student_enrollment
+    protected_statuses = [
+        ResultWorkflowStatus.APPROVED,
+        ResultWorkflowStatus.PUBLISHED,
+        ResultWorkflowStatus.LOCKED,
+    ]
+    scope = {
+        'student_enrollment__academic_session_id': enrollment.academic_session_id,
+        'student_enrollment__class_obj_id': enrollment.class_obj_id,
+        'academic_term_id': score.academic_term_id,
+    }
+    # Lock every existing result row in the class scope before checking its
+    # status. This serializes correction approval against concurrent
+    # approve/publish transitions, which also lock these rows.
+    # Match the lock order used by transition_class_result_workflow
+    # (summaries first, then subject results) to avoid lock-order deadlocks.
+    summary_statuses = set(
+        StudentTermSummary.objects.select_for_update(of=('self',)).filter(**scope).values_list('status', flat=True)
+    )
+    result_statuses = set(
+        StudentResult.objects.select_for_update(of=('self',)).filter(**scope).values_list('status', flat=True)
+    )
+    if protected_statuses and (
+        result_statuses.intersection(protected_statuses)
+        or summary_statuses.intersection(protected_statuses)
+    ):
+        raise ValidationError(
+            'This class has approved, published or locked results. An administrator must reopen '
+            'the complete class results with an audit reason before approving this score correction.'
+        )
+
+
+@transaction.atomic
+def approve_score_correction_request(correction_id, user, review_reason=''):
+    """Approve and apply a pending correction, then invalidate computed results."""
+    if not is_admin_user(user):
+        raise PermissionDenied('Only administrators can approve score correction requests.')
+
+    try:
+        correction = ScoreCorrectionRequest.objects.select_for_update(of=('self',)).get(pk=correction_id)
+    except ScoreCorrectionRequest.DoesNotExist as exc:
+        raise NotFound('The score correction request could not be found.') from exc
+    if correction.status != ScoreCorrectionRequest.Status.PENDING:
+        raise ValidationError('Only pending score correction requests can be approved.')
+
+    score = StudentScore.objects.select_for_update(of=('self',)).select_related(
+        'student_enrollment__academic_session',
+        'student_enrollment__class_obj',
+        'student_enrollment__class_arm',
+        'student_enrollment__student__user',
+        'academic_term',
+        'subject',
+        'assessment_component',
+    ).get(pk=correction.student_score_id)
+
+    if score.status != StudentScore.ScoreSubmissionStatus.SUBMITTED:
+        raise ValidationError('The submitted score is no longer in a correctable state.')
+
+    if (
+        score.score != correction.original_score
+        or score.is_absent != correction.original_is_absent
+        or score.is_exempted != correction.original_is_exempted
+    ):
+        raise ValidationError(
+            'The score has changed since this request was submitted. Reject this stale request and submit a new correction request.'
+        )
+
+    _assert_score_correction_context_reopened(score)
+
+    proposed_score = correction.proposed_score
+    if correction.proposed_is_absent and correction.proposed_is_exempted:
+        raise ValidationError('The proposed score cannot be both absent and exempted.')
+    if correction.proposed_is_absent or correction.proposed_is_exempted:
+        proposed_score = None
+    else:
+        maximum = score.max_score_snapshot or score.assessment_component.maximum_score
+        if proposed_score is None or proposed_score < Decimal('0.00') or proposed_score > maximum:
+            raise ValidationError(f'The proposed score must be between 0 and {maximum}.')
+
+    previous_values = {
+        'score': score.score,
+        'is_absent': score.is_absent,
+        'is_exempted': score.is_exempted,
+    }
+    score.score = proposed_score
+    score.is_absent = correction.proposed_is_absent
+    score.is_exempted = correction.proposed_is_exempted
+    score.last_modified_by = user
+    score.updated_at = timezone.now()
+    score.save(update_fields=[
+        'score', 'is_absent', 'is_exempted', 'last_modified_by', 'updated_at',
+    ])
+
+    now = timezone.now()
+    correction.status = ScoreCorrectionRequest.Status.APPROVED
+    correction.reviewed_by = user
+    correction.reviewed_at = now
+    correction.applied_at = now
+    correction.review_reason = str(review_reason or '').strip()
+    correction.save(update_fields=[
+        'status', 'reviewed_by', 'reviewed_at', 'applied_at', 'review_reason', 'updated_at',
+    ])
+
+    invalidation = invalidate_results_after_score_change(
+        score.student_enrollment, score.academic_term, user
+    )
+
+    log_audit_event(
+        action=AuditAction.APPROVE,
+        category=AuditCategory.EXAMINATIONS,
+        description=(
+            f'Approved score correction for {score.student_enrollment.student} in '
+            f'{score.subject.name} ({score.assessment_component.code}).'
+        ),
+        actor=user,
+        affected_object=correction,
+        previous_values=previous_values,
+        new_values={
+            'score': score.score,
+            'is_absent': score.is_absent,
+            'is_exempted': score.is_exempted,
+        },
+        metadata={
+            'correction_request_id': str(correction.id),
+            'student_score_id': str(score.id),
+            'request_reason': correction.reason,
+            'review_reason': correction.review_reason,
+            'invalidated_subject_results': invalidation['subject_results'],
+            'invalidated_term_summaries': invalidation['term_summaries'],
+            'recomputation_required': bool(
+                invalidation['subject_results'] or invalidation['term_summaries']
+            ),
+        },
+    )
+    return correction
+
+
+@transaction.atomic
+def reject_score_correction_request(correction_id, user, review_reason):
+    """Reject a pending correction without changing the submitted score."""
+    if not is_admin_user(user):
+        raise PermissionDenied('Only administrators can reject score correction requests.')
+    if not review_reason or not str(review_reason).strip():
+        raise ValidationError({'review_reason': 'A reason is required when rejecting a score correction request.'})
+
+    try:
+        correction = ScoreCorrectionRequest.objects.select_for_update(of=('self',)).get(pk=correction_id)
+    except ScoreCorrectionRequest.DoesNotExist as exc:
+        raise NotFound('The score correction request could not be found.') from exc
+    if correction.status != ScoreCorrectionRequest.Status.PENDING:
+        raise ValidationError('Only pending score correction requests can be rejected.')
+
+    correction.status = ScoreCorrectionRequest.Status.REJECTED
+    correction.reviewed_by = user
+    correction.reviewed_at = timezone.now()
+    correction.review_reason = str(review_reason).strip()
+    correction.save(update_fields=[
+        'status', 'reviewed_by', 'reviewed_at', 'review_reason', 'updated_at',
+    ])
+
+    log_audit_event(
+        action=AuditAction.REJECT,
+        category=AuditCategory.EXAMINATIONS,
+        description='Rejected a student score correction request.',
+        actor=user,
+        affected_object=correction,
+        metadata={
+            'correction_request_id': str(correction.id),
+            'student_score_id': str(correction.student_score_id),
+            'request_reason': correction.reason,
+            'review_reason': correction.review_reason,
+        },
+    )
+    return correction
+
 def get_applicable_components(academic_session, academic_term, class_obj):
     """
     Retrieves active assessment components for a specific session, term, and class.
@@ -175,31 +474,231 @@ def get_applicable_components(academic_session, academic_term, class_obj):
     ).order_by('display_order', 'code')
 
 
-def resolve_grade_for_score(score: Decimal, academic_session: AcademicSession, education_level: str = None):
-    """
-    Finds the matching GradingScale record for a computed percentage score (0 - 100).
-    Checks session + education_level -> session global -> default education_level -> default global.
-    """
+LEGACY_DEFAULT_PASS_MARK = Decimal('40.00')
+LOCKED_RESULT_STATES = [
+    ResultWorkflowStatus.APPROVED,
+    ResultWorkflowStatus.PUBLISHED,
+    ResultWorkflowStatus.LOCKED,
+]
+
+
+def get_pass_mark_for_scope(academic_session, education_level: str) -> Decimal:
+    """Return the configured pass mark for a session/level, or legacy 40%."""
+    configured = PassMarkConfiguration.objects.filter(
+        academic_session=academic_session,
+        education_level=education_level,
+    ).values_list('pass_mark', flat=True).first()
+    return configured if configured is not None else LEGACY_DEFAULT_PASS_MARK
+
+
+def _load_grading_scales_for_scope(academic_session, education_level: str):
+    """Load all applicable grade boundaries in one query, including fallbacks."""
+    session_id = academic_session.id
+    return list(
+        GradingScale.objects.filter(is_active=True).filter(
+            Q(academic_session_id=session_id, education_level=education_level)
+            | Q(academic_session_id=session_id, education_level__isnull=True)
+            | Q(academic_session__isnull=True, education_level=education_level)
+            | Q(academic_session__isnull=True, education_level__isnull=True)
+        ).order_by('-min_score')
+    )
+
+
+def _resolve_grade_from_scales(score: Decimal, grading_scales, academic_session, education_level: str = None):
+    """Resolve a grade from preloaded rows using the established scope priority."""
     rounded_score = score.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
-
-    search_scopes = [
-        {'academic_session': academic_session, 'education_level': education_level},
-        {'academic_session': academic_session, 'education_level__isnull': True},
-        {'academic_session__isnull': True, 'education_level': education_level},
-        {'academic_session__isnull': True, 'education_level__isnull': True},
-    ]
-
-    for scope in search_scopes:
-        scale = GradingScale.objects.filter(
-            is_active=True,
-            min_score__lte=rounded_score,
-            max_score__gte=rounded_score,
-            **scope
-        ).first()
-        if scale:
-            return scale
-
+    session_id = academic_session.id
+    scope_order = (
+        (session_id, education_level),
+        (session_id, None),
+        (None, education_level),
+        (None, None),
+    )
+    for scoped_session_id, scoped_level in scope_order:
+        for scale in grading_scales:
+            if (
+                scale.academic_session_id == scoped_session_id
+                and scale.education_level == scoped_level
+                and scale.min_score <= rounded_score <= scale.max_score
+            ):
+                return scale
     return None
+
+
+def resolve_grade_for_score(score: Decimal, academic_session: AcademicSession, education_level: str = None):
+    """Find a grade using session+level, session default, level default, then global default."""
+    scales = _load_grading_scales_for_scope(academic_session, education_level)
+    return _resolve_grade_from_scales(score, scales, academic_session, education_level)
+
+
+def _pass_mark_result_query(academic_session, education_level):
+    return {
+        'student_enrollment__academic_session': academic_session,
+        'student_enrollment__class_obj__education_level': education_level,
+    }
+
+
+def _ensure_pass_mark_change_is_safe(academic_session, education_level):
+    """Do not let a policy change silently alter already approved/published results."""
+    scope = _pass_mark_result_query(academic_session, education_level)
+    if StudentTermSummary.objects.filter(
+        **scope, status__in=LOCKED_RESULT_STATES
+    ).exists() or StudentResult.objects.filter(
+        **scope, status__in=LOCKED_RESULT_STATES
+    ).exists():
+        raise ValidationError(
+            'This pass mark cannot be changed while results for this academic session '
+            'and education level are approved, published or locked. Reopen the affected '
+            'results first.'
+        )
+
+
+def _invalidate_results_for_pass_mark_change(academic_session, education_level, user):
+    """Mark unapproved results stale so they must be recomputed with the new pass mark."""
+    scope = _pass_mark_result_query(academic_session, education_level)
+    stale_states = [ResultWorkflowStatus.SCORES_SUBMITTED, ResultWorkflowStatus.UNDER_REVIEW]
+
+    affected_groups = set()
+    summary_groups = StudentTermSummary.objects.filter(
+        **scope, status__in=stale_states
+    ).values_list(
+        'academic_term_id', 'student_enrollment__class_obj_id', 'status'
+    ).distinct()
+    affected_groups.update(summary_groups)
+
+    result_groups = StudentResult.objects.filter(
+        **scope, status__in=stale_states
+    ).values_list(
+        'academic_term_id', 'student_enrollment__class_obj_id', 'status'
+    ).distinct()
+    affected_groups.update(result_groups)
+
+    result_count = StudentResult.objects.filter(
+        **scope, status__in=stale_states
+    ).update(status=ResultWorkflowStatus.DRAFT)
+    summary_count = StudentTermSummary.objects.filter(
+        **scope, status__in=stale_states
+    ).update(
+        status=ResultWorkflowStatus.DRAFT,
+        approved_by=None,
+        approved_at=None,
+        published_by=None,
+        published_at=None,
+    )
+
+    for term_id, class_id, previous_status in affected_groups:
+        ResultWorkflowAudit.objects.create(
+            academic_session=academic_session,
+            academic_term_id=term_id,
+            class_obj_id=class_id,
+            class_arm=None,
+            previous_status=previous_status,
+            new_status=ResultWorkflowStatus.DRAFT,
+            performed_by=user,
+            reason=(
+                f'Pass mark policy changed for {education_level} in '
+                f'{academic_session.name}; results must be recomputed.'
+            ),
+        )
+
+    if result_count or summary_count:
+        log_audit_event(
+            action=AuditAction.UPDATE,
+            category=AuditCategory.EXAMINATIONS,
+            description=(
+                f'Invalidated {result_count} subject result(s) and {summary_count} '
+                f'term summary record(s) after the {education_level} pass mark changed '
+                f'for {academic_session.name}.'
+            ),
+            actor=user,
+            metadata={
+                'academic_session_id': str(academic_session.id),
+                'education_level': education_level,
+                'invalidated_subject_results': result_count,
+                'invalidated_term_summaries': summary_count,
+                'recompute_required': True,
+            },
+        )
+
+
+@transaction.atomic
+def save_pass_mark_configuration(serializer, user, instance=None):
+    """Persist a pass mark and invalidate affected, still-editable results atomically."""
+    values = serializer.validated_data
+    academic_session = values.get(
+        'academic_session', instance.academic_session if instance else None
+    )
+    education_level = values.get(
+        'education_level', instance.education_level if instance else None
+    )
+    new_pass_mark = values.get(
+        'pass_mark', instance.pass_mark if instance else LEGACY_DEFAULT_PASS_MARK
+    )
+    previous_pass_mark = (
+        instance.pass_mark if instance
+        else get_pass_mark_for_scope(academic_session, education_level)
+    )
+    changed = new_pass_mark != previous_pass_mark
+
+    if changed:
+        _ensure_pass_mark_change_is_safe(academic_session, education_level)
+
+    configuration = serializer.save()
+    if changed:
+        _invalidate_results_for_pass_mark_change(
+            academic_session, education_level, user
+        )
+    if changed or instance is None:
+        log_audit_event(
+            action=AuditAction.UPDATE if instance else AuditAction.CREATE,
+            category=AuditCategory.EXAMINATIONS,
+            description=(
+                f'Configured the {education_level} pass mark for '
+                f'{academic_session.name} at {new_pass_mark}%.'
+            ),
+            actor=user,
+            metadata={
+                'pass_mark_configuration_id': str(configuration.id),
+                'academic_session_id': str(academic_session.id),
+                'education_level': education_level,
+                'previous_pass_mark': str(previous_pass_mark),
+                'new_pass_mark': str(new_pass_mark),
+            },
+        )
+    return configuration
+
+
+@transaction.atomic
+def delete_pass_mark_configuration(instance, user):
+    """Delete a scoped pass mark, reverting to the legacy 40% default safely."""
+    academic_session = instance.academic_session
+    education_level = instance.education_level
+    changed = instance.pass_mark != LEGACY_DEFAULT_PASS_MARK
+    if changed:
+        _ensure_pass_mark_change_is_safe(academic_session, education_level)
+    previous_pass_mark = instance.pass_mark
+    configuration_id = instance.id
+    instance.delete()
+    if changed:
+        _invalidate_results_for_pass_mark_change(
+            academic_session, education_level, user
+        )
+    log_audit_event(
+        action=AuditAction.DELETE,
+        category=AuditCategory.EXAMINATIONS,
+        description=(
+            f'Removed the {education_level} pass-mark override for '
+            f'{academic_session.name}; the legacy 40.00% default now applies.'
+        ),
+        actor=user,
+        metadata={
+            'pass_mark_configuration_id': str(configuration_id),
+            'academic_session_id': str(academic_session.id),
+            'education_level': education_level,
+            'previous_pass_mark': str(previous_pass_mark),
+            'fallback_pass_mark': str(LEGACY_DEFAULT_PASS_MARK),
+        },
+    )
 
 
 @transaction.atomic
@@ -294,7 +793,12 @@ def record_bulk_student_scores(validated_data, user):
         StudentEnrollment.EnrollmentStatus.REPEATING,
     ]
     enrollment_ids = [item['student_enrollment'] for item in scores_payload]
-    enrollment_qs = StudentEnrollment.objects.select_for_update().select_related(
+    # Lock only the StudentEnrollment rows. class_arm is nullable, so the
+    # select_related('class_arm') join is an OUTER JOIN; PostgreSQL rejects a
+    # plain FOR UPDATE across the nullable side of that join. Restricting the
+    # lock target to 'self' preserves the related-object prefetch while keeping
+    # the enrollment rows protected for the duration of this transaction.
+    enrollment_qs = StudentEnrollment.objects.select_for_update(of=('self',)).select_related(
         'student', 'student__user', 'class_obj', 'class_arm'
     ).filter(
         pk__in=enrollment_ids,
@@ -604,38 +1108,50 @@ def submit_subject_scores(academic_term_id, class_id, subject_id, user, class_ar
     return updated_count
 
 
-def _assign_standard_rankings(records, score_field: str, position_field: str):
+def _assign_standard_rankings(records, score_field: str, position_field: str, persist=True):
+    """Apply standard competition ranking (1, 2, 2, 4) in descending order.
+
+    ``persist=False`` is used by the class computation path so all calculated
+    rows can be written in batches rather than issuing one UPDATE per record.
     """
-    Applies standard competition ranking (1, 2, 2, 4) in descending order of score_field.
-    """
-    sorted_records = sorted(records, key=lambda r: getattr(r, score_field), reverse=True)
+    sorted_records = sorted(
+        records,
+        key=lambda record: getattr(record, score_field),
+        reverse=True,
+    )
     current_rank = 0
     previous_score = None
 
-    for idx, record in enumerate(sorted_records, start=1):
-        val = getattr(record, score_field)
-        if val != previous_score:
-            current_rank = idx
-            previous_score = val
+    for index, record in enumerate(sorted_records, start=1):
+        value = getattr(record, score_field)
+        if value != previous_score:
+            current_rank = index
+            previous_score = value
         setattr(record, position_field, current_rank)
-        record.save(update_fields=[position_field])
+        if persist:
+            record.save(update_fields=[position_field])
 
 
 @transaction.atomic
 def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=None):
-    """
-    Compute a complete class/term result set.
+    """Compute a class/term result set with batched reads and writes.
 
-    - Requires all saved score rows to have been submitted.
-    - Includes ENROLLED and REPEATING students.
-    - Creates a subject result for every active subject offered by the class,
-      including subjects for which no score row exists yet.
-    - Marks incomplete subjects and prevents their approval/publication.
-    - Calculates subject and overall positions using complete records only.
+    Calculation rules are intentionally preserved:
+    - ENROLLED and REPEATING students are included.
+    - A subject result is created for every active subject offered by the class.
+    - Missing/draft components and all-components-exempted subjects are incomplete.
+    - Absence contributes zero; exemption redistributes the remaining weight.
+    - Grade boundaries use the existing session/level fallback precedence.
+    - Rankings use standard competition ranking and complete records only.
+    - Subject pass counts use the independently configured session/level pass mark.
+
+    The previous implementation queried scores and performed update_or_create
+    inside student/subject loops. This version loads scores, existing results,
+    summaries and grading scales once, computes in memory, then writes in batches.
     """
     if not is_admin_user(user):
         raise PermissionDenied(
-            "Only administrators can trigger full class result computations."
+            'Only administrators can trigger full class result computations.'
         )
 
     academic_term = AcademicTerm.objects.select_related('session').get(
@@ -646,7 +1162,22 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     class_arm = ClassArm.objects.get(pk=class_arm_id) if class_arm_id else None
 
     if class_arm and class_arm.class_obj_id != class_obj.id:
-        raise ValidationError({"class_arm": "The selected class arm does not belong to this class."})
+        raise ValidationError({'class_arm': 'The selected class arm does not belong to this class.'})
+
+    pending_corrections = ScoreCorrectionRequest.objects.filter(
+        student_score__academic_term=academic_term,
+        student_score__student_enrollment__academic_session=academic_session,
+        student_score__student_enrollment__class_obj=class_obj,
+        status=ScoreCorrectionRequest.Status.PENDING,
+    )
+    # A correction can invalidate class-wide positions and averages, so any
+    # pending request in any arm blocks computation for this class/term.
+    pending_correction_count = pending_corrections.count()
+    if pending_correction_count:
+        raise ValidationError(
+            f'{pending_correction_count} score correction request(s) are awaiting review. '
+            'Approve or reject them before computing results.'
+        )
 
     components = list(get_applicable_components(
         academic_session, academic_term, class_obj
@@ -658,12 +1189,12 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
 
     total_weight = sum(
         (component.weight_percentage for component in components),
-        Decimal('0.00')
+        Decimal('0.00'),
     )
     if total_weight != Decimal('100.00'):
         raise ValidationError(
             f"Active assessment component weights for '{class_obj.name}' sum to "
-            f"{total_weight}%, but must equal 100.00%."
+            f'{total_weight}%, but must equal 100.00%.'
         )
 
     subject_links = class_obj.class_subjects.filter(
@@ -672,11 +1203,9 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     ).select_related('subject').order_by('display_order', 'subject__name')
     subjects = [link.subject for link in subject_links]
     if not subjects:
-        raise ValidationError(
-            f"No active subjects are configured for '{class_obj.name}'."
-        )
-    subject_ids = [subject.id for subject in subjects]
+        raise ValidationError(f"No active subjects are configured for '{class_obj.name}'.")
 
+    subject_ids = [subject.id for subject in subjects]
     active_enrollment_statuses = [
         StudentEnrollment.EnrollmentStatus.ENROLLED,
         StudentEnrollment.EnrollmentStatus.REPEATING,
@@ -689,66 +1218,87 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     if class_arm:
         enrollments_qs = enrollments_qs.filter(class_arm=class_arm)
     enrollments = list(enrollments_qs.select_related('student', 'class_arm'))
-
     if not enrollments:
-        raise ValidationError(
-            "No active student enrollments found for the selected class/arm."
-        )
+        raise ValidationError('No active student enrollments found for the selected class/arm.')
 
-    locked_states = [
-        ResultWorkflowStatus.APPROVED,
-        ResultWorkflowStatus.PUBLISHED,
-        ResultWorkflowStatus.LOCKED,
-    ]
+    enrollment_ids = [enrollment.id for enrollment in enrollments]
+    component_ids = [component.id for component in components]
+
     if StudentTermSummary.objects.filter(
-        student_enrollment__in=enrollments,
+        student_enrollment_id__in=enrollment_ids,
         academic_term=academic_term,
-        status__in=locked_states,
+        status__in=LOCKED_RESULT_STATES,
     ).exists() or StudentResult.objects.filter(
-        student_enrollment__in=enrollments,
+        student_enrollment_id__in=enrollment_ids,
         academic_term=academic_term,
         subject_id__in=subject_ids,
-        status__in=locked_states,
+        status__in=LOCKED_RESULT_STATES,
     ).exists():
         raise ValidationError(
-            "Cannot recompute results that are already APPROVED, PUBLISHED or LOCKED. "
-            "Reopen the results first."
+            'Cannot recompute results that are already APPROVED, PUBLISHED or LOCKED. '
+            'Reopen the results first.'
         )
 
-    draft_scores = StudentScore.objects.filter(
-        student_enrollment__in=enrollments,
+    draft_count = StudentScore.objects.filter(
+        student_enrollment_id__in=enrollment_ids,
         academic_term=academic_term,
         subject_id__in=subject_ids,
         status=StudentScore.ScoreSubmissionStatus.DRAFT,
-    )
-    draft_count = draft_scores.count()
+    ).count()
     if draft_count:
         raise ValidationError(
-            f"Draft score records remain ({draft_count}). Submit all subject score sheets "
-            "before computing class results."
+            f'Draft score records remain ({draft_count}). Submit all subject score sheets '
+            'before computing class results.'
         )
 
     now = timezone.now()
-    component_ids = [component.id for component in components]
-    subject_results_by_student = {}
+    pass_mark = get_pass_mark_for_scope(academic_session, class_obj.education_level)
+    grading_scales = _load_grading_scales_for_scope(
+        academic_session, class_obj.education_level
+    )
 
-    # Step A: calculate every offered subject for every active enrollment.
+    # One score query for the complete class/arm, indexed in memory by the
+    # enrollment, subject and assessment-component tuple.
+    score_rows = StudentScore.objects.filter(
+        student_enrollment_id__in=enrollment_ids,
+        academic_term=academic_term,
+        subject_id__in=subject_ids,
+        assessment_component_id__in=component_ids,
+    ).only(
+        'id', 'student_enrollment_id', 'subject_id', 'assessment_component_id',
+        'score', 'is_absent', 'is_exempted', 'status',
+        'max_score_snapshot', 'weight_snapshot',
+    )
+    scores_by_enrollment = {}
+    for score_row in score_rows:
+        scores_by_enrollment.setdefault(score_row.student_enrollment_id, {}).setdefault(
+            score_row.subject_id, {}
+        )[score_row.assessment_component_id] = score_row
+
+    # Load current result rows once so we can update existing records and create
+    # missing records without per-student update_or_create calls.
+    existing_result_rows = list(StudentResult.objects.filter(
+        student_enrollment_id__in=enrollment_ids,
+        academic_term=academic_term,
+        subject_id__in=subject_ids,
+    ))
+    existing_results_by_key = {
+        (result.student_enrollment_id, result.subject_id): result
+        for result in existing_result_rows
+    }
+
+    results_by_student = {}
+    results_by_subject = {subject.id: [] for subject in subjects}
+    all_results = []
+    new_results = []
+    updated_results = []
+
     for enrollment in enrollments:
-        score_rows = StudentScore.objects.filter(
-            student_enrollment=enrollment,
-            academic_term=academic_term,
-            subject_id__in=subject_ids,
-            assessment_component_id__in=component_ids,
-        ).select_related('assessment_component', 'subject')
-        scores_by_subject = {}
-        for score_row in score_rows:
-            scores_by_subject.setdefault(score_row.subject_id, {})[
-                score_row.assessment_component_id
-            ] = score_row
-
+        student_score_map = scores_by_enrollment.get(enrollment.id, {})
         student_results = []
+
         for subject in subjects:
-            component_map = scores_by_subject.get(subject.id, {})
+            component_map = student_score_map.get(subject.id, {})
             ca_sum = Decimal('0.00')
             exam_sum = Decimal('0.00')
             exempted_weight = Decimal('0.00')
@@ -759,18 +1309,14 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
                 if score_record is None:
                     is_incomplete = True
                     continue
-
                 if score_record.status != StudentScore.ScoreSubmissionStatus.SUBMITTED:
                     is_incomplete = True
                     continue
-
                 if score_record.is_absent:
                     continue
-
                 if score_record.is_exempted:
                     exempted_weight += score_record.weight_snapshot
                     continue
-
                 if score_record.score is None:
                     is_incomplete = True
                     continue
@@ -783,10 +1329,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
 
             raw_total = ca_sum + exam_sum
             remaining_weight = Decimal('100.00') - exempted_weight
-
             if remaining_weight <= Decimal('0.00'):
-                # All components are exempted; there is no valid denominator
-                # from which to derive a final percentage.
                 is_incomplete = True
                 final_total = raw_total.quantize(
                     Decimal('0.01'), rounding=ROUND_HALF_UP
@@ -801,100 +1344,109 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
                 )
 
             grade_scale = (
-                resolve_grade_for_score(
-                    final_total, academic_session, class_obj.education_level
+                _resolve_grade_from_scales(
+                    final_total, grading_scales, academic_session,
+                    class_obj.education_level,
                 )
                 if not is_incomplete else None
             )
 
-            result, _ = StudentResult.objects.update_or_create(
-                student_enrollment=enrollment,
-                academic_term=academic_term,
-                subject=subject,
-                defaults={
-                    'ca_total': ca_sum.quantize(
-                        Decimal('0.01'), rounding=ROUND_HALF_UP
-                    ),
-                    'exam_score': exam_sum.quantize(
-                        Decimal('0.01'), rounding=ROUND_HALF_UP
-                    ),
-                    'total_score': final_total,
-                    'grade': grade_scale.grade_letter if grade_scale else None,
-                    'grade_point': grade_scale.grade_point if grade_scale else Decimal('0.00'),
-                    'remark': (
-                        grade_scale.remark if grade_scale
-                        else ('Incomplete assessment' if is_incomplete else '')
-                    ),
-                    'is_incomplete': is_incomplete,
-                    'status': ResultWorkflowStatus.UNDER_REVIEW,
-                    'computed_at': now,
-                }
-            )
-            student_results.append(result)
+            key = (enrollment.id, subject.id)
+            result = existing_results_by_key.get(key)
+            is_new = result is None
+            if is_new:
+                result = StudentResult(
+                    student_enrollment=enrollment,
+                    academic_term=academic_term,
+                    subject=subject,
+                )
 
-        subject_results_by_student[enrollment.id] = student_results
-
-    # Step B: subject statistics and rankings use complete subject records only.
-    for subject in subjects:
-        all_subject_results = list(StudentResult.objects.filter(
-            student_enrollment__in=enrollments,
-            academic_term=academic_term,
-            subject=subject,
-        ))
-        complete_results = [
-            result for result in all_subject_results if not result.is_incomplete
-        ]
-
-        if complete_results:
-            complete_ids = [result.id for result in complete_results]
-            stats = StudentResult.objects.filter(pk__in=complete_ids).aggregate(
-                highest=Max('total_score'),
-                lowest=Min('total_score'),
-                average=Avg('total_score'),
-            )
-            highest = (stats['highest'] or Decimal('0.00')).quantize(Decimal('0.01'))
-            lowest = (stats['lowest'] or Decimal('0.00')).quantize(Decimal('0.01'))
-            average = (stats['average'] or Decimal('0.00')).quantize(
+            result.ca_total = ca_sum.quantize(
                 Decimal('0.01'), rounding=ROUND_HALF_UP
             )
-            StudentResult.objects.filter(pk__in=complete_ids).update(
-                class_highest=highest,
-                class_lowest=lowest,
-                class_average=average,
+            result.exam_score = exam_sum.quantize(
+                Decimal('0.01'), rounding=ROUND_HALF_UP
             )
-            complete_results = list(
-                StudentResult.objects.filter(pk__in=complete_ids)
+            result.total_score = final_total
+            result.grade = grade_scale.grade_letter if grade_scale else None
+            result.grade_point = (
+                grade_scale.grade_point if grade_scale else Decimal('0.00')
             )
+            result.remark = (
+                grade_scale.remark if grade_scale
+                else ('Incomplete assessment' if is_incomplete else '')
+            )
+            result.is_incomplete = is_incomplete
+            result.status = ResultWorkflowStatus.UNDER_REVIEW
+            result.computed_at = now
+            if not is_new:
+                result.updated_at = now
+                updated_results.append(result)
+            else:
+                new_results.append(result)
+
+            student_results.append(result)
+            results_by_subject[subject.id].append(result)
+            all_results.append(result)
+
+        results_by_student[enrollment.id] = student_results
+
+    # Subject statistics and rankings are calculated from the in-memory result
+    # objects. A subject with no complete results receives zero statistics;
+    # this also avoids the old uninitialised highest/lowest/average edge case.
+    result_update_fields = [
+        'ca_total', 'exam_score', 'total_score', 'grade', 'grade_point', 'remark',
+        'is_incomplete', 'status', 'computed_at', 'class_highest', 'class_lowest',
+        'class_average', 'subject_position', 'updated_at',
+    ]
+    for subject in subjects:
+        subject_results = results_by_subject.get(subject.id, [])
+        complete_results = [result for result in subject_results if not result.is_incomplete]
+
+        if complete_results:
+            scores = [result.total_score for result in complete_results]
+            highest = max(scores).quantize(Decimal('0.01'))
+            lowest = min(scores).quantize(Decimal('0.01'))
+            average = (
+                sum(scores, Decimal('0.00')) / Decimal(len(scores))
+            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
             _assign_standard_rankings(
-                complete_results, 'total_score', 'subject_position'
+                complete_results, 'total_score', 'subject_position', persist=False
             )
+        else:
+            highest = Decimal('0.00')
+            lowest = Decimal('0.00')
+            average = Decimal('0.00')
 
-        incomplete_ids = [
-            result.id for result in all_subject_results if result.is_incomplete
-        ]
-        if incomplete_ids:
-            StudentResult.objects.filter(pk__in=incomplete_ids).update(
-                class_highest=highest if complete_results else Decimal('0.00'),
-                class_lowest=lowest if complete_results else Decimal('0.00'),
-                class_average=average if complete_results else Decimal('0.00'),
-                subject_position=None,
-            )
+        for result in subject_results:
+            result.class_highest = highest
+            result.class_lowest = lowest
+            result.class_average = average
+            if result.is_incomplete:
+                result.subject_position = None
 
-    # Step C: term summaries. Incomplete students are excluded from ranking.
+    # Prepare term summaries in memory, preserving existing remarks and workflow
+    # metadata while replacing only computed fields.
+    existing_summary_rows = list(StudentTermSummary.objects.filter(
+        student_enrollment_id__in=enrollment_ids,
+        academic_term=academic_term,
+    ))
+    existing_summaries_by_enrollment = {
+        summary.student_enrollment_id: summary
+        for summary in existing_summary_rows
+    }
+    new_summaries = []
+    updated_summaries = []
     summaries = []
     complete_summaries = []
     total_students = len(enrollments)
 
     for enrollment in enrollments:
-        student_results = subject_results_by_student.get(enrollment.id, [])
-        complete_results = [
-            result for result in student_results if not result.is_incomplete
-        ]
+        student_results = results_by_student.get(enrollment.id, [])
+        complete_results = [result for result in student_results if not result.is_incomplete]
         has_incomplete = len(complete_results) != len(subjects)
-
         overall_total = sum(
-            (result.total_score for result in complete_results),
-            Decimal('0.00')
+            (result.total_score for result in complete_results), Decimal('0.00')
         ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
 
         if complete_results:
@@ -904,47 +1456,74 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
             overall_gpa = (
                 sum(
                     (result.grade_point for result in complete_results),
-                    Decimal('0.00')
+                    Decimal('0.00'),
                 ) / Decimal(len(complete_results))
             ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
         else:
             overall_average = Decimal('0.00')
             overall_gpa = Decimal('0.00')
 
+        # Pass mark is deliberately independent of the letter-grade ranges.
         passed_count = sum(
-            1 for result in complete_results
-            if result.grade
-            and result.grade.upper() != 'F'
-            and result.total_score >= Decimal('40.00')
+            1 for result in complete_results if result.total_score >= pass_mark
         )
 
-        summary, _ = StudentTermSummary.objects.update_or_create(
-            student_enrollment=enrollment,
-            academic_term=academic_term,
-            defaults={
-                'subjects_offered': len(subjects),
-                'subjects_passed': passed_count,
-                'total_score': overall_total,
-                'average_score': overall_average,
-                'gpa': overall_gpa,
-                'total_students_in_class': total_students,
-                'class_position': None,
-                'arm_position': None,
-                'status': ResultWorkflowStatus.UNDER_REVIEW,
-            }
-        )
+        summary = existing_summaries_by_enrollment.get(enrollment.id)
+        is_new = summary is None
+        if is_new:
+            summary = StudentTermSummary(
+                student_enrollment=enrollment,
+                academic_term=academic_term,
+            )
+        else:
+            summary.updated_at = now
+
+        summary.subjects_offered = len(subjects)
+        summary.subjects_passed = passed_count
+        summary.total_score = overall_total
+        summary.average_score = overall_average
+        summary.gpa = overall_gpa
+        summary.total_students_in_class = total_students
+        summary.class_position = None
+        summary.arm_position = None
+        summary.status = ResultWorkflowStatus.UNDER_REVIEW
+
+        if is_new:
+            new_summaries.append(summary)
+        else:
+            updated_summaries.append(summary)
         summaries.append(summary)
         if not has_incomplete:
             complete_summaries.append(summary)
 
-    # Step D: class/arm positions are assigned only to complete summaries.
     if class_arm:
         _assign_standard_rankings(
-            complete_summaries, 'average_score', 'arm_position'
+            complete_summaries, 'average_score', 'arm_position', persist=False
         )
     else:
         _assign_standard_rankings(
-            complete_summaries, 'average_score', 'class_position'
+            complete_summaries, 'average_score', 'class_position', persist=False
+        )
+
+    # Persist in batches. StudentResult and StudentTermSummary do not implement
+    # custom save hooks; all computed fields are assigned explicitly above.
+    if new_results:
+        StudentResult.objects.bulk_create(new_results, batch_size=500)
+    if updated_results:
+        StudentResult.objects.bulk_update(
+            updated_results, result_update_fields, batch_size=500
+        )
+
+    summary_update_fields = [
+        'subjects_offered', 'subjects_passed', 'total_score', 'average_score',
+        'gpa', 'total_students_in_class', 'class_position', 'arm_position',
+        'status', 'updated_at',
+    ]
+    if new_summaries:
+        StudentTermSummary.objects.bulk_create(new_summaries, batch_size=500)
+    if updated_summaries:
+        StudentTermSummary.objects.bulk_update(
+            updated_summaries, summary_update_fields, batch_size=500
         )
 
     ResultWorkflowAudit.objects.create(
@@ -956,33 +1535,33 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         new_status=ResultWorkflowStatus.UNDER_REVIEW,
         performed_by=user,
         reason=(
-            f"Computed term results for {len(summaries)} student(s); "
-            f"{len(subjects)} subject(s) were included."
+            f'Computed term results for {len(summaries)} student(s); '
+            f'{len(subjects)} subject(s) were included. Pass mark: {pass_mark}%.'
         ),
     )
 
-    incomplete_count = StudentResult.objects.filter(
-        student_enrollment__in=enrollments,
-        academic_term=academic_term,
-        subject_id__in=subject_ids,
-        is_incomplete=True,
-    ).count()
-
+    incomplete_count = sum(1 for result in all_results if result.is_incomplete)
     log_audit_event(
         action=AuditAction.CREATE,
         category=AuditCategory.EXAMINATIONS,
         description=(
-            f"Computed term results for {len(enrollments)} student(s) "
-            f"in {class_obj.name}; {incomplete_count} subject result(s) are incomplete."
+            f'Computed term results for {len(enrollments)} student(s) '
+            f'in {class_obj.name}; {incomplete_count} subject result(s) are incomplete.'
         ),
         actor=user,
         metadata={
-            "term_id": str(academic_term.id),
-            "class_id": str(class_obj.id),
-            "class_arm_id": str(class_arm.id) if class_arm else None,
-            "computed_count": len(enrollments),
-            "subjects_count": len(subjects),
-            "incomplete_subject_results": incomplete_count,
+            'term_id': str(academic_term.id),
+            'class_id': str(class_obj.id),
+            'class_arm_id': str(class_arm.id) if class_arm else None,
+            'computed_count': len(enrollments),
+            'subjects_count': len(subjects),
+            'incomplete_subject_results': incomplete_count,
+            'pass_mark': str(pass_mark),
+            'education_level': class_obj.education_level,
+            'created_subject_results': len(new_results),
+            'updated_subject_results': len(updated_results),
+            'created_term_summaries': len(new_summaries),
+            'updated_term_summaries': len(updated_summaries),
         },
     )
     return summaries
@@ -1047,6 +1626,24 @@ def transition_class_result_workflow(
         summaries_qs = summaries_qs.filter(student_enrollment__class_arm=class_arm)
         results_qs = results_qs.filter(student_enrollment__class_arm=class_arm)
         scores_qs = scores_qs.filter(student_enrollment__class_arm=class_arm)
+
+    if target_status in [
+        ResultWorkflowStatus.APPROVED,
+        ResultWorkflowStatus.PUBLISHED,
+        ResultWorkflowStatus.LOCKED,
+    ]:
+        pending_corrections = ScoreCorrectionRequest.objects.filter(
+            student_score__academic_term=academic_term,
+            student_score__student_enrollment__academic_session=academic_session,
+            student_score__student_enrollment__class_obj=class_obj,
+            status=ScoreCorrectionRequest.Status.PENDING,
+        )
+        # Result rankings and correction invalidation are class-wide. Resolve
+        # pending requests in every arm before approving any arm of this class.
+        if pending_corrections.exists():
+            raise ValidationError(
+                'Resolve all pending score correction requests across every arm of this class before approving, publishing or locking results.'
+            )
 
     active_subject_ids = list(class_obj.class_subjects.filter(
         is_active=True, subject__is_active=True

@@ -4,10 +4,11 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.test import SimpleTestCase, TestCase
+from django.http import HttpResponse
 from django.utils import timezone
 from django.core.management import call_command
 from rest_framework.exceptions import ValidationError
-from rest_framework.test import APIRequestFactory
+from rest_framework.test import APIRequestFactory, force_authenticate
 
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
@@ -19,6 +20,7 @@ from .models import (
     AssessmentComponent,
     AssessmentCategory,
     GradingScale,
+    PassMarkConfiguration,
     ResultWorkflowAudit,
     ResultWorkflowStatus,
     StudentResult,
@@ -31,6 +33,7 @@ from .serializers import (
     BulkScoreEntrySerializer,
     ExaminationSerializer,
     GradingScaleSerializer,
+    PassMarkConfigurationSerializer,
 )
 from .services import (
     compute_class_term_results,
@@ -38,6 +41,9 @@ from .services import (
     submit_subject_scores,
     verify_teacher_subject_authority,
     transition_class_result_workflow,
+    get_pass_mark_for_scope,
+    resolve_grade_for_score,
+    save_pass_mark_configuration,
 )
 from .views import StudentResultViewSet, StudentScoreViewSet, StudentTermSummaryViewSet
 from .filters import StudentTermSummaryFilter
@@ -687,6 +693,56 @@ class SubmitSubjectScoresTests(TestCase):
         self.assertIn('missing_count', context.exception.detail)
 
 
+    @patch('apps.examinations.services.log_audit_event')
+    def test_computation_uses_scoped_pass_mark_independently_of_letter_grade(self, _log_audit_event):
+        self.component.weight_percentage = Decimal('100.00')
+        self.component.save(update_fields=['weight_percentage'])
+        StudentScore.objects.filter(pk__in=[self.score_a.pk, self.score_b.pk]).update(
+            status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
+            submitted_at=timezone.now(),
+            weight_snapshot=Decimal('100.00'),
+        )
+        PassMarkConfiguration.objects.create(
+            academic_session=self.session,
+            education_level=self.class_obj.education_level,
+            pass_mark=Decimal('85.00'),
+        )
+        GradingScale.objects.create(
+            academic_session=self.session,
+            education_level=self.class_obj.education_level,
+            grade_letter='C',
+            min_score=Decimal('70.00'),
+            max_score=Decimal('100.00'),
+            grade_point=Decimal('3.00'),
+            remark='Credit',
+        )
+        admin_user = User.objects.create_user(
+            login_id='ADM-COMPUTE-PM-001',
+            email='admin-compute-pm@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        admin_user.roles.add(admin_role)
+
+        summaries = compute_class_term_results(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=admin_user,
+        )
+
+        self.assertEqual(len(summaries), 2)
+        for summary in summaries:
+            self.assertEqual(summary.subjects_passed, 0)
+        results = StudentResult.objects.filter(
+            student_enrollment__in=[self.score_a.student_enrollment, self.score_b.student_enrollment],
+            academic_term=self.term,
+            subject=self.subject,
+        )
+        self.assertEqual(results.count(), 2)
+        self.assertTrue(all(result.grade == 'C' for result in results))
+        self.assertTrue(all(result.total_score == Decimal('80.00') for result in results))
+
+
 class ExaminationConfigurationValidationTests(TestCase):
     def setUp(self):
         self.session_one = AcademicSession.objects.create(
@@ -772,6 +828,211 @@ class ExaminationConfigurationValidationTests(TestCase):
 
         self.assertFalse(serializer.is_valid())
         self.assertIn('min_score', serializer.errors)
+
+
+class PassMarkConfigurationTests(TestCase):
+    def setUp(self):
+        self.session = AcademicSession.objects.create(
+            name='2026/2027 Pass Mark',
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 31),
+        )
+        self.level = Class.EducationLevel.JUNIOR_SECONDARY
+
+    def test_unconfigured_scope_keeps_legacy_40_percent_default(self):
+        self.assertEqual(
+            get_pass_mark_for_scope(self.session, self.level),
+            Decimal('40.00'),
+        )
+
+    def test_pass_marks_are_isolated_by_session_and_education_level(self):
+        PassMarkConfiguration.objects.create(
+            academic_session=self.session,
+            education_level=self.level,
+            pass_mark=Decimal('55.00'),
+        )
+        other_session = AcademicSession.objects.create(
+            name='2027/2028 Pass Mark',
+            start_date=date(2027, 9, 1),
+            end_date=date(2028, 7, 31),
+        )
+
+        self.assertEqual(
+            get_pass_mark_for_scope(self.session, self.level), Decimal('55.00')
+        )
+        self.assertEqual(
+            get_pass_mark_for_scope(self.session, Class.EducationLevel.PRIMARY),
+            Decimal('40.00'),
+        )
+        self.assertEqual(
+            get_pass_mark_for_scope(other_session, self.level), Decimal('40.00')
+        )
+
+    def test_serializer_rejects_pass_mark_outside_percentage_range(self):
+        serializer = PassMarkConfigurationSerializer(data={
+            'academic_session': str(self.session.id),
+            'education_level': self.level,
+            'pass_mark': '100.01',
+        })
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('pass_mark', serializer.errors)
+
+    def test_grade_resolution_preserves_session_and_level_specific_precedence(self):
+        GradingScale.objects.create(
+            academic_session=None,
+            education_level=None,
+            grade_letter='A',
+            min_score=Decimal('70.00'),
+            max_score=Decimal('100.00'),
+            grade_point=Decimal('5.00'),
+            remark='Global distinction',
+        )
+        GradingScale.objects.create(
+            academic_session=self.session,
+            education_level=self.level,
+            grade_letter='B',
+            min_score=Decimal('80.00'),
+            max_score=Decimal('100.00'),
+            grade_point=Decimal('4.00'),
+            remark='Scoped grade',
+        )
+
+        self.assertEqual(
+            resolve_grade_for_score(Decimal('85.00'), self.session, self.level).grade_letter,
+            'B',
+        )
+        self.assertEqual(
+            resolve_grade_for_score(Decimal('75.00'), self.session, self.level).grade_letter,
+            'A',
+        )
+
+    @patch('apps.examinations.services.log_audit_event')
+    def test_changing_pass_mark_invalidates_unapproved_results(self, _log_audit_event):
+        class_obj = Class.objects.create(
+            name='JSS Pass Mark',
+            code='JSS-PM',
+            education_level=self.level,
+        )
+        term = AcademicTerm.objects.create(
+            session=self.session,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2026, 9, 1),
+            end_date=date(2026, 12, 20),
+        )
+        student_user = User.objects.create_user(
+            login_id='STU-PM-001',
+            email='student-pm@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student = Student.objects.create(
+            user=student_user,
+            first_name='Pass',
+            last_name='Mark',
+            date_of_birth=date(2012, 1, 1),
+            gender='FEMALE',
+            admission_date=date(2026, 9, 1),
+        )
+        enrollment = StudentEnrollment.objects.create(
+            student=student,
+            academic_session=self.session,
+            class_obj=class_obj,
+            enrollment_date=date(2026, 9, 1),
+        )
+        subject = Subject.objects.create(name='Pass Mark Subject', code='PM-SUB')
+        result = StudentResult.objects.create(
+            student_enrollment=enrollment,
+            academic_term=term,
+            subject=subject,
+            status=ResultWorkflowStatus.UNDER_REVIEW,
+        )
+        summary = StudentTermSummary.objects.create(
+            student_enrollment=enrollment,
+            academic_term=term,
+            status=ResultWorkflowStatus.UNDER_REVIEW,
+        )
+        admin_user = User.objects.create_user(
+            login_id='ADM-PM-001',
+            email='admin-pm@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        admin_user.roles.add(admin_role)
+
+        serializer = PassMarkConfigurationSerializer(data={
+            'academic_session': str(self.session.id),
+            'education_level': self.level,
+            'pass_mark': '50.00',
+        })
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        save_pass_mark_configuration(serializer, admin_user)
+
+        result.refresh_from_db()
+        summary.refresh_from_db()
+        self.assertEqual(result.status, ResultWorkflowStatus.DRAFT)
+        self.assertEqual(summary.status, ResultWorkflowStatus.DRAFT)
+        self.assertEqual(get_pass_mark_for_scope(self.session, self.level), Decimal('50.00'))
+
+    @patch('apps.examinations.services.log_audit_event')
+    def test_changing_pass_mark_is_blocked_when_results_are_locked(self, _log_audit_event):
+        class_obj = Class.objects.create(
+            name='JSS Locked Pass Mark',
+            code='JSS-LPM',
+            education_level=self.level,
+        )
+        term = AcademicTerm.objects.create(
+            session=self.session,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2026, 9, 1),
+            end_date=date(2026, 12, 20),
+        )
+        student_user = User.objects.create_user(
+            login_id='STU-PM-LOCK-001',
+            email='student-pm-lock@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student = Student.objects.create(
+            user=student_user,
+            first_name='Locked',
+            last_name='Learner',
+            date_of_birth=date(2012, 1, 1),
+            gender='FEMALE',
+            admission_date=date(2026, 9, 1),
+        )
+        enrollment = StudentEnrollment.objects.create(
+            student=student,
+            academic_session=self.session,
+            class_obj=class_obj,
+            enrollment_date=date(2026, 9, 1),
+        )
+        StudentTermSummary.objects.create(
+            student_enrollment=enrollment,
+            academic_term=term,
+            status=ResultWorkflowStatus.PUBLISHED,
+        )
+        configuration = PassMarkConfiguration.objects.create(
+            academic_session=self.session,
+            education_level=self.level,
+            pass_mark=Decimal('40.00'),
+        )
+        admin_user = User.objects.create_user(
+            login_id='ADM-PM-LOCK-001',
+            email='admin-pm-lock@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        admin_user.roles.add(admin_role)
+
+        serializer = PassMarkConfigurationSerializer(
+            configuration,
+            data={'pass_mark': '50.00'},
+            partial=True,
+        )
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        with self.assertRaises(ValidationError):
+            save_pass_mark_configuration(serializer, admin_user, instance=configuration)
+
+        configuration.refresh_from_db()
+        self.assertEqual(configuration.pass_mark, Decimal('40.00'))
 
 
 class ExaminationSeedSafetyTests(TestCase):
@@ -892,3 +1153,129 @@ class StudentTermSummarySessionNameFilterTests(TestCase):
             queryset=StudentTermSummary.objects.all(),
         ).qs
         self.assertEqual(filtered.count(), 2)
+
+class BulkUnderReviewReportExportTests(TestCase):
+    def setUp(self):
+        self.factory = APIRequestFactory()
+        self.session = AcademicSession.objects.create(
+            name='2026/2027 Bulk Export',
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 31),
+        )
+        self.term = AcademicTerm.objects.create(
+            session=self.session,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2026, 9, 1),
+            end_date=date(2026, 12, 20),
+        )
+        self.class_obj = Class.objects.create(
+            name='JSS Bulk Export',
+            code='JSS-BULK',
+            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
+        )
+        self.arm_a = ClassArm.objects.create(class_obj=self.class_obj, name='A')
+        self.arm_b = ClassArm.objects.create(class_obj=self.class_obj, name='B')
+        self.admin = User.objects.create_user(
+            login_id='ADM-BULK-001',
+            email='admin-bulk@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        self.admin.roles.add(admin_role)
+
+    def create_summary(self, suffix, status_value, class_arm):
+        student_user = User.objects.create_user(
+            login_id=f'STU-BULK-{suffix}',
+            email=f'student-bulk-{suffix}@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student = Student.objects.create(
+            user=student_user,
+            first_name=f'Student{suffix}',
+            last_name='Bulk',
+            date_of_birth=date(2012, 1, 1),
+            gender='FEMALE',
+            admission_date=date(2026, 9, 1),
+        )
+        enrollment = StudentEnrollment.objects.create(
+            student=student,
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            class_arm=class_arm,
+            enrollment_date=date(2026, 9, 1),
+        )
+        return StudentTermSummary.objects.create(
+            student_enrollment=enrollment,
+            academic_term=self.term,
+            status=status_value,
+        )
+
+    def make_request(self, *, class_arm=None):
+        params = {
+            'academic_term': str(self.term.id),
+            'class_obj': str(self.class_obj.id),
+        }
+        if class_arm is not None:
+            params['class_arm'] = str(class_arm.id)
+        request = self.factory.get(
+            '/api/v1/examinations/term-summaries/download-under-review/', params
+        )
+        force_authenticate(request, user=self.admin)
+        return request
+
+    @patch('apps.examinations.views.generate_bulk_report_cards_pdf_response')
+    @patch('apps.examinations.views.build_bulk_report_card_payloads')
+    def test_download_includes_only_under_review_records_in_selected_arm(
+        self, build_payloads, generate_pdf
+    ):
+        under_review_a = self.create_summary(
+            'A1', ResultWorkflowStatus.UNDER_REVIEW, self.arm_a
+        )
+        self.create_summary('A2', ResultWorkflowStatus.APPROVED, self.arm_a)
+        self.create_summary(
+            'B1', ResultWorkflowStatus.UNDER_REVIEW, self.arm_b
+        )
+        build_payloads.return_value = [{}]
+        generate_pdf.return_value = HttpResponse(
+            b'%PDF-test', content_type='application/pdf'
+        )
+
+        view = StudentTermSummaryViewSet.as_view({'get': 'download_under_review'})
+        response = view(self.make_request(class_arm=self.arm_a))
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['X-Report-Card-Count'], '1')
+        selected_summaries = build_payloads.call_args.args[0]
+        self.assertEqual([item.id for item in selected_summaries], [under_review_a.id])
+        generate_pdf.assert_called_once_with([{}])
+
+    @patch('apps.examinations.views.generate_bulk_report_cards_pdf_response')
+    @patch('apps.examinations.views.build_bulk_report_card_payloads')
+    def test_download_without_arm_includes_under_review_records_from_all_arms(
+        self, build_payloads, generate_pdf
+    ):
+        under_review_a = self.create_summary(
+            'ALL-A', ResultWorkflowStatus.UNDER_REVIEW, self.arm_a
+        )
+        under_review_b = self.create_summary(
+            'ALL-B', ResultWorkflowStatus.UNDER_REVIEW, self.arm_b
+        )
+        build_payloads.return_value = [{}, {}]
+        generate_pdf.return_value = HttpResponse(
+            b'%PDF-test', content_type='application/pdf'
+        )
+
+        view = StudentTermSummaryViewSet.as_view({'get': 'download_under_review'})
+        response = view(self.make_request())
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response['X-Report-Card-Count'], '2')
+        selected_ids = {item.id for item in build_payloads.call_args.args[0]}
+        self.assertEqual(selected_ids, {under_review_a.id, under_review_b.id})
+
+    def test_download_returns_validation_error_when_no_results_are_under_review(self):
+        self.create_summary('APPROVED', ResultWorkflowStatus.APPROVED, self.arm_a)
+        view = StudentTermSummaryViewSet.as_view({'get': 'download_under_review'})
+        response = view(self.make_request(class_arm=self.arm_a))
+        self.assertEqual(response.status_code, 400)
+

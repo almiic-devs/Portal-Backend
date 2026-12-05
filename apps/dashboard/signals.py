@@ -4,7 +4,7 @@ from django.dispatch import receiver
 from apps.academics.models import SchoolSettings, AcademicSession, AcademicTerm, Class, ClassArm, Subject
 from apps.students.models import Student, StudentEnrollment
 from apps.staff.models import Staff, Department, Designation, StaffEmployment, TeacherAssignment
-from apps.examinations.models import Examination, StudentResult, StudentTermSummary, ResultWorkflowAudit
+from apps.examinations.models import Examination, PassMarkConfiguration, StudentResult, StudentTermSummary, ResultWorkflowAudit
 from .cache import bump_dashboard_cache_version
 
 TRACKED_MODELS = (
@@ -22,6 +22,7 @@ TRACKED_MODELS = (
     StaffEmployment,
     TeacherAssignment,
     Examination,
+    PassMarkConfiguration,
     StudentResult,
     StudentTermSummary,
     ResultWorkflowAudit,

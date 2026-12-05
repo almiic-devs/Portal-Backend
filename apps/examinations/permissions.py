@@ -116,3 +116,48 @@ class CanAccessResultRecord(permissions.BasePermission):
             return is_linked and obj.status in self.PUBLISHED_STATES
 
         return False
+
+class IsTeachingStaff(permissions.BasePermission):
+    """Allow authenticated staff teachers to submit score correction requests."""
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated or user.is_superuser:
+            return False
+        return has_role(user, 'STAFF') and hasattr(user, 'staff_profile') and not has_any_role(
+            user, {'ADMIN', 'SUPER_ADMIN'}
+        )
+
+class CanManageClassTeacherReportCard(permissions.BasePermission):
+    """
+    Allow administrators to manage report-card details and allow STAFF users
+    to update only students in a class/session/arm for which they are the
+    active, assigned class teacher.
+    """
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
+            return True
+        return has_role(user, 'STAFF') and hasattr(user, 'staff_profile')
+
+    def has_object_permission(self, request, view, obj):
+        user = request.user
+        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
+            return True
+        if not has_role(user, 'STAFF') or not hasattr(user, 'staff_profile'):
+            return False
+
+        enrollment = obj.student_enrollment
+        return TeacherAssignment.objects.filter(
+            staff=user.staff_profile,
+            academic_session_id=enrollment.academic_session_id,
+            class_obj_id=enrollment.class_obj_id,
+            is_active=True,
+            is_class_teacher=True,
+        ).filter(
+            Q(class_arm__isnull=True) | Q(class_arm_id=enrollment.class_arm_id)
+        ).exists()
+

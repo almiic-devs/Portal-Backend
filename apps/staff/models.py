@@ -1,4 +1,5 @@
 from django.db import models, transaction
+from django.db.models import Q
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from apps.core.models import TimeStampedUUIDModel
@@ -240,25 +241,25 @@ class TeacherAssignment(TimeStampedUUIDModel):
                 academic_session=self.academic_session,
                 class_obj=self.class_obj,
                 class_arm=self.class_arm,
-                subject=self.subject,
-                assignment_type=self.assignment_type,
                 is_active=True,
             ).exclude(pk=self.pk)
+
+            if self.assignment_type == self.AssignmentType.CLASS_TEACHER or self.is_class_teacher:
+                # Multiple staff members may share class-teacher responsibility
+                # in the same scope, but one staff member must not receive
+                # duplicate class-teacher records (including legacy flag-based rows).
+                duplicate_assignment = duplicate_assignment.filter(
+                    Q(is_class_teacher=True)
+                    | Q(assignment_type=self.AssignmentType.CLASS_TEACHER)
+                )
+            else:
+                duplicate_assignment = duplicate_assignment.filter(
+                    subject=self.subject,
+                    assignment_type=self.assignment_type,
+                )
+
             if duplicate_assignment.exists():
                 raise ValidationError('This staff member already has an active assignment with the same academic scope.')
-
-            if self.is_class_teacher:
-                existing_class_teacher = TeacherAssignment.objects.filter(
-                    academic_session=self.academic_session,
-                    class_obj=self.class_obj,
-                    class_arm=self.class_arm,
-                    is_class_teacher=True,
-                    is_active=True,
-                ).exclude(pk=self.pk)
-                if existing_class_teacher.exists():
-                    raise ValidationError({
-                        'is_class_teacher': 'An active class teacher is already assigned to this class and arm for the selected session.'
-                    })
 
     def save(self, *args, **kwargs):
         with transaction.atomic():

@@ -39,13 +39,16 @@
   .subjects td { height:5.4mm; padding:.7mm .8mm; color:#302238; border:.2mm solid #cdbb8b; line-height:1.05; text-align:center; overflow-wrap:anywhere; }
   .subjects tbody tr:nth-child(even) td { background:#fff9e8; }
   .subjects th:nth-child(1),.subjects td:nth-child(1) { width:4%; }
-  .subjects th:nth-child(2),.subjects td:nth-child(2) { width:21%; text-align:left; }
-  .subjects th:nth-child(3),.subjects td:nth-child(3) { width:7%; }
-  .subjects th:nth-child(4),.subjects td:nth-child(4) { width:7%; }
-  .subjects th:nth-child(5),.subjects td:nth-child(5) { width:14%; }
-  .subjects th:nth-child(6),.subjects td:nth-child(6) { width:14%; }
-  .subjects th:nth-child(7),.subjects td:nth-child(7) { width:8%; }
-  .subjects th:nth-child(8),.subjects td:nth-child(8) { width:25%; }
+  .subjects th:nth-child(2),.subjects td:nth-child(2) { width:17%; text-align:left; }
+  .subjects th:nth-child(3),.subjects td:nth-child(3) { width:6%; }
+  .subjects th:nth-child(4),.subjects td:nth-child(4) { width:6%; }
+  .subjects th:nth-child(5),.subjects td:nth-child(5) { width:8%; }
+  .subjects th:nth-child(6),.subjects td:nth-child(6) { width:10%; }
+  .subjects th:nth-child(7),.subjects td:nth-child(7) { width:10%; }
+  .subjects th:nth-child(8),.subjects td:nth-child(8) { width:6%; }
+  .subjects th:nth-child(9),.subjects td:nth-child(9) { width:33%; }
+  body.black-white .sheet { filter: grayscale(1); background:#fff; border-color:#111; }
+  body.black-white .sheet:before, body.black-white .sheet:after { background:#111; }
   .subjects td.grade { font-weight:bold; }
   .subjects td.remark { font-weight:bold; }
   .assessment-grid { display:grid; grid-template-columns:1fr 1fr; gap:2mm; margin-top:1.7mm; }
@@ -70,7 +73,7 @@
   @media print { html,body { background:#fff; } .sheet { width:auto; min-height:0; margin:0; border:0; } .sheet:before,.sheet:after { display:none; } }
 </style>
 </head>
-<body>
+<body class="{% if color_mode == 'black_white' %}black-white{% endif %}">
 <main class="sheet"><div class="content">
   <header class="identity">
     <div>{% if report.school_info.logo_url %}<img class="logo" src="{{ report.school_info.logo_url }}" alt="School logo">{% else %}<div class="logo-placeholder">SCHOOL<br>CREST</div>{% endif %}</div>
@@ -100,6 +103,8 @@
       <div class="field-label">Age</div><div class="field-value">{{ report.student_info.age|default:"—" }}</div>
       <div class="field-label">Class Teacher</div><div class="field-value">{{ report.academic_context.class_teacher|default:"—" }}</div>
       <div class="field-label">Date of Birth</div><div class="field-value">{{ report.student_info.date_of_birth|default:"—" }}</div>
+      <div class="field-label">Attendance</div><div class="field-value">{% if report.attendance.is_recorded %}{{ report.attendance.days_present }} / {{ report.attendance.total_school_days }} days present{% else %}Not recorded{% endif %}</div>
+      <div class="field-label">Days Absent</div><div class="field-value">{{ report.attendance.days_absent|default:"—" }}</div>
     </div>
     <div>{% if report.student_info.passport_photo_url %}<img class="passport" src="{{ report.student_info.passport_photo_url }}" alt="Student passport photograph">{% else %}<div class="photo-placeholder">PASSPORT<br>PHOTO</div>{% endif %}</div>
   </section>
@@ -114,16 +119,16 @@
 
   <h2 class="section-title">Academic Results</h2>
   <table class="subjects">
-    <thead><tr><th>No.</th><th>Subject</th><th>C.A</th><th>Exam</th><th>Min Score<br>Obtained</th><th>Max Score<br>Obtained</th><th>Grade</th><th>Remarks</th></tr></thead>
+    <thead><tr><th>No.</th><th>Subject</th><th>C.A</th><th>Exam</th><th>Mark<br>Obtained</th><th>Min Score<br>Obtained</th><th>Max Score<br>Obtained</th><th>Grade</th><th>Remarks</th></tr></thead>
     <tbody>
       {% for subject in report.subjects %}
       <tr>
         <td>{{ forloop.counter }}</td><td>{{ subject.subject_name }}</td><td>{{ subject.ca_score|default:"—" }}</td>
-        <td>{{ subject.exam_score|default:"—" }}</td><td>{{ subject.min_score|default:"—" }}</td>
-        <td>{{ subject.max_score|default:"—" }}</td><td class="grade">{{ subject.grade|default:"—" }}</td>
-        <td class="remark">{{ subject.teacher_remark|default:"—" }}</td>
+        <td>{{ subject.exam_score|default:"—" }}</td><td>{{ subject.total_score|default:"—" }}</td>
+        <td>{{ subject.min_score|default:"—" }}</td><td>{{ subject.max_score|default:"—" }}</td>
+        <td class="grade">{{ subject.grade|default:"—" }}</td><td class="remark">{{ subject.teacher_remark|default:"—" }}</td>
       </tr>
-      {% empty %}<tr><td colspan="8">No subject results are available.</td></tr>{% endfor %}
+      {% empty %}<tr><td colspan="9">No subject results are available.</td></tr>{% endfor %}
     </tbody>
   </table>
 

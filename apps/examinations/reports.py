@@ -11,16 +11,10 @@ from django.db.models import Q
 from apps.academics.models import AcademicTerm, SchoolSettings
 from apps.staff.models import TeacherAssignment
 from .models import GradingScale, StudentResult, StudentScore, StudentTermSummary
+from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 
 
-AFFECTIVE_TRAITS = (
-    "Punctuality", "Neatness", "Honesty", "Cooperation",
-    "Leadership", "Responsibility", "Attentiveness", "Respect",
-)
-PSYCHOMOTOR_TRAITS = (
-    "Handwriting", "Sports", "Creativity", "Drawing",
-    "Practical Skills", "Communication",
-)
+_REPORT_ARG_UNSET = object()
 
 
 def _field_url(field):
@@ -56,51 +50,68 @@ def _next_resumption_date(term):
 
 
 def _class_teacher_name(enrollment):
+    """Return all active class teachers for the student's most-specific scope."""
     base = TeacherAssignment.objects.filter(
         academic_session=enrollment.academic_session,
         class_obj=enrollment.class_obj,
         is_active=True,
-    ).select_related("staff")
-    assignment = None
+    ).filter(
+        Q(is_class_teacher=True)
+        | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
+    )
+
     if enrollment.class_arm_id:
-        assignment = base.filter(
-            class_arm_id=enrollment.class_arm_id,
-        ).filter(
-            # Older assignments may use the explicit flag while newer ones
-            # may identify the role through assignment_type.
-            Q(is_class_teacher=True)
-            | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
-        ).first()
-    if not assignment:
-        assignment = base.filter(class_arm__isnull=True).filter(
-            Q(is_class_teacher=True)
-            | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
-        ).first()
-    if not assignment:
-        return ""
-    staff = assignment.staff
-    return f"{staff.first_name} {staff.middle_name or ''} {staff.last_name}".strip()
+        arm_assignments = base.filter(class_arm_id=enrollment.class_arm_id)
+        if arm_assignments.exists():
+            selected = arm_assignments
+        else:
+            selected = base.filter(class_arm__isnull=True)
+    else:
+        selected = base.filter(class_arm__isnull=True)
+
+    names = []
+    for assignment in selected.select_related("staff").order_by("staff__last_name", "staff__first_name"):
+        staff = assignment.staff
+        full_name = f"{staff.first_name} {staff.middle_name or ''} {staff.last_name}".strip()
+        if full_name and full_name not in names:
+            names.append(full_name)
+    return ", ".join(names)
 
 
-def build_report_card_payload(summary: StudentTermSummary) -> dict:
-    """Build the data contract shared by the report-card HTML and PDF templates."""
-    settings_obj = SchoolSettings.load()
+def build_report_card_payload(
+    summary: StudentTermSummary,
+    *,
+    settings_obj=None,
+    subject_results=None,
+    raw_scores=None,
+    next_resumption_date=_REPORT_ARG_UNSET,
+    class_teacher=_REPORT_ARG_UNSET,
+    grading_scales=None,
+) -> dict:
+    """Build the data contract shared by the report-card HTML and PDF templates.
+
+    Optional preloaded values let bulk report exports reuse shared academic data
+    and prefetched student records instead of issuing queries for every student.
+    """
+    settings_obj = settings_obj or SchoolSettings.load()
     enrollment = summary.student_enrollment
     student = enrollment.student
     term = summary.academic_term
     session = enrollment.academic_session
     report_date = timezone.localdate()
 
-    subject_results = (
-        StudentResult.objects.filter(student_enrollment=enrollment, academic_term=term)
-        .select_related("subject")
-        .order_by("subject__name")
-    )
-    raw_scores = (
-        StudentScore.objects.filter(student_enrollment=enrollment, academic_term=term)
-        .select_related("assessment_component")
-        .order_by("assessment_component__display_order")
-    )
+    if subject_results is None:
+        subject_results = (
+            StudentResult.objects.filter(student_enrollment=enrollment, academic_term=term)
+            .select_related("subject")
+            .order_by("subject__name")
+        )
+    if raw_scores is None:
+        raw_scores = (
+            StudentScore.objects.filter(student_enrollment=enrollment, academic_term=term)
+            .select_related("assessment_component")
+            .order_by("assessment_component__display_order")
+        )
 
     breakdown_map = {}
     for score in raw_scores:
@@ -174,26 +185,53 @@ def build_report_card_payload(summary: StudentTermSummary) -> dict:
     try:
         score_value = Decimal(summary.average_score or "0")
         education_level = enrollment.class_obj.education_level
-        scopes = (
-            {"academic_session": session, "education_level": education_level},
-            {"academic_session": session, "education_level__isnull": True},
-            {"academic_session__isnull": True, "education_level": education_level},
-            {"academic_session__isnull": True, "education_level__isnull": True},
-        )
-        for scope in scopes:
-            overall_scale = GradingScale.objects.filter(
-                is_active=True,
-                min_score__lte=score_value,
-                max_score__gte=score_value,
-                **scope,
-            ).first()
-            if overall_scale:
-                break
+        if grading_scales is None:
+            scopes = (
+                {"academic_session": session, "education_level": education_level},
+                {"academic_session": session, "education_level__isnull": True},
+                {"academic_session__isnull": True, "education_level": education_level},
+                {"academic_session__isnull": True, "education_level__isnull": True},
+            )
+            for scope in scopes:
+                overall_scale = GradingScale.objects.filter(
+                    is_active=True,
+                    min_score__lte=score_value,
+                    max_score__gte=score_value,
+                    **scope,
+                ).first()
+                if overall_scale:
+                    break
+        else:
+            # Preserve the existing session/education-level fallback order and
+            # the GradingScale model's descending min_score ordering.
+            scope_keys = (
+                (session.id, education_level),
+                (session.id, None),
+                (None, education_level),
+                (None, None),
+            )
+            for session_scope, level_scope in scope_keys:
+                overall_scale = next((
+                    scale for scale in grading_scales
+                    if scale.academic_session_id == session_scope
+                    and scale.education_level == level_scope
+                    and scale.min_score <= score_value <= scale.max_score
+                ), None)
+                if overall_scale:
+                    break
     except Exception:
         overall_scale = None
 
-    next_date = _next_resumption_date(term)
-    class_teacher = _class_teacher_name(enrollment)
+    next_date = (
+        _next_resumption_date(term)
+        if next_resumption_date is _REPORT_ARG_UNSET
+        else next_resumption_date
+    )
+    class_teacher_name = (
+        _class_teacher_name(enrollment)
+        if class_teacher is _REPORT_ARG_UNSET
+        else class_teacher
+    )
 
     return {
         "school_info": {
@@ -223,7 +261,7 @@ def build_report_card_payload(summary: StudentTermSummary) -> dict:
             "exam_title": f"{session.name} {term.get_name_display()} EXAMINATION".upper(),
             "class": enrollment.class_obj.name,
             "class_arm": enrollment.class_arm.name if enrollment.class_arm else "",
-            "class_teacher": class_teacher,
+            "class_teacher": class_teacher_name,
             "report_date": report_date.isoformat(),
             "next_term_resumption_date": next_date.isoformat() if next_date else "",
         },
@@ -239,15 +277,26 @@ def build_report_card_payload(summary: StudentTermSummary) -> dict:
             "total_students_in_class": summary.total_students_in_class,
         },
         "attendance": {
-            "total_school_days": None,
-            "days_present": None,
-            "days_absent": None,
+            "is_recorded": (
+                summary.attendance_total_school_days is not None
+                and summary.attendance_days_present is not None
+            ),
+            "total_school_days": summary.attendance_total_school_days,
+            "days_present": summary.attendance_days_present,
+            "days_absent": (
+                summary.attendance_total_school_days - summary.attendance_days_present
+                if summary.attendance_total_school_days is not None
+                and summary.attendance_days_present is not None
+                else None
+            ),
         },
         "affective_assessment": [
-            {"trait": trait, "rating": ""} for trait in AFFECTIVE_TRAITS
+            {"trait": trait, "rating": (summary.affective_assessment or {}).get(trait, "")}
+            for trait in AFFECTIVE_TRAITS
         ],
         "psychomotor_assessment": [
-            {"trait": trait, "rating": ""} for trait in PSYCHOMOTOR_TRAITS
+            {"trait": trait, "rating": (summary.psychomotor_assessment or {}).get(trait, "")}
+            for trait in PSYCHOMOTOR_TRAITS
         ],
         "subjects": subjects_payload,
         "remarks_and_approval": {
@@ -267,13 +316,96 @@ def build_report_card_payload(summary: StudentTermSummary) -> dict:
     }
 
 
+def build_bulk_report_card_payloads(summaries) -> list[dict]:
+    """Build report-card payloads for a class export with bounded query count.
+
+    The caller should provide summaries whose enrollments have prefetched
+    `_bulk_report_subject_results` and `_bulk_report_scores` attributes.
+    Shared settings, grading scales, next-term date and class-teacher assignments
+    are loaded once for the whole export.
+    """
+    summaries = list(summaries)
+    if not summaries:
+        return []
+
+    first_enrollment = summaries[0].student_enrollment
+    academic_session = first_enrollment.academic_session
+    academic_term = summaries[0].academic_term
+    class_obj = first_enrollment.class_obj
+    education_level = class_obj.education_level
+
+    settings_obj = SchoolSettings.load()
+    next_date = _next_resumption_date(academic_term)
+
+    grading_scales = list(
+        GradingScale.objects.filter(is_active=True).filter(
+            Q(academic_session=academic_session, education_level=education_level)
+            | Q(academic_session=academic_session, education_level__isnull=True)
+            | Q(academic_session__isnull=True, education_level=education_level)
+            | Q(academic_session__isnull=True, education_level__isnull=True)
+        ).order_by("-min_score")
+    )
+
+    class_teacher_assignments = list(
+        TeacherAssignment.objects.filter(
+            academic_session=academic_session,
+            class_obj=class_obj,
+            is_active=True,
+        ).filter(
+            Q(is_class_teacher=True)
+            | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
+        ).select_related("staff")
+    )
+    class_level_assignments = [
+        assignment for assignment in class_teacher_assignments
+        if assignment.class_arm_id is None
+    ]
+    arm_assignments = {}
+    for assignment in class_teacher_assignments:
+        if assignment.class_arm_id is not None:
+            arm_assignments.setdefault(assignment.class_arm_id, []).append(assignment)
+
+    payloads = []
+    for summary in summaries:
+        enrollment = summary.student_enrollment
+        selected_assignments = arm_assignments.get(enrollment.class_arm_id) or class_level_assignments
+        teacher_names = []
+        for assignment in sorted(
+            selected_assignments,
+            key=lambda item: (item.staff.last_name.lower(), item.staff.first_name.lower()),
+        ):
+            staff = assignment.staff
+            name = f"{staff.first_name} {staff.middle_name or ''} {staff.last_name}".strip()
+            if name and name not in teacher_names:
+                teacher_names.append(name)
+        teacher_name = ", ".join(teacher_names)
+
+        payloads.append(build_report_card_payload(
+            summary,
+            settings_obj=settings_obj,
+            subject_results=getattr(enrollment, "_bulk_report_subject_results", None),
+            raw_scores=getattr(enrollment, "_bulk_report_scores", None),
+            next_resumption_date=next_date,
+            class_teacher=teacher_name,
+            grading_scales=grading_scales,
+        ))
+
+    return payloads
+
+
 def _report_paragraph(value, style, fallback="—"):
     from reportlab.platypus import Paragraph
     return Paragraph(escape(str(value if value not in (None, "") else fallback)), style)
 
 
-def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
-    """Generate a single-page A4 portrait examination report card."""
+def generate_report_card_pdf_response(
+    report_data: dict, *, target_canvas=None, color_mode: str = "colour"
+) -> HttpResponse | None:
+    """Generate a single-page A4 portrait report card.
+
+    When `target_canvas` is supplied, draw this report card as one page on a
+    shared ReportLab canvas. This is used by the class-wide PDF export.
+    """
     import re
 
     try:
@@ -293,32 +425,52 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     student = report_data["student_info"]
     academic = report_data["academic_context"]
     performance = report_data["performance_summary"]
+    attendance = report_data.get("attendance", {})
     remarks = report_data["remarks_and_approval"]
     paths = report_data.get("_media_paths", {})
     subjects = report_data.get("subjects", [])
 
-    if len(subjects) > 15:
-        raise RuntimeError(
-            "This A4 report-card layout is designed for a maximum of 15 subjects. "
-            "Review the student's registered subjects before generating the report."
-        )
+    is_black_white = str(color_mode or "colour").strip().lower().replace("-", "_") in {
+        "black_white", "bw", "monochrome", "grayscale", "greyscale",
+    }
 
-    # The visual identity deliberately follows the supplied cream, royal-purple
-    # and antique-gold reference while keeping the academic data easy to read.
-    paper = colors.HexColor("#FFF4D8")
-    paper_light = colors.HexColor("#FFFAEA")
-    purple = colors.HexColor("#4B1F63")
-    deep_purple = colors.HexColor("#351447")
-    gold = colors.HexColor("#C6A34A")
-    ink = colors.HexColor("#2C2031")
-    muted = colors.HexColor("#6C5A70")
-    border = colors.HexColor("#CDBB8B")
-    white = colors.HexColor("#FFFDF5")
-    alt_row = colors.HexColor("#FFF8E8")
-    pale_green = colors.HexColor("#DDEED6")
-    pale_blue = colors.HexColor("#E7E0F0")
-    pale_gold = colors.HexColor("#F4E7B9")
-    pale_rose = colors.HexColor("#F2DFDC")
+    # Keep the established cream, royal-purple and antique-gold design by
+    # default. The monochrome variant reuses the same geometry and typography,
+    # changing only the palette (including embedded photographs/signatures).
+    if is_black_white:
+        paper = colors.white
+        paper_light = colors.white
+        purple = colors.HexColor("#111111")
+        deep_purple = colors.HexColor("#292929")
+        gold = colors.HexColor("#111111")
+        ink = colors.HexColor("#111111")
+        muted = colors.HexColor("#3F3F3F")
+        border = colors.HexColor("#777777")
+        white = colors.white
+        alt_row = colors.HexColor("#F0F0F0")
+        pale_green = colors.HexColor("#E6E6E6")
+        pale_blue = colors.HexColor("#EEEEEE")
+        pale_gold = colors.HexColor("#E1E1E1")
+        pale_rose = colors.HexColor("#F5F5F5")
+        header_text = colors.white
+        light_accent = colors.HexColor("#EAEAEA")
+    else:
+        paper = colors.HexColor("#FFF4D8")
+        paper_light = colors.HexColor("#FFFAEA")
+        purple = colors.HexColor("#4B1F63")
+        deep_purple = colors.HexColor("#351447")
+        gold = colors.HexColor("#C6A34A")
+        ink = colors.HexColor("#2C2031")
+        muted = colors.HexColor("#6C5A70")
+        border = colors.HexColor("#CDBB8B")
+        white = colors.HexColor("#FFFDF5")
+        alt_row = colors.HexColor("#FFF8E8")
+        pale_green = colors.HexColor("#DDEED6")
+        pale_blue = colors.HexColor("#E7E0F0")
+        pale_gold = colors.HexColor("#F4E7B9")
+        pale_rose = colors.HexColor("#F2DFDC")
+        header_text = gold
+        light_accent = colors.HexColor("#F1E5C4")
 
     page_width, page_height = A4
     margin = 6 * mm
@@ -335,7 +487,7 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     )
     title_style = ParagraphStyle(
         "MIICExamTitleCream", parent=styles["Title"], fontName="Times-Bold",
-        fontSize=13.5, leading=15, alignment=1, textColor=gold,
+        fontSize=13.5, leading=15, alignment=1, textColor=header_text,
     )
     title_meta_style = ParagraphStyle(
         "MIICExamMetaCream", parent=styles["Normal"], fontName="Helvetica-Bold",
@@ -343,7 +495,7 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     )
     section_style = ParagraphStyle(
         "MIICSectionCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=6.7, leading=7.2, textColor=gold,
+        fontSize=6.7, leading=7.2, textColor=header_text,
     )
     label_style = ParagraphStyle(
         "MIICLabelCream", parent=styles["Normal"], fontName="Helvetica-Bold",
@@ -359,7 +511,7 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     )
     table_header_style = ParagraphStyle(
         "MIICTableHeaderCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=6.1, leading=6.7, alignment=1, textColor=gold,
+        fontSize=6.1, leading=6.7, alignment=1, textColor=header_text,
     )
     summary_label_style = ParagraphStyle(
         "MIICSummaryLabelCream", parent=styles["Normal"], fontName="Helvetica-Bold",
@@ -397,7 +549,20 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     def image_or_placeholder(path, width, height, label, style=tiny_style):
         if path and os.path.isfile(path):
             try:
-                image = RLImage(path, width=width, height=height, kind="proportional")
+                if is_black_white:
+                    try:
+                        from PIL import Image as PILImage
+                        image_buffer = io.BytesIO()
+                        with PILImage.open(path) as source_image:
+                            source_image.convert("L").convert("RGB").save(image_buffer, format="PNG")
+                        image_buffer.seek(0)
+                        image = RLImage(image_buffer, width=width, height=height, kind="proportional")
+                        # Keep the in-memory image alive until ReportLab finishes rendering.
+                        image._report_card_image_buffer = image_buffer
+                    except Exception:
+                        image = RLImage(path, width=width, height=height, kind="proportional")
+                else:
+                    image = RLImage(path, width=width, height=height, kind="proportional")
                 image.hAlign = "CENTER"
                 return image
             except Exception:
@@ -519,16 +684,28 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
          P("AGE", label_style), P(student.get("age"), value_style), ""],
         [P("CLASS TEACHER", label_style), P(academic.get("class_teacher"), value_style),
          P("DATE OF BIRTH", label_style), P(student.get("date_of_birth"), value_style), ""],
+        [
+            P("ATTENDANCE", label_style),
+            P(
+                f'{attendance.get("days_present")} / {attendance.get("total_school_days")} days present'
+                if attendance.get("days_present") is not None and attendance.get("total_school_days") is not None
+                else "Not recorded",
+                value_style,
+            ),
+            P("DAYS ABSENT", label_style),
+            P(attendance.get("days_absent"), value_style),
+            "",
+        ],
     ]
     info_table = Table(
         info_rows,
         colWidths=[20 * mm, 55 * mm, 21 * mm, usable_width - 20 * mm - 55 * mm - 21 * mm - 24 * mm, 24 * mm],
-        rowHeights=[6.1 * mm] * 4,
+        rowHeights=[5.8 * mm] * 4 + [5.2 * mm],
     )
     info_table.setStyle(TableStyle([
-        ("SPAN", (4, 0), (4, 3)),
-        ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F1E5C4")),
-        ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#F1E5C4")),
+        ("SPAN", (4, 0), (4, 4)),
+        ("BACKGROUND", (0, 0), (0, -1), light_accent),
+        ("BACKGROUND", (2, 0), (2, -1), light_accent),
         ("BACKGROUND", (4, 0), (4, -1), paper_light),
         ("BOX", (0, 0), (-1, -1), 0.6, gold),
         ("INNERGRID", (0, 0), (3, -1), 0.35, border),
@@ -575,39 +752,54 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
         ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
     ]))
 
-    # Exactly the eight requested columns. CA is already aggregated in the
-    # payload without project/examination components; Exam is the exam total.
+    # Subject rows are data-driven: every registered/computed subject is shown,
+    # with no fixed 15-row cap or artificial blank rows. For larger subject
+    # loads, row height and typography scale down together to preserve the
+    # established one-page A4 portrait design for normal school subject counts.
     subject_count = len(subjects)
-    row_height = 6.0 * mm if subject_count <= 15 else 5.0 * mm
+    rendered_subject_count = max(1, subject_count)
+    target_subject_body_height_mm = 90.0
+    row_height_mm = min(6.0, max(1.0, target_subject_body_height_mm / rendered_subject_count))
+    row_height = row_height_mm * mm
+    row_height_points = row_height_mm * mm
+    cell_vertical_padding = min(1.1, max(0.08, (row_height_points - 3.0) / 2))
+    dynamic_font_size = min(6.3, max(2.4, row_height_points - (2 * cell_vertical_padding) - 0.9))
+    dynamic_leading = min(7.0, dynamic_font_size * 1.05)
     dynamic_style = ParagraphStyle(
-        "MIICSubjectCellCream", parent=table_style,
-        fontSize=6.3 if subject_count <= 15 else 5.8,
-        leading=7.0 if subject_count <= 15 else 6.3,
+        "MIICSubjectCellDynamic", parent=table_style,
+        fontSize=dynamic_font_size,
+        leading=dynamic_leading,
     )
     headers = [
-        "No.", "Subject", "C.A", "Exam",
+        "No.", "Subject", "C.A", "Exam", "Mark<br/>Obtained",
         "Min Score<br/>Obtained", "Max Score<br/>Obtained", "Grade", "Remarks",
     ]
     subject_rows = [[Paragraph(header, table_header_style) for header in headers]]
     remark_fills = []
-    # Reserve all 15 subject lines on every report. This keeps the lower
-    # sections in a consistent position and avoids a large unused area when a
-    # student offers fewer than 15 subjects.
-    for index in range(15):
-        subject = subjects[index] if index < subject_count else {}
+    subject_rows_source = subjects or [{}]
+    for index, subject in enumerate(subject_rows_source):
         remark = subject.get("teacher_remark") or subject.get("remark") or ""
         subject_rows.append([
-            P(index + 1, dynamic_style),
-            P(subject.get("subject_name"), dynamic_style, fallback=" "),
+            P(index + 1 if subject_count else "—", dynamic_style),
+            P(subject.get("subject_name") if subject_count else "No subject results are available.", dynamic_style, fallback=" "),
             P(subject.get("ca_score"), dynamic_style, fallback=" "),
             P(subject.get("exam_score"), dynamic_style, fallback=" "),
+            P(subject.get("total_score"), dynamic_style, fallback=" "),
             P(subject.get("min_score"), dynamic_style, fallback=" "),
             P(subject.get("max_score"), dynamic_style, fallback=" "),
             P(subject.get("grade"), dynamic_style, fallback=" "),
             P(remark, dynamic_style, fallback=" "),
         ])
         normalized = str(remark).strip().lower()
-        if "excellent" in normalized:
+        if is_black_white:
+            fill = pale_green if "excellent" in normalized else (
+                pale_blue if "very good" in normalized else (
+                    pale_gold if normalized in {"good", "good performance", "fair"}
+                    else pale_rose if "improvement" in normalized or "poor" in normalized
+                    else (paper_light if (index + 1) % 2 else alt_row)
+                )
+            )
+        elif "excellent" in normalized:
             fill = pale_green
         elif "very good" in normalized:
             fill = pale_blue
@@ -619,16 +811,15 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
             fill = paper_light if (index + 1) % 2 else alt_row
         remark_fills.append(fill)
 
-    # Widths are deliberately allocated to the subject and remarks fields.
-    column_widths = [
-        8 * mm, 40 * mm, 13 * mm, 14 * mm,
-        25 * mm, 25 * mm, 14 * mm,
-        usable_width - (8 + 40 + 13 + 14 + 25 + 25 + 14) * mm,
-    ]
+    # The extra Mark Obtained column displays the subject's computed total.
+    # The subject and remarks columns retain most of the available width.
+    fixed_widths_mm = [7, 34, 11, 11, 16, 21, 21, 12]
+    column_widths = [width * mm for width in fixed_widths_mm]
+    column_widths.append(usable_width - sum(column_widths))
     subject_table = Table(
         subject_rows,
         colWidths=column_widths,
-        rowHeights=[9.5 * mm] + [row_height] * 15,
+        rowHeights=[9.5 * mm] + [row_height] * rendered_subject_count,
         repeatRows=1,
         splitByRow=0,
     )
@@ -640,15 +831,15 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
         ("INNERGRID", (0, 0), (-1, -1), 0.35, border),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ("ALIGN", (0, 0), (0, -1), "CENTER"),
-        ("ALIGN", (2, 1), (6, -1), "CENTER"),
-        ("ALIGN", (7, 1), (7, -1), "CENTER"),
+        ("ALIGN", (2, 1), (7, -1), "CENTER"),
+        ("ALIGN", (8, 1), (8, -1), "CENTER"),
         ("LEFTPADDING", (0, 0), (-1, -1), 2.2),
         ("RIGHTPADDING", (0, 0), (-1, -1), 2.2),
-        ("TOPPADDING", (0, 0), (-1, -1), 1.1),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.1),
+        ("TOPPADDING", (0, 0), (-1, -1), cell_vertical_padding),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), cell_vertical_padding),
     ]
     for row_index, fill in enumerate(remark_fills, 1):
-        subject_style_commands.append(("BACKGROUND", (7, row_index), (7, row_index), fill))
+        subject_style_commands.append(("BACKGROUND", (8, row_index), (8, row_index), fill))
     subject_table.setStyle(TableStyle(subject_style_commands))
 
     # Two balanced assessment panels. Psychomotor has six traits; the remaining
@@ -774,7 +965,7 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
         P(academic.get("next_term_resumption_date"), value_style),
     ]], colWidths=[40 * mm, usable_width - 40 * mm])
     resumption.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (0, 0), colors.HexColor("#F1E5C4")),
+        ("BACKGROUND", (0, 0), (0, 0), light_accent),
         ("BACKGROUND", (1, 0), (1, 0), paper_light),
         ("BOX", (0, 0), (-1, -1), 0.5, gold),
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
@@ -809,6 +1000,24 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
         r"[^A-Za-z0-9_-]", "_",
         str(exam_title).replace(" ", "_")[:70],
     )
+    if target_canvas is not None:
+        try:
+            available_height = page_height - (2 * (margin + 1 * mm))
+            _, content_height = frame_table.wrapOn(
+                target_canvas, usable_width, available_height
+            )
+            if content_height > available_height:
+                raise ValueError("The report-card content exceeds the available A4 page height.")
+            draw_page(target_canvas, None)
+            frame_table.drawOn(target_canvas, margin, margin + 1 * mm)
+            target_canvas.showPage()
+            return None
+        except Exception as exc:
+            raise RuntimeError(
+                "The examination report card could not fit on one A4 portrait page. "
+                "All subjects are included; shorten unusually long remarks or subject names and try again."
+            ) from exc
+
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
         buffer,
@@ -825,10 +1034,51 @@ def generate_report_card_pdf_response(report_data: dict) -> HttpResponse:
     except Exception as exc:
         raise RuntimeError(
             "The examination report card could not fit on one A4 portrait page. "
-            "The layout supports up to 15 subjects; shorten unusually long teacher remarks."
+            "All subjects are included; shorten unusually long remarks or subject names and try again."
         ) from exc
 
     response = HttpResponse(buffer.getvalue(), content_type="application/pdf")
     response["Content-Disposition"] = f'attachment; filename="{admission_no}_{exam_label}_report_card.pdf"'
+    response["X-Report-Card-Color-Mode"] = "black_white" if is_black_white else "colour"
+    return response
+
+
+def generate_bulk_report_cards_pdf_response(report_data_list, *, color_mode: str = "colour") -> HttpResponse:
+    """Generate one PDF containing one A4 report-card page per student."""
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.pdfgen import canvas as pdf_canvas
+    except ImportError as exc:
+        raise RuntimeError(
+            "ReportLab is required for report-card PDF generation. Install backend requirements."
+        ) from exc
+
+    report_data_list = list(report_data_list)
+    if not report_data_list:
+        raise ValueError("There are no report cards to export.")
+
+    buffer = io.BytesIO()
+    shared_canvas = pdf_canvas.Canvas(buffer, pagesize=A4, pageCompression=1)
+    shared_canvas.setTitle("Under-review examination report cards")
+    shared_canvas.setAuthor(
+        report_data_list[0].get("school_info", {}).get("school_name") or "School"
+    )
+
+    for report_data in report_data_list:
+        generate_report_card_pdf_response(
+            report_data, target_canvas=shared_canvas, color_mode=color_mode
+        )
+
+    shared_canvas.save()
+    response = HttpResponse(buffer.getvalue(), content_type="application/pdf")
+    response["Content-Disposition"] = (
+        'attachment; filename="MIIC_Under_Review_Report_Cards.pdf"'
+    )
+    response["X-Report-Card-Count"] = str(len(report_data_list))
+    response["X-Report-Card-Color-Mode"] = (
+        "black_white" if str(color_mode).strip().lower().replace("-", "_") in {
+            "black_white", "bw", "monochrome", "grayscale", "greyscale",
+        } else "colour"
+    )
     return response
 

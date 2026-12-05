@@ -3,6 +3,7 @@ from .models import (
     Examination,
     AssessmentComponent,
     GradingScale,
+    PassMarkConfiguration,
     StudentScore,
     StudentResult,
     StudentTermSummary,
@@ -41,6 +42,15 @@ class GradingScaleFilter(django_filters.FilterSet):
     class Meta:
         model = GradingScale
         fields = ['academic_session', 'education_level', 'is_active']
+
+
+class PassMarkConfigurationFilter(django_filters.FilterSet):
+    academic_session = django_filters.UUIDFilter()
+    education_level = django_filters.CharFilter(lookup_expr='iexact')
+
+    class Meta:
+        model = PassMarkConfiguration
+        fields = ['academic_session', 'education_level']
 
 
 class StudentScoreFilter(django_filters.FilterSet):

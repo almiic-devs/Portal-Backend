@@ -4,17 +4,22 @@ from .views import (
     ExaminationViewSet,
     AssessmentComponentViewSet,
     GradingScaleViewSet,
+    PassMarkConfigurationViewSet,
     StudentScoreViewSet,
+    ScoreCorrectionRequestViewSet,
     StudentResultViewSet,
     StudentTermSummaryViewSet,
     ResultWorkflowAuditViewSet,
 )
+from .monitoring_views import ScoreSubmissionMonitorView
 
 router = DefaultRouter()
 router.register(r'exams', ExaminationViewSet, basename='examination')
 router.register(r'components', AssessmentComponentViewSet, basename='assessment-component')
 router.register(r'grading-scales', GradingScaleViewSet, basename='grading-scale')
+router.register(r'pass-marks', PassMarkConfigurationViewSet, basename='pass-mark-configuration')
 router.register(r'scores', StudentScoreViewSet, basename='student-score')
+router.register(r'score-corrections', ScoreCorrectionRequestViewSet, basename='score-correction-request')
 router.register(r'subject-results', StudentResultViewSet, basename='student-result')
 router.register(r'term-summaries', StudentTermSummaryViewSet, basename='term-summary')
 router.register(r'audits', ResultWorkflowAuditViewSet, basename='result-audit')
@@ -22,5 +27,6 @@ router.register(r'audits', ResultWorkflowAuditViewSet, basename='result-audit')
 app_name = 'examinations'
 
 urlpatterns = [
+    path('scores/submission-monitor/', ScoreSubmissionMonitorView.as_view(), name='score-submission-monitor'),
     path('', include(router.urls)),
 ]

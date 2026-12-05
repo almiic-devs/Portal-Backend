@@ -1,14 +1,18 @@
 # apps/examinations/views.py
-from rest_framework import viewsets, permissions, status
+from rest_framework import viewsets, permissions, status, mixins
 from rest_framework.exceptions import ValidationError
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
+from django.db import transaction
 from django.db.models import Q, Prefetch
 from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.shortcuts import get_object_or_404
+from django.utils.text import slugify
+from uuid import UUID
 from drf_spectacular.utils import (
     extend_schema,
     extend_schema_view,
@@ -18,6 +22,8 @@ from drf_spectacular.utils import (
 from drf_spectacular.types import OpenApiTypes
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
+from apps.audit.models import AuditAction, AuditCategory
+from apps.audit.services import log_audit_event
 from apps.accounts.role_utils import has_role, has_any_role
 from apps.academics.models import AcademicTerm, Class, ClassArm, Subject
 from apps.students.models import StudentGuardian, StudentEnrollment
@@ -26,16 +32,19 @@ from .models import (
     Examination,
     AssessmentComponent,
     GradingScale,
+    PassMarkConfiguration,
     StudentScore,
     StudentResult,
     StudentTermSummary,
     ResultWorkflowAudit,
+    ScoreCorrectionRequest,
     ResultWorkflowStatus,
 )
 from .serializers import (
     ExaminationSerializer,
     AssessmentComponentSerializer,
     GradingScaleSerializer,
+    PassMarkConfigurationSerializer,
     StudentScoreSerializer,
     BulkScoreEntrySerializer,
     SubjectScoreSubmitSerializer,
@@ -44,7 +53,11 @@ from .serializers import (
     StudentResultSerializer,
     StudentTermSummarySerializer,
     ResultWorkflowAuditSerializer,
+    ScoreCorrectionRequestCreateSerializer,
+    ScoreCorrectionRequestSerializer,
+    ScoreCorrectionReviewSerializer,
     ScoreSheetQuerySerializer,
+    ReportCardAssessmentUpdateSerializer,
 )
 from .schemas import (
     BulkScoreEntryResponseSerializer,
@@ -57,6 +70,7 @@ from .filters import (
     ExaminationFilter,
     AssessmentComponentFilter,
     GradingScaleFilter,
+    PassMarkConfigurationFilter,
     StudentScoreFilter,
     StudentResultFilter,
     StudentTermSummaryFilter,
@@ -65,6 +79,8 @@ from .permissions import (
     IsExamAdminOrReadOnly,
     IsTeacherOrExamAdmin,
     CanAccessResultRecord,
+    CanManageClassTeacherReportCard,
+    IsTeachingStaff,
 )
 from .services import (
     record_bulk_student_scores,
@@ -74,8 +90,54 @@ from .services import (
     verify_teacher_subject_authority,
     get_applicable_components,
     invalidate_results_after_score_change,
+    save_pass_mark_configuration,
+    delete_pass_mark_configuration,
+    request_score_correction,
+    approve_score_correction_request,
+    reject_score_correction_request,
 )
-from .reports import build_report_card_payload, generate_report_card_pdf_response
+from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
+from .reports import (
+    build_report_card_payload,
+    build_bulk_report_card_payloads,
+    generate_report_card_pdf_response,
+    generate_bulk_report_cards_pdf_response,
+)
+
+
+class ExaminationPageNumberPagination(PageNumberPagination):
+    """Allow the examination workflow pages to request useful page sizes."""
+    page_size = 20
+    page_size_query_param = "page_size"
+    max_page_size = 200
+
+
+
+class ResultWorkflowAuditPagination(PageNumberPagination):
+    """The result workflow audit trail is intentionally fixed at 15 rows/page."""
+    page_size = 15
+    page_size_query_param = None
+
+def _validated_uuid_query_param(request, name, *, required=True):
+    value = request.query_params.get(name)
+    if not value and not required:
+        return None
+    try:
+        return UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        raise ValidationError({name: "A valid UUID is required."})
+
+
+def _report_card_color_mode(request):
+    """Validate the requested report-card output palette."""
+    value = str(request.query_params.get("color_mode", "colour") or "colour").strip().lower().replace("-", "_")
+    if value in {"colour", "color"}:
+        return "colour"
+    if value in {"black_white", "bw", "monochrome", "grayscale", "greyscale"}:
+        return "black_white"
+    raise ValidationError({
+        "color_mode": "Choose either 'colour' or 'black_white'."
+    })
 
 
 @extend_schema_view(
@@ -189,6 +251,54 @@ class GradingScaleViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     search_fields = ['grade_letter', 'remark']
     ordering_fields = ['min_score', 'grade_point']
+
+
+@extend_schema_view(
+    list=extend_schema(
+        tags=['Examinations - Configuration'],
+        summary='List pass-mark configurations',
+        description='Retrieve the pass mark configured for each academic-session and education-level pair.',
+    ),
+    retrieve=extend_schema(
+        tags=['Examinations - Configuration'],
+        summary='Get pass-mark configuration details',
+    ),
+    create=extend_schema(
+        tags=['Examinations - Configuration'],
+        summary='Create a pass-mark configuration (Admin only)',
+    ),
+    update=extend_schema(
+        tags=['Examinations - Configuration'],
+        summary='Update a pass-mark configuration (Admin only)',
+    ),
+    partial_update=extend_schema(
+        tags=['Examinations - Configuration'],
+        summary='Partially update a pass-mark configuration (Admin only)',
+    ),
+    destroy=extend_schema(
+        tags=['Examinations - Configuration'],
+        summary='Delete a pass-mark configuration (Admin only)',
+    ),
+)
+class PassMarkConfigurationViewSet(viewsets.ModelViewSet):
+    queryset = PassMarkConfiguration.objects.select_related('academic_session').all()
+    serializer_class = PassMarkConfigurationSerializer
+    permission_classes = [permissions.IsAuthenticated, IsExamAdminOrReadOnly]
+    filterset_class = PassMarkConfigurationFilter
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    search_fields = ['education_level', 'academic_session__name']
+    ordering_fields = ['pass_mark', 'education_level']
+
+    def perform_create(self, serializer):
+        save_pass_mark_configuration(serializer, self.request.user)
+
+    def perform_update(self, serializer):
+        save_pass_mark_configuration(
+            serializer, self.request.user, instance=serializer.instance
+        )
+
+    def perform_destroy(self, instance):
+        delete_pass_mark_configuration(instance, self.request.user)
 
 
 @extend_schema_view(
@@ -320,11 +430,21 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             )
         existing_scores = existing_scores_qs.only(
             'id', 'student_enrollment_id', 'score', 'is_absent',
-            'is_exempted', 'remarks', 'status', 'submitted_at',
+            'is_exempted', 'remarks', 'status', 'submitted_at', 'max_score_snapshot',
         )
         score_by_enrollment = {
             score.student_enrollment_id: score for score in existing_scores
         }
+        score_ids = [score.id for score in score_by_enrollment.values()]
+        latest_correction_by_score = {}
+        if score_ids:
+            correction_rows = ScoreCorrectionRequest.objects.filter(
+                student_score_id__in=score_ids,
+            ).only(
+                'id', 'student_score_id', 'status', 'review_reason', 'created_at',
+            ).order_by('student_score_id', '-created_at')
+            for correction in correction_rows:
+                latest_correction_by_score.setdefault(correction.student_score_id, correction)
 
         rows = []
         for enrollment in enrollment_rows:
@@ -346,6 +466,13 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
                 "remarks": score.remarks or "" if score else "",
                 "status": score.status if score else None,
                 "submitted_at": score.submitted_at.isoformat() if score and score.submitted_at else None,
+                "max_score_snapshot": str(score.max_score_snapshot) if score else None,
+                "latest_correction_id": str(latest_correction_by_score[score.id].id)
+                    if score and score.id in latest_correction_by_score else None,
+                "latest_correction_status": latest_correction_by_score[score.id].status
+                    if score and score.id in latest_correction_by_score else None,
+                "latest_correction_review_reason": latest_correction_by_score[score.id].review_reason
+                    if score and score.id in latest_correction_by_score else None,
             })
 
         return Response({
@@ -539,6 +666,102 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
         }, status=status.HTTP_200_OK)
 
 
+class ScoreCorrectionRequestViewSet(
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
+    """Teacher-created correction requests with administrator-only decisions."""
+    serializer_class = ScoreCorrectionRequestSerializer
+    pagination_class = ExaminationPageNumberPagination
+
+    def get_permissions(self):
+        if self.action == 'create':
+            return [permissions.IsAuthenticated(), IsTeachingStaff()]
+        return [permissions.IsAuthenticated(), IsAdminOrSuperAdmin()]
+
+    def get_queryset(self):
+        queryset = ScoreCorrectionRequest.objects.select_related(
+            'student_score__student_enrollment__academic_session',
+            'student_score__student_enrollment__class_obj',
+            'student_score__student_enrollment__class_arm',
+            'student_score__student_enrollment__student__user',
+            'student_score__subject',
+            'student_score__assessment_component',
+            'requested_by',
+            'reviewed_by',
+        ).all()
+        params = self.request.query_params
+        status_filter = params.get('status')
+        if status_filter and status_filter.upper() != 'ALL':
+            queryset = queryset.filter(status=status_filter.upper())
+        if params.get('academic_term'):
+            queryset = queryset.filter(student_score__academic_term_id=params['academic_term'])
+        if params.get('class_obj'):
+            queryset = queryset.filter(student_score__student_enrollment__class_obj_id=params['class_obj'])
+        if params.get('class_arm'):
+            queryset = queryset.filter(student_score__student_enrollment__class_arm_id=params['class_arm'])
+        return queryset.order_by('-created_at')
+
+    def get_serializer_class(self):
+        if self.action == 'create':
+            return ScoreCorrectionRequestCreateSerializer
+        if self.action in {'approve', 'reject'}:
+            return ScoreCorrectionReviewSerializer
+        return ScoreCorrectionRequestSerializer
+
+    def create(self, request, *args, **kwargs):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        correction = request_score_correction(
+            student_score_id=data['student_score'],
+            proposed_score=data.get('proposed_score'),
+            proposed_is_absent=data.get('proposed_is_absent', False),
+            proposed_is_exempted=data.get('proposed_is_exempted', False),
+            reason=data['reason'],
+            user=request.user,
+        )
+        output = ScoreCorrectionRequestSerializer(correction, context=self.get_serializer_context())
+        return Response({
+            'success': True,
+            'message': 'Score correction request submitted for administrator review.',
+            'data': output.data,
+        }, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='approve')
+    def approve(self, request, pk=None):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        correction = approve_score_correction_request(
+            correction_id=pk,
+            user=request.user,
+            review_reason=serializer.validated_data.get('review_reason', ''),
+        )
+        output = ScoreCorrectionRequestSerializer(correction, context=self.get_serializer_context())
+        return Response({
+            'success': True,
+            'message': 'Correction approved and applied. Affected computed results were invalidated where applicable.',
+            'data': output.data,
+        }, status=status.HTTP_200_OK)
+
+    @action(detail=True, methods=['post'], url_path='reject')
+    def reject(self, request, pk=None):
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        correction = reject_score_correction_request(
+            correction_id=pk,
+            user=request.user,
+            review_reason=serializer.validated_data.get('review_reason', ''),
+        )
+        output = ScoreCorrectionRequestSerializer(correction, context=self.get_serializer_context())
+        return Response({
+            'success': True,
+            'message': 'Score correction request rejected. The submitted score remains unchanged.',
+            'data': output.data,
+        }, status=status.HTTP_200_OK)
+
+
 @extend_schema_view(
     list=extend_schema(
         tags=['Examinations - Results & Report Cards'],
@@ -666,6 +889,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
         'student_enrollment__student__user__login_id',
     ]
     ordering_fields = ['average_score', 'class_position', 'arm_position']
+    pagination_class = ExaminationPageNumberPagination
 
     def get_queryset(self):
         user = self.request.user
@@ -705,6 +929,118 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             )
 
         return qs.none()
+
+    @extend_schema(
+        tags=['Examinations - Results & Report Cards'],
+        summary='Update supplementary report-card details (assigned class teacher or admin)',
+        description=(
+            'Updates term attendance totals, class-teacher remarks and affective/psychomotor ratings for one student report card. '
+            'This does not alter computed marks. Approved, published or locked results must be reopened before editing.'
+        ),
+        request=ReportCardAssessmentUpdateSerializer,
+        responses={200: OpenApiResponse(description='Report-card supplementary details saved.')},
+    )
+    @action(
+        detail=True,
+        methods=['patch'],
+        url_path='report-card-assessment',
+        permission_classes=[permissions.IsAuthenticated, CanManageClassTeacherReportCard],
+    )
+    def report_card_assessment(self, request, pk=None):
+        # get_object applies the existing queryset scoping and object permission.
+        current = self.get_object()
+        with transaction.atomic():
+            # Lock only the summary row. Avoid select_related joins here because
+            # student/class-arm relations may be nullable and PostgreSQL cannot
+            # lock the nullable side of an outer join.
+            summary = StudentTermSummary.objects.select_for_update().get(pk=current.pk)
+            if summary.status in (
+                ResultWorkflowStatus.APPROVED,
+                ResultWorkflowStatus.PUBLISHED,
+                ResultWorkflowStatus.LOCKED,
+            ):
+                raise ValidationError({
+                    'detail': 'Reopen this class result for review before editing report-card details.'
+                })
+
+            serializer = ReportCardAssessmentUpdateSerializer(
+                data=request.data,
+                context={'summary': summary},
+            )
+            serializer.is_valid(raise_exception=True)
+            changes = serializer.validated_data
+            if not changes:
+                raise ValidationError({'detail': 'Provide at least one report-card field to update.'})
+
+            previous_values = {
+                field: getattr(summary, field)
+                for field in changes
+            }
+            for field, value in changes.items():
+                setattr(summary, field, value)
+            summary.save(update_fields=[*changes.keys(), 'updated_at'])
+            new_values = {
+                field: getattr(summary, field)
+                for field in changes
+            }
+
+            student = current.student_enrollment.student
+            student_name = f'{student.last_name}, {student.first_name} {student.middle_name or ""}'.strip()
+            log_audit_event(
+                action=AuditAction.UPDATE,
+                category=AuditCategory.EXAMINATIONS,
+                description=f'Updated supplementary report-card details for {student_name}.',
+                actor=request.user,
+                affected_object=summary,
+                previous_values=previous_values,
+                new_values=new_values,
+                metadata={
+                    'academic_term_id': str(summary.academic_term_id),
+                    'academic_session_id': str(current.student_enrollment.academic_session_id),
+                    'class_id': str(current.student_enrollment.class_obj_id),
+                    'class_arm_id': str(current.student_enrollment.class_arm_id) if current.student_enrollment.class_arm_id else None,
+                    'updated_fields': list(changes.keys()),
+                },
+            )
+
+        affective = summary.affective_assessment or {}
+        psychomotor = summary.psychomotor_assessment or {}
+        attendance = {
+            'is_recorded': (
+                summary.attendance_total_school_days is not None
+                and summary.attendance_days_present is not None
+            ),
+            'total_school_days': summary.attendance_total_school_days,
+            'days_present': summary.attendance_days_present,
+            'days_absent': (
+                summary.attendance_total_school_days - summary.attendance_days_present
+                if summary.attendance_total_school_days is not None
+                and summary.attendance_days_present is not None
+                else None
+            ),
+        }
+        details_complete = (
+            attendance['total_school_days'] is not None
+            and attendance['days_present'] is not None
+            and all(str(affective.get(trait, '')).strip() for trait in AFFECTIVE_TRAITS)
+            and all(str(psychomotor.get(trait, '')).strip() for trait in PSYCHOMOTOR_TRAITS)
+        )
+        return Response({
+            'success': True,
+            'message': 'Report-card supplementary details saved successfully.',
+            'data': {
+                'attendance': attendance,
+                'affective_assessment': [
+                    {'trait': trait, 'rating': affective.get(trait, '')}
+                    for trait in AFFECTIVE_TRAITS
+                ],
+                'psychomotor_assessment': [
+                    {'trait': trait, 'rating': psychomotor.get(trait, '')}
+                    for trait in PSYCHOMOTOR_TRAITS
+                ],
+                'report_card_details_complete': details_complete,
+            },
+        }, status=status.HTTP_200_OK)
 
     @extend_schema(
         tags=['Examinations - Computation & Workflow'],
@@ -776,6 +1112,128 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
 
     @extend_schema(
         tags=['Examinations - Results & Report Cards'],
+        summary='Download all report cards currently under review for a class',
+        description=(
+            'Creates one combined PDF containing every student term report card whose workflow status is UNDER_REVIEW '
+            'for the selected academic term and class. If class_arm is omitted, all arms are included. Each student '
+            'report card is rendered on its own A4 portrait page. This is an administrator-only export.'
+        ),
+        parameters=[
+            OpenApiParameter(
+                name='academic_term', type=OpenApiTypes.UUID,
+                location=OpenApiParameter.QUERY, required=True,
+            ),
+            OpenApiParameter(
+                name='class_obj', type=OpenApiTypes.UUID,
+                location=OpenApiParameter.QUERY, required=True,
+            ),
+            OpenApiParameter(
+                name='class_arm', type=OpenApiTypes.UUID,
+                location=OpenApiParameter.QUERY, required=False,
+                description='Optional class arm. Omit to export all arms in the selected class.',
+            ),
+            OpenApiParameter(
+                name='color_mode', type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY, required=False,
+                enum=['colour', 'black_white'],
+                description='PDF palette. Defaults to colour; use black_white for monochrome printing.',
+            ),
+        ],
+        responses={
+            200: OpenApiResponse(description='Combined PDF with one report card per page.'),
+            400: OpenApiResponse(description='Invalid filters or no results currently under review.'),
+            403: OpenApiResponse(description='Only administrators can download bulk report cards.'),
+        },
+    )
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='download-under-review',
+        permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
+    )
+    def download_under_review(self, request):
+        color_mode = _report_card_color_mode(request)
+        academic_term_id = _validated_uuid_query_param(request, 'academic_term')
+        class_id = _validated_uuid_query_param(request, 'class_obj')
+        class_arm_id = _validated_uuid_query_param(request, 'class_arm', required=False)
+
+        academic_term = get_object_or_404(
+            AcademicTerm.objects.select_related('session'), pk=academic_term_id
+        )
+        class_obj = get_object_or_404(Class, pk=class_id)
+        class_arm = get_object_or_404(ClassArm, pk=class_arm_id) if class_arm_id else None
+
+        if class_arm and class_arm.class_obj_id != class_obj.id:
+            raise ValidationError({
+                'class_arm': 'The selected class arm does not belong to the selected class.'
+            })
+
+        summaries_qs = StudentTermSummary.objects.filter(
+            academic_term=academic_term,
+            student_enrollment__academic_session_id=academic_term.session_id,
+            student_enrollment__class_obj=class_obj,
+            status=ResultWorkflowStatus.UNDER_REVIEW,
+        ).select_related(
+            'student_enrollment__student__user',
+            'student_enrollment__academic_session',
+            'student_enrollment__class_obj',
+            'student_enrollment__class_arm',
+            'academic_term',
+        ).prefetch_related(
+            Prefetch(
+                'student_enrollment__subject_results',
+                queryset=StudentResult.objects.filter(
+                    academic_term=academic_term
+                ).select_related('subject').order_by('subject__name'),
+                to_attr='_bulk_report_subject_results',
+            ),
+            Prefetch(
+                'student_enrollment__assessment_scores',
+                queryset=StudentScore.objects.filter(
+                    academic_term=academic_term
+                ).select_related('assessment_component').order_by(
+                    'assessment_component__display_order'
+                ),
+                to_attr='_bulk_report_scores',
+            ),
+        ).order_by(
+            'student_enrollment__student__last_name',
+            'student_enrollment__student__first_name',
+            'student_enrollment__student__user__login_id',
+        )
+
+        if class_arm:
+            summaries_qs = summaries_qs.filter(
+                student_enrollment__class_arm=class_arm
+            )
+
+        summaries = list(summaries_qs)
+        if not summaries:
+            raise ValidationError({
+                'detail': 'There are no student results currently under review for the selected class, term and arm.'
+            })
+
+        report_payloads = build_bulk_report_card_payloads(summaries)
+        try:
+            response = generate_bulk_report_cards_pdf_response(report_payloads, color_mode=color_mode)
+        except RuntimeError as exc:
+            raise ValidationError({'detail': str(exc)}) from exc
+
+        arm_label = class_arm.name if class_arm else 'all-arms'
+        filename = '_'.join(filter(None, (
+            'miic',
+            slugify(class_obj.name),
+            slugify(arm_label),
+            slugify(academic_term.session.name),
+            slugify(academic_term.get_name_display()),
+            'under-review-report-cards',
+        ))) + '.pdf'
+        response['Content-Disposition'] = f'attachment; filename="{filename}"'
+        response['X-Report-Card-Count'] = str(len(summaries))
+        return response
+
+    @extend_schema(
+        tags=['Examinations - Results & Report Cards'],
         summary='Retrieve or download student term report card (JSON or PDF)',
         description=(
             'Returns the complete student report card payload (including admission number via User.login_id, '
@@ -789,6 +1247,14 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                 required=False,
                 enum=['pdf'],
                 description='Set to `pdf` to download the report card as a printable PDF document.',
+            ),
+            OpenApiParameter(
+                name='color_mode',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                enum=['colour', 'black_white'],
+                description='PDF palette. Defaults to colour; use black_white for monochrome printing.',
             ),
         ],
         responses={
@@ -815,12 +1281,16 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                 payload[section][field] = request.build_absolute_uri(value)
 
         export_format = request.query_params.get('export')
+        if export_format in {'pdf', 'html'}:
+            color_mode = _report_card_color_mode(request)
+        else:
+            color_mode = 'colour'
         if export_format == 'pdf':
-            return generate_report_card_pdf_response(payload)
+            return generate_report_card_pdf_response(payload, color_mode=color_mode)
         if export_format == 'html':
             html = render_to_string(
                 'examinations/report_card.html',
-                {'report': payload},
+                {'report': payload, 'color_mode': color_mode},
                 request=request,
             )
             return HttpResponse(html, content_type='text/html; charset=utf-8')
@@ -853,3 +1323,4 @@ class ResultWorkflowAuditViewSet(viewsets.ReadOnlyModelViewSet):
     filter_backends = [DjangoFilterBackend, OrderingFilter]
     filterset_fields = ['academic_session', 'academic_term', 'class_obj', 'class_arm', 'subject', 'new_status']
     ordering_fields = ['created_at']
+    pagination_class = ResultWorkflowAuditPagination

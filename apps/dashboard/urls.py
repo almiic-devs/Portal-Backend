@@ -8,8 +8,9 @@ from .views import (
     AcademicOverviewAPIView,
     EnrollmentAnalyticsAPIView,
     StaffAnalyticsAPIView,
-    ResultAnalyticsAPIView,
 )
+
+from .result_analytics_views import ResultAnalyticsAPIView, ResultAnalyticsReportAPIView
 
 app_name = 'dashboard'
 
@@ -27,4 +28,5 @@ urlpatterns = [
     path('analytics/enrollments/', EnrollmentAnalyticsAPIView.as_view(), name='dashboard-analytics-enrollments'),
     path('analytics/staff/', StaffAnalyticsAPIView.as_view(), name='dashboard-analytics-staff'),
     path('analytics/results/', ResultAnalyticsAPIView.as_view(), name='dashboard-analytics-results'),
+    path('analytics/results/report/', ResultAnalyticsReportAPIView.as_view(), name='dashboard-analytics-results-report'),
 ]
