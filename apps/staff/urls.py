@@ -22,5 +22,12 @@ router.register(r'', StaffViewSet, basename='staff')
 app_name = 'staff'
 
 urlpatterns = [
+    # Explicit class-teacher route. Keep this before the router include so the
+    # static path is resolved before any generic assignment detail route.
+    path(
+        'assignments/class-teachers/',
+        TeacherAssignmentViewSet.as_view({'get': 'class_teachers'}),
+        name='class-teacher-assignments',
+    ),
     path('', include(router.urls)),
 ]
