@@ -2,6 +2,7 @@ from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.exceptions import MethodNotAllowed, ValidationError
+from .pagination import TeacherAssignmentPagination
 from drf_spectacular.utils import OpenApiResponse, extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -342,6 +343,34 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     search_fields = ['staff__first_name', 'staff__last_name', 'class_obj__name', 'subject__name']
     ordering_fields = ['academic_session', 'class_obj__display_order']
+
+    @action(detail=False, methods=['get'], url_path='search')
+    def search_assignments(self, request):
+        """Compact, explicitly requested assignment search with a hard 20-row cap.
+
+        This dedicated action keeps the legacy list endpoint and its pagination
+        behaviour intact for class-teacher and other existing consumers.
+        """
+        search_term = (request.query_params.get('search') or '').strip()
+        staff_login_id = (request.query_params.get('staff_login_id') or '').strip()
+        if not search_term and not staff_login_id:
+            raise ValidationError({
+                'search': 'Enter a staff name, class, subject or staff login ID before searching.'
+            })
+
+        queryset = self.filter_queryset(self.get_queryset()).select_related('staff__user')
+        if not request.query_params.get('ordering'):
+            queryset = queryset.order_by(
+                'academic_session__start_date', 'class_obj__display_order',
+                'class_arm__name', 'staff__last_name', 'pk',
+            )
+
+        paginator = TeacherAssignmentPagination()
+        page = paginator.paginate_queryset(queryset, request, view=self)
+        serializer = TeacherAssignmentListSerializer(
+            page, many=True, context=self.get_serializer_context()
+        )
+        return paginator.get_paginated_response(serializer.data)
 
     @action(
         detail=False,

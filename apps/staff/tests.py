@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.test import SimpleTestCase, TestCase
-from rest_framework.test import APIClient, APIRequestFactory
+from rest_framework.test import APIClient, APIRequestFactory, force_authenticate
 from PIL import Image
 
 from apps.accounts.models import Role, User
@@ -106,6 +106,80 @@ class TeacherAssignmentValidationTests(TestCase):
         }
         payload.update(overrides)
         return payload
+
+    def test_class_teacher_endpoint_returns_only_scoped_active_class_teachers(self):
+        admin = User.objects.create_user(
+            login_id='ADMIN-CLASS-TEACHER-001',
+            email='admin-class-teacher@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.ADMIN,
+            defaults={'description': 'Administrator'},
+        )
+        admin.roles.add(admin_role)
+
+        class_teacher = TeacherAssignment.objects.create(
+            staff=self.staff,
+            academic_session=self.session,
+            class_obj=self.class_one,
+            class_arm=None,
+            subject=None,
+            assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER,
+            is_class_teacher=True,
+            is_active=True,
+        )
+        # A normal subject-teacher row for the same class must not leak into
+        # the compact class-teacher response.
+        TeacherAssignment.objects.create(
+            staff=self.staff,
+            academic_session=self.session,
+            class_obj=self.class_one,
+            subject=self.subject,
+            assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+            is_class_teacher=False,
+            is_active=True,
+        )
+        TeacherAssignment.objects.create(
+            staff=self.staff,
+            academic_session=self.session,
+            class_obj=self.class_two,
+            class_arm=self.arm_two,
+            subject=None,
+            assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER,
+            is_class_teacher=True,
+            is_active=True,
+        )
+
+        request = APIRequestFactory().get(
+            '/api/v1/staff/assignments/class-teachers/',
+            {'class_obj': str(self.class_one.id), 'academic_session': str(self.session.id)},
+        )
+        force_authenticate(request, user=admin)
+        response = TeacherAssignmentViewSet.as_view({'get': 'class_teachers'})(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data), 1)
+        self.assertEqual(response.data[0]['id'], str(class_teacher.id))
+        self.assertEqual(response.data[0]['staff_login_id'], self.user.login_id)
+
+    def test_class_teacher_endpoint_requires_class_and_session(self):
+        admin = User.objects.create_user(
+            login_id='ADMIN-CLASS-TEACHER-002',
+            email='admin-class-teacher-2@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.ADMIN,
+            defaults={'description': 'Administrator'},
+        )
+        admin.roles.add(admin_role)
+
+        request = APIRequestFactory().get('/api/v1/staff/assignments/class-teachers/')
+        force_authenticate(request, user=admin)
+        response = TeacherAssignmentViewSet.as_view({'get': 'class_teachers'})(request)
+
+        self.assertEqual(response.status_code, 400)
 
     def test_assignment_rejects_class_arm_from_another_class(self):
         serializer = TeacherAssignmentSerializer(data=self.assignment_payload(class_arm=str(self.arm_two.id)))

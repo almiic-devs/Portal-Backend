@@ -38,9 +38,10 @@ class TeacherAssignmentFilter(django_filters.FilterSet):
     academic_session = django_filters.UUIDFilter()
     class_obj = django_filters.UUIDFilter()
     subject = django_filters.UUIDFilter()
+    assignment_type = django_filters.CharFilter(lookup_expr="iexact")
     is_class_teacher = django_filters.BooleanFilter()
     is_active = django_filters.BooleanFilter()
 
     class Meta:
         model = TeacherAssignment
-        fields = ['staff', 'academic_session', 'class_obj', 'subject', 'staff_login_id', 'is_class_teacher', 'is_active']
+        fields = ['staff', 'academic_session', 'class_obj', 'subject', 'staff_login_id', 'assignment_type', 'is_class_teacher', 'is_active']
