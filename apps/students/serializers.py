@@ -373,6 +373,10 @@ class StudentPromotionSerializer(serializers.Serializer):
         child=serializers.UUIDField(),
         required=False,
     )
+    destination_track_mapping = serializers.DictField(
+        child=serializers.ChoiceField(choices=StudentEnrollment.AcademicTrack.choices),
+        required=False,
+    )
     remarks = serializers.CharField(required=False, allow_blank=True)
 
     def validate(self, attrs):
@@ -453,6 +457,37 @@ class StudentPromotionSerializer(serializers.Serializer):
             ).select_related('class_obj', 'class_arm')
         )
         source_by_student = {row.student_id: row for row in source_enrollments}
+
+        # Destination tracks are assigned per student, not per promotion job.
+        # Unmapped students retain their source track except when entering
+        # Senior Secondary, where an explicit stream choice is mandatory.
+        destination_track_mapping = attrs.get('destination_track_mapping') or {}
+        selected_id_strings = {str(student_id) for student_id in student_ids}
+        unknown_track_ids = set(destination_track_mapping) - selected_id_strings
+        if unknown_track_ids:
+            raise serializers.ValidationError({
+                'destination_track_mapping': (
+                    'Track assignments contain students outside this promotion: '
+                    + ', '.join(sorted(unknown_track_ids))
+                )
+            })
+
+        if destination_class.education_level == Class.EducationLevel.SENIOR_SECONDARY:
+            entering_senior_secondary_ids = {
+                str(row.student_id)
+                for row in source_enrollments
+                if row.class_obj.education_level != Class.EducationLevel.SENIOR_SECONDARY
+            }
+            missing_track_ids = entering_senior_secondary_ids - set(destination_track_mapping)
+            if missing_track_ids:
+                raise serializers.ValidationError({
+                    'destination_track_mapping': (
+                        'Assign a destination academic track to every student entering Senior Secondary: '
+                        + ', '.join(sorted(missing_track_ids))
+                    )
+                })
+        attrs['destination_track_mapping'] = destination_track_mapping
+
         missing_source_ids = [
             str(student_id) for student_id in student_ids
             if student_id not in source_by_student

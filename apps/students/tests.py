@@ -680,6 +680,125 @@ class StudentPromotionJobAPITests(TestCase):
             f'/api/v1/students/promotion-jobs/{job_id}/process-next/', {}, format='json'
         )
 
+    def test_entering_senior_secondary_requires_an_explicit_track_for_each_student(self):
+        students = self.create_source_students(2)
+        senior_class = Class.objects.create(
+            name='Promotion Destination SSS 1', code='PROMO-DEST-SSS-1',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        senior_arm = ClassArm.objects.create(class_obj=senior_class, name='Science', capacity=100)
+
+        response = self.client.post('/api/v1/students/promotion-jobs/', {
+            'source_session': str(self.source_session.pk),
+            'source_class': str(self.source_class.pk),
+            'destination_session': str(self.destination_session.pk),
+            'student_ids': [str(student.pk) for student in students],
+            'destination_class': str(senior_class.pk),
+            'destination_class_arm': str(senior_arm.pk),
+        }, format='json')
+
+        self.assertEqual(response.status_code, 400, response.data)
+        self.assertIn('destination_track_mapping', response.data['errors'])
+        self.assertEqual(StudentPromotionJob.objects.count(), 0)
+
+    def test_per_student_destination_tracks_and_subjects_survive_batch_resume(self):
+        students = self.create_source_students(11)
+        senior_class = Class.objects.create(
+            name='Promotion Destination SSS 1 Tracks', code='PROMO-DEST-SSS-TRACKS',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        senior_arm = ClassArm.objects.create(class_obj=senior_class, name='A', capacity=100)
+
+        track_subject_names = {
+            StudentEnrollment.AcademicTrack.SCIENCE: 'Promotion Physics',
+            StudentEnrollment.AcademicTrack.ARTS: 'Promotion Literature',
+            StudentEnrollment.AcademicTrack.COMMERCIAL: 'Promotion Accounting',
+        }
+        for track, subject_name in track_subject_names.items():
+            subject = Subject.objects.create(
+                name=subject_name,
+                code=f'PT-{track[:3]}-001',
+            )
+            ClassSubject.objects.create(
+                class_obj=senior_class,
+                subject=subject,
+                is_compulsory=False,
+                available_tracks=[track],
+                required_for_tracks=[track],
+            )
+
+        destination_tracks = {}
+        expected_track_by_student = {}
+        for index, student in enumerate(students):
+            if index < 4:
+                destination_track = StudentEnrollment.AcademicTrack.SCIENCE
+            elif index < 8:
+                destination_track = StudentEnrollment.AcademicTrack.ARTS
+            else:
+                destination_track = StudentEnrollment.AcademicTrack.COMMERCIAL
+            destination_tracks[str(student.pk)] = destination_track
+            expected_track_by_student[student.pk] = destination_track
+
+        created = self.client.post('/api/v1/students/promotion-jobs/', {
+            'source_session': str(self.source_session.pk),
+            'source_class': str(self.source_class.pk),
+            'destination_session': str(self.destination_session.pk),
+            'student_ids': [str(student.pk) for student in students],
+            'destination_class': str(senior_class.pk),
+            'destination_class_arm': str(senior_arm.pk),
+            'destination_track_mapping': destination_tracks,
+            'remarks': 'JSS 3 to SSS 1 track allocation test.',
+        }, format='json')
+
+        self.assertEqual(created.status_code, 201, created.data)
+        job_id = created.data['data']['job_id']
+        job = StudentPromotionJob.objects.get(pk=job_id)
+        self.assertEqual(job.destination_track_mapping, destination_tracks)
+        self.assertEqual(created.data['data']['destination_track_counts'], {
+            'ARTS': 4,
+            'COMMERCIAL': 3,
+            'SCIENCE': 4,
+        })
+
+        first = self.process_next(job_id)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data['data']['processed_students'], 10)
+        second = self.process_next(job_id)
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data['data']['status'], StudentPromotionJob.Status.COMPLETED)
+
+        destination_enrollments = StudentEnrollment.objects.filter(
+            student__in=students,
+            academic_session=self.destination_session,
+        ).select_related('student')
+        self.assertEqual(destination_enrollments.count(), 11)
+        for enrollment in destination_enrollments:
+            expected_track = expected_track_by_student[enrollment.student_id]
+            self.assertEqual(enrollment.academic_track, expected_track)
+            self.assertEqual(
+                set(enrollment.subject_registrations.values_list('class_subject__subject__name', flat=True)),
+                {track_subject_names[expected_track]},
+            )
+            self.assertTrue(enrollment.subjects_submitted)
+            self.assertTrue(enrollment.subjects_confirmed)
+
+    def test_same_level_promotion_preserves_existing_track_when_no_override_is_sent(self):
+        student = self.create_source_students(1)[0]
+        StudentEnrollment.objects.filter(
+            student=student,
+            academic_session=self.source_session,
+        ).update(academic_track=StudentEnrollment.AcademicTrack.SCIENCE)
+
+        created = self.create_job([student])
+        self.assertEqual(created.status_code, 201, created.data)
+        completed = self.process_next(created.data['data']['job_id'])
+        self.assertEqual(completed.status_code, 200, completed.data)
+        destination_enrollment = StudentEnrollment.objects.get(
+            student=student,
+            academic_session=self.destination_session,
+        )
+        self.assertEqual(destination_enrollment.academic_track, StudentEnrollment.AcademicTrack.SCIENCE)
+
     def test_large_promotion_is_committed_in_batches_under_one_audit_log(self):
         students = self.create_source_students(25)
         created = self.create_job(students)

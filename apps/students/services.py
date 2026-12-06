@@ -221,6 +221,10 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
     destination_class = validated_data['destination_class']
     destination_arm_value = validated_data.get('destination_class_arm')
     destination_arm_mapping = validated_data.get('destination_arm_mapping') or {}
+    destination_track_mapping = {
+        str(student_id): track
+        for student_id, track in (validated_data.get('destination_track_mapping') or {}).items()
+    }
     remarks = validated_data.get('remarks', 'Promoted to new academic session.')
 
     if source_session.pk == destination_session.pk:
@@ -277,6 +281,22 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
         raise ValidationError({
             'student_ids': f'Students without an active source-session enrollment: {", ".join(missing)}'
         })
+
+    unknown_track_ids = set(destination_track_mapping) - {str(student_id) for student_id in student_ids}
+    if unknown_track_ids:
+        raise ValidationError({
+            'destination_track_mapping': 'Track assignments contain students outside this promotion.'
+        })
+
+    # Older in-flight jobs may have no stored mapping; they retain their source
+    # track. New requests entering Senior Secondary are required by the serializer
+    # to persist an explicit destination track for every selected student.
+    destination_track_for_student = {
+        student_id: destination_track_mapping.get(
+            str(student_id), source_by_student[student_id].academic_track
+        )
+        for student_id in student_ids
+    }
 
     # Recheck destination duplicates inside the transaction; serializer checks
     # alone are not sufficient when concurrent requests are possible.
@@ -400,7 +420,7 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
         ).select_related('subject').order_by('display_order', 'subject__name')
     )
     track_plans = {}
-    for track in {source_by_student[student_id].academic_track for student_id in student_ids}:
+    for track in set(destination_track_for_student.values()):
         applicable_links = [link for link in class_subjects if link.is_available_for_track(track)]
         required_links = [link for link in applicable_links if link.is_required_for_track(track)]
         optional_count = sum(1 for link in applicable_links if not link.is_required_for_track(track))
@@ -435,7 +455,8 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
     for student in students:
         source_enrollment = source_by_student[student.pk]
         target_arm = destination_arm_for_student[student.pk]
-        required_links, needs_student_selection = track_plans[source_enrollment.academic_track]
+        destination_track = destination_track_for_student[student.pk]
+        required_links, needs_student_selection = track_plans[destination_track]
         destination_enrollment = StudentEnrollment(
             student=student,
             academic_session=destination_session,
@@ -445,7 +466,7 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
             enrollment_date=today,
             status=StudentEnrollment.EnrollmentStatus.ENROLLED,
             enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION,
-            academic_track=source_enrollment.academic_track,
+            academic_track=destination_track,
             remarks=remarks,
             subjects_submitted=not needs_student_selection,
             subjects_confirmed=not needs_student_selection,

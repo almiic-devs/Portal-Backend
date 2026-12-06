@@ -41,6 +41,10 @@ def promotion_job_data(job):
         'destination_session': job.destination_session.name,
         'source_class': job.source_class.name if job.source_class_id else None,
         'destination_class': job.destination_class.name,
+        'destination_track_counts': {
+            track: list((job.destination_track_mapping or {}).values()).count(track)
+            for track in sorted(set((job.destination_track_mapping or {}).values()))
+        },
         'created_at': job.created_at.isoformat() if job.created_at else None,
         'started_at': job.started_at.isoformat() if job.started_at else None,
         'completed_at': job.completed_at.isoformat() if job.completed_at else None,
@@ -110,6 +114,10 @@ class StudentPromotionJobListCreateView(APIView):
             for source_key, target_arm in (validated.get('destination_arm_mapping') or {}).items()
         }
         destination_arm = validated.get('destination_class_arm')
+        destination_track_mapping = {
+            str(student_id): track
+            for student_id, track in (validated.get('destination_track_mapping') or {}).items()
+        }
         remarks = validated.get('remarks', 'Promoted to new academic session.')
 
         with transaction.atomic():
@@ -130,6 +138,7 @@ class StudentPromotionJobListCreateView(APIView):
                 destination_class=validated['destination_class'],
                 destination_class_arm=destination_arm,
                 destination_arm_mapping=destination_arm_mapping,
+                destination_track_mapping=destination_track_mapping,
                 remarks=remarks,
                 student_ids=student_ids,
                 total_students=len(student_ids),
@@ -223,6 +232,7 @@ class StudentPromotionJobProcessNextView(APIView):
                         str(source_key): UUID(str(target_id))
                         for source_key, target_id in (job.destination_arm_mapping or {}).items()
                     },
+                    'destination_track_mapping': job.destination_track_mapping or {},
                     'remarks': job.remarks or 'Promoted to new academic session.',
                 }
                 _promotion_log, promoted_count = promote_students_service(

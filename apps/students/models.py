@@ -367,6 +367,9 @@ class StudentPromotionJob(TimeStampedUUIDModel):
         ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_to'
     )
     destination_arm_mapping = models.JSONField(default=dict, blank=True)
+    # Student UUID -> destination academic track. Persisted with the job so
+    # every resumed batch applies the exact original track assignments.
+    destination_track_mapping = models.JSONField(default=dict, blank=True)
     remarks = models.TextField(blank=True, null=True)
     # The full selection is persisted once; processed_students is the durable
     # offset, so a repeated request never replays already committed students.
