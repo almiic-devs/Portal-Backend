@@ -1,0 +1,800 @@
+diff --git a/STUDENT_PROMOTION_BATCH_GUIDE.md b/STUDENT_PROMOTION_BATCH_GUIDE.md
+new file mode 100644
+index 0000000..8dd60e3
+--- /dev/null
++++ b/STUDENT_PROMOTION_BATCH_GUIDE.md
+@@ -0,0 +1,36 @@
++# Resumable Student Promotion
++
++Bulk promotion now uses a database-backed job. The selected student IDs and promotion settings are saved once, then the frontend processes short, independently committed batches.
++
++## API
++
++- `POST /api/v1/students/promotion-jobs/` — validate the selection and create a job.
++- `GET /api/v1/students/promotion-jobs/` — list the latest 30 promotion jobs.
++- `GET /api/v1/students/promotion-jobs/<job_id>/` — read durable progress and failure details.
++- `POST /api/v1/students/promotion-jobs/<job_id>/process-next/` — process the next batch or retry the failed batch.
++
++The default batch size is 10 students. The API accepts an optional `chunk_size` between 1 and 25. The frontend uses the default. Each batch is transactional; successful batches remain committed if a later batch fails.
++
++## Resume behaviour
++
++The job stores the ordered student ID list and a durable processed-student offset. Repeated or delayed process requests lock the job row and read the current offset before selecting the next students. This prevents already committed students from being promoted again. A failed batch is rolled back as a unit, its error is saved, and the job can be resumed after the underlying issue is corrected.
++
++One `StudentPromotionLog` is associated with the entire job. Its promoted count increases only when each batch commits. Existing enrolment rules, compulsory subject registration, arm capacity checks, account hierarchy checks, and audit records are retained.
++
++## Deployment
++
++1. Deploy the updated backend and frontend.
++2. Run `python manage.py migrate` on the backend.
++3. Build and deploy the frontend as usual.
++
++No Celery worker or Redis service is required for this first implementation. The browser coordinates the short requests; PostgreSQL retains the job and progress so an administrator can resume from Promotion History after a disconnect or browser closure.
++
++## Tests
++
++The backend includes API tests for multi-batch completion, one shared promotion log, audit record counts, replay safety after completion, failed-batch rollback, and resuming without reprocessing committed students.
++
++Run with:
++
++```bash
++python manage.py test apps.students.tests.StudentPromotionJobAPITests
++```
+diff --git a/apps/students/admin.py b/apps/students/admin.py
+index ea80529..f5e335f 100644
+--- a/apps/students/admin.py
++++ b/apps/students/admin.py
+@@ -1,5 +1,5 @@
+ from django.contrib import admin
+-from .models import Student, StudentGuardian, StudentEnrollment, StudentEnrollmentSubject, StudentDocument
++from .models import Student, StudentGuardian, StudentEnrollment, StudentEnrollmentSubject, StudentDocument, StudentPromotionJob
+ 
+ class StudentGuardianInline(admin.TabularInline):
+     model = StudentGuardian
+@@ -60,4 +60,17 @@ class StudentDocumentAdmin(admin.ModelAdmin):
+     list_display = ('student', 'document_type', 'description', 'uploaded_by', 'created_at')
+     list_filter = ('document_type',)
+     search_fields = ('student__first_name', 'student__last_name', 'student__user__login_id', 'description')
+-    readonly_fields = ('id', 'created_at', 'updated_at')
+\ No newline at end of file
++    readonly_fields = ('id', 'created_at', 'updated_at')
++
++@admin.register(StudentPromotionJob)
++class StudentPromotionJobAdmin(admin.ModelAdmin):
++    list_display = ('id', 'source_session', 'destination_session', 'destination_class', 'status', 'processed_students', 'total_students', 'created_by', 'created_at')
++    list_filter = ('status', 'source_session', 'destination_session', 'destination_class')
++    search_fields = ('id', 'source_session__name', 'destination_session__name', 'destination_class__name')
++    readonly_fields = tuple(field.name for field in StudentPromotionJob._meta.fields)
++
++    def has_add_permission(self, request):
++        return False
++
++    def has_delete_permission(self, request, obj=None):
++        return False
+diff --git a/apps/students/migrations/0010_student_promotion_jobs.py b/apps/students/migrations/0010_student_promotion_jobs.py
+new file mode 100644
+index 0000000..38c4281
+--- /dev/null
++++ b/apps/students/migrations/0010_student_promotion_jobs.py
+@@ -0,0 +1,51 @@
++import uuid
++from django.conf import settings
++from django.db import migrations, models
++import django.db.models.deletion
++
++
++class Migration(migrations.Migration):
++    dependencies = [
++        ('academics', '0006_merge_20261201'),
++        ('students', '0009_score_sheet_enrollment_index'),
++        migrations.swappable_dependency(settings.AUTH_USER_MODEL),
++    ]
++
++    operations = [
++        migrations.CreateModel(
++            name='StudentPromotionJob',
++            fields=[
++                ('id', models.UUIDField(primary_key=True, serialize=False, default=uuid.uuid4, editable=False)),
++                ('created_at', models.DateTimeField(auto_now_add=True)),
++                ('updated_at', models.DateTimeField(auto_now=True)),
++                ('destination_arm_mapping', models.JSONField(default=dict, blank=True)),
++                ('remarks', models.TextField(blank=True, null=True)),
++                ('student_ids', models.JSONField(default=list)),
++                ('total_students', models.PositiveIntegerField(default=0)),
++                ('processed_students', models.PositiveIntegerField(default=0)),
++                ('chunk_size', models.PositiveSmallIntegerField(default=10)),
++                ('status', models.CharField(max_length=20, default='QUEUED', choices=[('QUEUED', 'Queued'), ('PROCESSING', 'Processing'), ('COMPLETED', 'Completed'), ('FAILED', 'Failed')])),
++                ('failure_message', models.TextField(blank=True, default='')),
++                ('failure_offset', models.PositiveIntegerField(default=0)),
++                ('started_at', models.DateTimeField(null=True, blank=True)),
++                ('completed_at', models.DateTimeField(null=True, blank=True)),
++                ('created_by', models.ForeignKey(to=settings.AUTH_USER_MODEL, on_delete=django.db.models.deletion.SET_NULL, null=True, blank=True, related_name='student_promotion_jobs')),
++                ('destination_class', models.ForeignKey(to='academics.class', on_delete=django.db.models.deletion.PROTECT, related_name='student_promotion_jobs_to')),
++                ('destination_class_arm', models.ForeignKey(to='academics.classarm', on_delete=django.db.models.deletion.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_to')),
++                ('destination_session', models.ForeignKey(to='academics.academicsession', on_delete=django.db.models.deletion.PROTECT, related_name='student_promotion_jobs_to')),
++                ('promotion_log', models.OneToOneField(to='students.studentpromotionlog', on_delete=django.db.models.deletion.CASCADE, related_name='promotion_job')),
++                ('source_class', models.ForeignKey(to='academics.class', on_delete=django.db.models.deletion.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_from')),
++                ('source_class_arm', models.ForeignKey(to='academics.classarm', on_delete=django.db.models.deletion.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_from')),
++                ('source_session', models.ForeignKey(to='academics.academicsession', on_delete=django.db.models.deletion.PROTECT, related_name='student_promotion_jobs_from')),
++            ],
++            options={
++                'verbose_name': 'Student promotion job',
++                'verbose_name_plural': 'Student promotion jobs',
++                'ordering': ['-created_at'],
++            },
++        ),
++        migrations.AddIndex(
++            model_name='studentpromotionjob',
++            index=models.Index(fields=['status', 'created_at'], name='promo_job_status_created'),
++        ),
++    ]
+diff --git a/apps/students/models.py b/apps/students/models.py
+index a04d3b3..da34377 100644
+--- a/apps/students/models.py
++++ b/apps/students/models.py
+@@ -339,6 +339,66 @@ class StudentPromotionLog(TimeStampedUUIDModel):
+     def __str__(self) -> str:
+         return f"Promotion: {self.source_session.name} -> {self.destination_session.name} ({self.promoted_students_count} students)"
+ 
++class StudentPromotionJob(TimeStampedUUIDModel):
++    """Database-backed, resumable job for large student promotion operations."""
++
++    class Status(models.TextChoices):
++        QUEUED = 'QUEUED', 'Queued'
++        PROCESSING = 'PROCESSING', 'Processing'
++        COMPLETED = 'COMPLETED', 'Completed'
++        FAILED = 'FAILED', 'Failed'
++
++    source_session = models.ForeignKey(
++        AcademicSession, on_delete=models.PROTECT, related_name='student_promotion_jobs_from'
++    )
++    source_class = models.ForeignKey(
++        Class, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_from'
++    )
++    source_class_arm = models.ForeignKey(
++        ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_from'
++    )
++    destination_session = models.ForeignKey(
++        AcademicSession, on_delete=models.PROTECT, related_name='student_promotion_jobs_to'
++    )
++    destination_class = models.ForeignKey(
++        Class, on_delete=models.PROTECT, related_name='student_promotion_jobs_to'
++    )
++    destination_class_arm = models.ForeignKey(
++        ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_to'
++    )
++    destination_arm_mapping = models.JSONField(default=dict, blank=True)
++    remarks = models.TextField(blank=True, null=True)
++    # The full selection is persisted once; processed_students is the durable
++    # offset, so a repeated request never replays already committed students.
++    student_ids = models.JSONField(default=list)
++    total_students = models.PositiveIntegerField(default=0)
++    processed_students = models.PositiveIntegerField(default=0)
++    chunk_size = models.PositiveSmallIntegerField(default=10)
++    status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
++    failure_message = models.TextField(blank=True, default='')
++    failure_offset = models.PositiveIntegerField(default=0)
++    started_at = models.DateTimeField(null=True, blank=True)
++    completed_at = models.DateTimeField(null=True, blank=True)
++    created_by = models.ForeignKey(
++        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
++        null=True, blank=True, related_name='student_promotion_jobs'
++    )
++    promotion_log = models.OneToOneField(
++        StudentPromotionLog, on_delete=models.CASCADE, related_name='promotion_job'
++    )
++
++    class Meta:
++        ordering = ['-created_at']
++        indexes = [
++            models.Index(fields=['status', 'created_at'], name='promo_job_status_created'),
++        ]
++        verbose_name = 'Student promotion job'
++        verbose_name_plural = 'Student promotion jobs'
++
++    def __str__(self):
++        return f'Student promotion {self.pk} ({self.processed_students}/{self.total_students})'
++
++
+ class StudentImportBatch(TimeStampedUUIDModel):
+     class ImportType(models.TextChoices):
+         STUDENT_MASTER = 'STUDENT_MASTER', 'Student master import'
+diff --git a/apps/students/promotion_views.py b/apps/students/promotion_views.py
+new file mode 100644
+index 0000000..2aa999e
+--- /dev/null
++++ b/apps/students/promotion_views.py
+@@ -0,0 +1,293 @@
++from uuid import UUID
++from django.core.exceptions import ValidationError as DjangoValidationError
++from django.db import transaction
++from django.db.models import F
++from django.shortcuts import get_object_or_404
++from django.utils import timezone
++from rest_framework import permissions, status
++from rest_framework.exceptions import ValidationError as DRFValidationError
++from rest_framework.response import Response
++from rest_framework.views import APIView
++
++from apps.accounts.permissions import IsAdminOrSuperAdmin
++from apps.accounts.profile_permissions import is_super_admin_account
++from .models import Student, StudentPromotionJob, StudentPromotionLog
++from .serializers import StudentPromotionSerializer
++from .services import promote_students_service
++
++
++DEFAULT_PROMOTION_CHUNK_SIZE = 10
++MAX_PROMOTION_CHUNK_SIZE = 25
++
++
++def promotion_job_data(job):
++    """Return a compact, stable progress representation for the frontend."""
++    total = job.total_students or 0
++    processed = job.processed_students or 0
++    percent = round((processed / total) * 100, 1) if total else 100
++    return {
++        'job_id': str(job.pk),
++        'log_id': str(job.promotion_log_id),
++        'status': job.status,
++        'total_students': total,
++        'processed_students': processed,
++        'remaining_students': max(total - processed, 0),
++        'promoted_count': job.promotion_log.promoted_students_count,
++        'progress_percent': percent,
++        'chunk_size': job.chunk_size,
++        'failure_message': job.failure_message or '',
++        'failure_offset': job.failure_offset,
++        'source_session': job.source_session.name,
++        'destination_session': job.destination_session.name,
++        'source_class': job.source_class.name if job.source_class_id else None,
++        'destination_class': job.destination_class.name,
++        'created_at': job.created_at.isoformat() if job.created_at else None,
++        'started_at': job.started_at.isoformat() if job.started_at else None,
++        'completed_at': job.completed_at.isoformat() if job.completed_at else None,
++    }
++
++
++def promotion_job_queryset():
++    return StudentPromotionJob.objects.select_related(
++        'source_session', 'source_class', 'destination_session',
++        'destination_class', 'promotion_log', 'created_by',
++    )
++
++
++class StudentPromotionJobListCreateView(APIView):
++    """Create a staged promotion job or list recent jobs for administrators."""
++    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
++
++    def get(self, request):
++        jobs = promotion_job_queryset().order_by('-created_at')[:30]
++        return Response({
++            'success': True,
++            'results': [promotion_job_data(job) for job in jobs],
++        })
++
++    def post(self, request):
++        serializer = StudentPromotionSerializer(data=request.data)
++        if not serializer.is_valid():
++            return Response({
++                'success': False,
++                'message': 'Student promotion validation failed.',
++                'errors': serializer.errors,
++            }, status=status.HTTP_400_BAD_REQUEST)
++
++        validated = serializer.validated_data
++        selected_students = validated['student_ids']
++        student_ids = [str(student.pk if isinstance(student, Student) else student) for student in selected_students]
++
++        # Preserve the existing account hierarchy rule for the complete job.
++        if not is_super_admin_account(request.user):
++            protected_login_ids = list(
++                Student.objects.filter(
++                    pk__in=student_ids,
++                    user__roles__name='SUPER_ADMIN',
++                ).values_list('user__login_id', flat=True)
++            )
++            if protected_login_ids:
++                return Response({
++                    'success': False,
++                    'message': (
++                        'An ADMIN account cannot promote a SUPER_ADMIN student profile: '
++                        + ', '.join(protected_login_ids)
++                    ),
++                }, status=status.HTTP_403_FORBIDDEN)
++
++        try:
++            chunk_size = int(request.data.get('chunk_size') or DEFAULT_PROMOTION_CHUNK_SIZE)
++        except (TypeError, ValueError):
++            chunk_size = DEFAULT_PROMOTION_CHUNK_SIZE
++        if chunk_size < 1 or chunk_size > MAX_PROMOTION_CHUNK_SIZE:
++            return Response({
++                'success': False,
++                'message': f'Promotion chunk size must be between 1 and {MAX_PROMOTION_CHUNK_SIZE}.',
++            }, status=status.HTTP_400_BAD_REQUEST)
++
++        destination_arm_mapping = {
++            str(source_key): str(target_arm.pk if hasattr(target_arm, 'pk') else target_arm)
++            for source_key, target_arm in (validated.get('destination_arm_mapping') or {}).items()
++        }
++        destination_arm = validated.get('destination_class_arm')
++        remarks = validated.get('remarks', 'Promoted to new academic session.')
++
++        with transaction.atomic():
++            promotion_log = StudentPromotionLog.objects.create(
++                source_session=validated['source_session'],
++                destination_session=validated['destination_session'],
++                destination_class=validated['destination_class'],
++                destination_class_arm=destination_arm if not destination_arm_mapping else None,
++                promoted_students_count=0,
++                promoted_by=request.user,
++                remarks=remarks,
++            )
++            job = StudentPromotionJob.objects.create(
++                source_session=validated['source_session'],
++                source_class=validated.get('source_class'),
++                source_class_arm=validated.get('source_class_arm'),
++                destination_session=validated['destination_session'],
++                destination_class=validated['destination_class'],
++                destination_class_arm=destination_arm,
++                destination_arm_mapping=destination_arm_mapping,
++                remarks=remarks,
++                student_ids=student_ids,
++                total_students=len(student_ids),
++                chunk_size=chunk_size,
++                status=StudentPromotionJob.Status.QUEUED,
++                created_by=request.user,
++                promotion_log=promotion_log,
++            )
++
++        job = promotion_job_queryset().get(pk=job.pk)
++        return Response({
++            'success': True,
++            'message': f'Promotion job created for {job.total_students} student(s).',
++            'data': promotion_job_data(job),
++        }, status=status.HTTP_201_CREATED)
++
++
++class StudentPromotionJobStatusView(APIView):
++    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
++
++    def get(self, request, job_id):
++        job = get_object_or_404(promotion_job_queryset(), pk=job_id)
++        return Response({'success': True, 'data': promotion_job_data(job)})
++
++
++class StudentPromotionJobProcessNextView(APIView):
++    """Process one short, independently committed chunk of a promotion job."""
++    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
++
++    def post(self, request, job_id):
++        try:
++            with transaction.atomic():
++                job = StudentPromotionJob.objects.select_for_update(of=('self',)).select_related(
++                    'source_session', 'source_class', 'source_class_arm',
++                    'destination_session', 'destination_class',
++                    'destination_class_arm', 'promotion_log', 'created_by',
++                ).get(pk=job_id)
++
++                if job.status == StudentPromotionJob.Status.COMPLETED:
++                    return Response({
++                        'success': True,
++                        'message': 'This promotion job has already been completed.',
++                        'data': promotion_job_data(job),
++                    })
++
++                offset = job.processed_students
++                next_ids = job.student_ids[offset:offset + job.chunk_size]
++                if not next_ids:
++                    job.status = StudentPromotionJob.Status.COMPLETED
++                    job.completed_at = job.completed_at or timezone.now()
++                    job.failure_message = ''
++                    job.save(update_fields=['status', 'completed_at', 'failure_message', 'updated_at'])
++                    return Response({
++                        'success': True,
++                        'message': 'Student promotion completed successfully.',
++                        'data': promotion_job_data(job),
++                    })
++
++                now = timezone.now()
++                job.status = StudentPromotionJob.Status.PROCESSING
++                job.started_at = job.started_at or now
++                job.failure_message = ''
++                job.failure_offset = offset
++                job.save(update_fields=[
++                    'status', 'started_at', 'failure_message', 'failure_offset', 'updated_at'
++                ])
++
++                chunk_student_ids = [UUID(str(student_id)) for student_id in next_ids]
++                if not is_super_admin_account(request.user):
++                    protected_login_ids = list(
++                        Student.objects.filter(
++                            pk__in=chunk_student_ids,
++                            user__roles__name='SUPER_ADMIN',
++                        ).values_list('user__login_id', flat=True)
++                    )
++                    if protected_login_ids:
++                        raise DRFValidationError(
++                            'An ADMIN account cannot promote a SUPER_ADMIN student profile: '
++                            + ', '.join(protected_login_ids)
++                        )
++
++                validated_data = {
++                    'source_session': job.source_session,
++                    'source_class': job.source_class,
++                    'source_class_arm': job.source_class_arm,
++                    'destination_session': job.destination_session,
++                    'student_ids': chunk_student_ids,
++                    'destination_class': job.destination_class,
++                    'destination_class_arm': job.destination_class_arm,
++                    'destination_arm_mapping': {
++                        str(source_key): UUID(str(target_id))
++                        for source_key, target_id in (job.destination_arm_mapping or {}).items()
++                    },
++                    'remarks': job.remarks or 'Promoted to new academic session.',
++                }
++                _promotion_log, promoted_count = promote_students_service(
++                    validated_data,
++                    admin_user=request.user,
++                    promotion_log=job.promotion_log,
++                )
++
++                job.processed_students = min(offset + promoted_count, job.total_students)
++                job.failure_offset = job.processed_students
++                if job.processed_students >= job.total_students:
++                    job.status = StudentPromotionJob.Status.COMPLETED
++                    job.completed_at = timezone.now()
++                else:
++                    job.status = StudentPromotionJob.Status.PROCESSING
++                job.save(update_fields=[
++                    'processed_students', 'failure_offset', 'status', 'completed_at', 'updated_at'
++                ])
++                response_data = promotion_job_data(job)
++
++            message = (
++                'Student promotion completed successfully.'
++                if response_data['status'] == StudentPromotionJob.Status.COMPLETED
++                else f"Processed {response_data['processed_students']} of {response_data['total_students']} students."
++            )
++            return Response({'success': True, 'message': message, 'data': response_data})
++
++        except StudentPromotionJob.DoesNotExist:
++            return Response({
++                'success': False,
++                'message': 'The student promotion job was not found.',
++            }, status=status.HTTP_404_NOT_FOUND)
++        except Exception as exc:
++            if isinstance(exc, DjangoValidationError):
++                detail = getattr(exc, 'message_dict', None) or exc.messages
++                if isinstance(detail, dict):
++                    message = '; '.join(
++                        f"{field}: {', '.join(str(item) for item in values) if isinstance(values, (list, tuple)) else str(values)}"
++                        for field, values in detail.items()
++                    )
++                elif isinstance(detail, (list, tuple)):
++                    message = '; '.join(str(item) for item in detail)
++                else:
++                    message = str(detail)
++                response_status = status.HTTP_400_BAD_REQUEST
++            elif isinstance(exc, DRFValidationError):
++                message = str(exc.detail)
++                response_status = status.HTTP_400_BAD_REQUEST
++            else:
++                message = str(exc) or 'An unexpected error interrupted this promotion batch.'
++                response_status = status.HTTP_500_INTERNAL_SERVER_ERROR
++
++            # The failed chunk's transaction has rolled back. Persist the error
++            # separately while retaining the last successfully committed offset.
++            StudentPromotionJob.objects.filter(pk=job_id).exclude(
++                status=StudentPromotionJob.Status.COMPLETED
++            ).update(
++                status=StudentPromotionJob.Status.FAILED,
++                failure_message=message[:4000],
++                failure_offset=F('processed_students'),
++                updated_at=timezone.now(),
++            )
++            job = promotion_job_queryset().filter(pk=job_id).first()
++            return Response({
++                'success': False,
++                'message': message,
++                'data': promotion_job_data(job) if job else None,
++            }, status=response_status)
+diff --git a/apps/students/services.py b/apps/students/services.py
+index f896a34..080fe51 100644
+--- a/apps/students/services.py
++++ b/apps/students/services.py
+@@ -200,7 +200,7 @@ def provision_student_account(validated_data, admin_user=None):
+ 
+ 
+ @transaction.atomic
+-def promote_students_service(validated_data, admin_user=None):
++def promote_students_service(validated_data, admin_user=None, promotion_log=None):
+     """
+     Atomically promote a selected group using bounded bulk database operations.
+ 
+@@ -208,7 +208,7 @@ def promote_students_service(validated_data, admin_user=None):
+     enrolments (compulsory subject registration and automatic confirmation)
+     while avoiding per-student save hooks and their repeated database queries.
+     """
+-    from django.db.models import Count
++    from django.db.models import Count, F
+     from apps.academics.models import ClassSubject
+     from apps.students.models import StudentEnrollmentSubject
+     from apps.audit.models import AuditLog, AuditAction, AuditCategory
+@@ -474,25 +474,33 @@ def promote_students_service(validated_data, admin_user=None):
+     log_remarks = remarks
+     if destination_arms_by_source_key:
+         mapping_labels = []
+-        used_source_keys = {
+-            str(row.class_arm_id) if row.class_arm_id else '__NO_ARM__'
+-            for row in source_enrollments
+-        }
+         for source_key, target_arm in destination_arms_by_source_key.items():
+-            if source_key in used_source_keys:
+-                source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
+-                mapping_labels.append(f'{source_label} -> {target_arm.name}')
++            source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
++            mapping_labels.append(f'{source_label} -> {target_arm.name}')
+         log_remarks = f'{remarks}\nArm mapping: {", ".join(mapping_labels)}'
+ 
+-    promotion_log = StudentPromotionLog.objects.create(
+-        source_session=source_session,
+-        destination_session=destination_session,
+-        destination_class=destination_class,
+-        destination_class_arm=default_destination_arm if not destination_arms_by_source_key else None,
+-        promoted_students_count=len(students),
+-        promoted_by=admin_user,
+-        remarks=log_remarks,
+-    )
++    if promotion_log is None:
++        promotion_log = StudentPromotionLog.objects.create(
++            source_session=source_session,
++            destination_session=destination_session,
++            destination_class=destination_class,
++            destination_class_arm=default_destination_arm if not destination_arms_by_source_key else None,
++            promoted_students_count=len(students),
++            promoted_by=admin_user,
++            remarks=log_remarks,
++        )
++    else:
++        # A resumable promotion job owns one audit log across all its chunks.
++        # The job row is locked by the caller, and this update is in the same
++        # transaction as the enrolment changes for the current chunk.
++        if promotion_log.promoted_students_count == 0:
++            promotion_log.remarks = log_remarks
++            promotion_log.save(update_fields=['remarks', 'updated_at'])
++        StudentPromotionLog.objects.filter(pk=promotion_log.pk).update(
++            promoted_students_count=F('promoted_students_count') + len(students),
++            updated_at=timezone.now(),
++        )
++        promotion_log.refresh_from_db(fields=['promoted_students_count'])
+ 
+     # bulk_create/bulk_update intentionally bypass Django model signals. Write
+     # equivalent per-enrolment audit rows in batches and invalidate dashboard
+@@ -550,7 +558,7 @@ def promote_students_service(validated_data, admin_user=None):
+         from apps.dashboard.cache import bump_dashboard_cache_version
+         bump_dashboard_cache_version()
+ 
+-    transaction.on_commit(invalidate_dashboard_cache)
++    transaction.on_commit(invalidate_dashboard_cache, robust=True)
+     return promotion_log, len(students)
+ 
+ def validate_enrollment_subject_selection(enrollment, requested_ids, for_submission=False):
+diff --git a/apps/students/tests.py b/apps/students/tests.py
+index aecc098..ccc6aec 100644
+--- a/apps/students/tests.py
++++ b/apps/students/tests.py
+@@ -8,7 +8,7 @@ from rest_framework.test import APIClient, APIRequestFactory
+ from apps.accounts.models import Role, User
+ from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, SchoolSettings, Subject
+ from apps.dashboard.permissions import IsParentPortalUser
+-from .models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian, StudentPromotionLog
++from .models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian, StudentPromotionLog, StudentPromotionJob
+ from apps.audit.models import AuditLog
+ from .permissions import IsStudentAdminOrAuthorizedStaff
+ from .serializers import StudentPromotionSerializer, StudentProvisioningSerializer, StudentReadSerializer, StudentSerializer
+@@ -598,3 +598,180 @@ class StudentAPIContractTests(TestCase):
+         user.refresh_from_db()
+         self.assertTrue(user.is_active)
+         self.assertTrue(user.roles.filter(name=Role.RoleChoices.STUDENT).exists())
++
++
++class StudentPromotionJobAPITests(TestCase):
++    def setUp(self):
++        self.client = APIClient()
++        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
++        self.admin = User.objects.create_user(
++            login_id='ADMIN-PROMOTION-JOB-001',
++            email='admin-promotion-job@example.invalid',
++            password='A-Strong-Test-Password-123',
++        )
++        self.admin.roles.add(admin_role)
++        self.client.force_authenticate(user=self.admin)
++
++        self.source_session = AcademicSession.objects.create(
++            name='2026/2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31),
++        )
++        self.destination_session = AcademicSession.objects.create(
++            name='2027/2028', start_date=date(2027, 9, 1), end_date=date(2028, 7, 31),
++        )
++        self.source_term = AcademicTerm.objects.create(
++            session=self.source_session, name=AcademicTerm.TermChoices.FIRST,
++            start_date=date(2026, 9, 1), end_date=date(2026, 12, 20),
++        )
++        AcademicTerm.objects.create(
++            session=self.destination_session, name=AcademicTerm.TermChoices.FIRST,
++            start_date=date(2027, 9, 1), end_date=date(2027, 12, 20),
++        )
++        self.source_class = Class.objects.create(
++            name='Promotion Source JSS 1', code='PROMO-SRC-1',
++            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
++        )
++        self.destination_class = Class.objects.create(
++            name='Promotion Destination JSS 2', code='PROMO-DEST-2',
++            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
++        )
++        self.destination_arm = ClassArm.objects.create(
++            class_obj=self.destination_class, name='A', capacity=100,
++        )
++
++    def create_source_students(self, count):
++        students = []
++        for index in range(count):
++            user = User.objects.create_user(
++                login_id=f'PROMO-JOB-STU-{index:04d}',
++                email=f'promo-job-{index}@example.invalid',
++                password='A-Strong-Test-Password-123',
++            )
++            student = Student.objects.create(
++                user=user,
++                first_name=f'Promotion{index}',
++                last_name='JobStudent',
++                date_of_birth=date(2012, 1, 1),
++                gender='MALE',
++                admission_date=date(2026, 9, 1),
++            )
++            StudentEnrollment.objects.create(
++                student=student,
++                academic_session=self.source_session,
++                academic_term=self.source_term,
++                class_obj=self.source_class,
++                enrollment_date=date(2026, 9, 1),
++            )
++            students.append(student)
++        return students
++
++    def create_job(self, students):
++        return self.client.post('/api/v1/students/promotion-jobs/', {
++            'source_session': str(self.source_session.pk),
++            'source_class': str(self.source_class.pk),
++            'destination_session': str(self.destination_session.pk),
++            'student_ids': [str(student.pk) for student in students],
++            'destination_class': str(self.destination_class.pk),
++            'destination_class_arm': str(self.destination_arm.pk),
++            'remarks': 'Resumable promotion API test.',
++        }, format='json')
++
++    def process_next(self, job_id):
++        return self.client.post(
++            f'/api/v1/students/promotion-jobs/{job_id}/process-next/', {}, format='json'
++        )
++
++    def test_large_promotion_is_committed_in_batches_under_one_audit_log(self):
++        students = self.create_source_students(25)
++        created = self.create_job(students)
++
++        self.assertEqual(created.status_code, 201, created.data)
++        job_id = created.data['data']['job_id']
++        job = StudentPromotionJob.objects.get(pk=job_id)
++        self.assertEqual(job.status, StudentPromotionJob.Status.QUEUED)
++        self.assertEqual(job.chunk_size, 10)
++        self.assertEqual(job.promotion_log.promoted_students_count, 0)
++
++        first = self.process_next(job_id)
++        self.assertEqual(first.status_code, 200, first.data)
++        self.assertEqual(first.data['data']['processed_students'], 10)
++        self.assertEqual(first.data['data']['status'], StudentPromotionJob.Status.PROCESSING)
++        self.assertEqual(
++            StudentEnrollment.objects.filter(
++                academic_session=self.destination_session,
++            ).count(),
++            10,
++        )
++
++        second = self.process_next(job_id)
++        self.assertEqual(second.status_code, 200, second.data)
++        self.assertEqual(second.data['data']['processed_students'], 20)
++
++        third = self.process_next(job_id)
++        self.assertEqual(third.status_code, 200, third.data)
++        self.assertEqual(third.data['data']['processed_students'], 25)
++        self.assertEqual(third.data['data']['status'], StudentPromotionJob.Status.COMPLETED)
++
++        job.refresh_from_db()
++        self.assertEqual(job.processed_students, 25)
++        self.assertEqual(job.promotion_log.promoted_students_count, 25)
++        self.assertEqual(
++            StudentEnrollment.objects.filter(
++                student__in=students,
++                academic_session=self.source_session,
++                status=StudentEnrollment.EnrollmentStatus.COMPLETED,
++            ).count(),
++            25,
++        )
++        self.assertEqual(
++            StudentEnrollment.objects.filter(
++                student__in=students,
++                academic_session=self.destination_session,
++                enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION,
++            ).count(),
++            25,
++        )
++        self.assertEqual(
++            AuditLog.objects.filter(
++                metadata__operation='bulk_student_promotion',
++                metadata__promotion_log_id=str(job.promotion_log_id),
++            ).count(),
++            50,
++        )
++
++        # Replaying a completed job is idempotent and cannot create duplicates.
++        replay = self.process_next(job_id)
++        self.assertEqual(replay.status_code, 200, replay.data)
++        self.assertEqual(
++            StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
++            25,
++        )
++
++    def test_failed_chunk_can_resume_without_reprocessing_committed_students(self):
++        students = self.create_source_students(11)
++        created = self.create_job(students)
++        self.assertEqual(created.status_code, 201, created.data)
++        job_id = created.data['data']['job_id']
++
++        first = self.process_next(job_id)
++        self.assertEqual(first.status_code, 200, first.data)
++        self.assertEqual(first.data['data']['processed_students'], 10)
++
++        Student.objects.filter(pk=students[-1].pk).update(status=Student.StatusChoices.INACTIVE)
++        failed = self.process_next(job_id)
++        self.assertEqual(failed.status_code, 400, failed.data)
++        self.assertEqual(failed.data['data']['status'], StudentPromotionJob.Status.FAILED)
++        self.assertEqual(failed.data['data']['processed_students'], 10)
++        self.assertEqual(
++            StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
++            10,
++        )
++
++        Student.objects.filter(pk=students[-1].pk).update(status=Student.StatusChoices.ACTIVE)
++        resumed = self.process_next(job_id)
++        self.assertEqual(resumed.status_code, 200, resumed.data)
++        self.assertEqual(resumed.data['data']['status'], StudentPromotionJob.Status.COMPLETED)
++        self.assertEqual(resumed.data['data']['processed_students'], 11)
++        self.assertEqual(
++            StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
++            11,
++        )
+diff --git a/apps/students/urls.py b/apps/students/urls.py
+index 339beac..5312991 100644
+--- a/apps/students/urls.py
++++ b/apps/students/urls.py
+@@ -1,6 +1,10 @@
+ from django.urls import path, include
+ from rest_framework.routers import DefaultRouter
+ from .views import StudentViewSet, StudentDocumentViewSet, StudentGuardianViewSet, StudentEnrollmentViewSet
++from .promotion_views import (
++    StudentPromotionJobListCreateView, StudentPromotionJobStatusView,
++    StudentPromotionJobProcessNextView,
++)
+ from .import_views import (
+     StudentImportTemplateView, EnrolmentImportTemplateView,
+     StudentMasterImportPreviewView, StudentMasterImportCommitView,
+@@ -18,6 +22,9 @@ router.register(r'', StudentViewSet, basename='student')
+ app_name = 'students'
+ 
+ urlpatterns = [
++    path('promotion-jobs/', StudentPromotionJobListCreateView.as_view(), name='student-promotion-jobs'),
++    path('promotion-jobs/<uuid:job_id>/', StudentPromotionJobStatusView.as_view(), name='student-promotion-job-status'),
++    path('promotion-jobs/<uuid:job_id>/process-next/', StudentPromotionJobProcessNextView.as_view(), name='student-promotion-job-process-next'),
+     path('import/student-template/', StudentImportTemplateView.as_view(), name='student-import-template'),
+     path('import/enrolment-template/', EnrolmentImportTemplateView.as_view(), name='enrolment-import-template'),
+     path('import/student-preview/', StudentMasterImportPreviewView.as_view(), name='student-import-preview'),

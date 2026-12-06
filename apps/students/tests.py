@@ -8,7 +8,7 @@ from rest_framework.test import APIClient, APIRequestFactory
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, SchoolSettings, Subject
 from apps.dashboard.permissions import IsParentPortalUser
-from .models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian, StudentPromotionLog
+from .models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian, StudentPromotionLog, StudentPromotionJob
 from apps.audit.models import AuditLog
 from .permissions import IsStudentAdminOrAuthorizedStaff
 from .serializers import StudentPromotionSerializer, StudentProvisioningSerializer, StudentReadSerializer, StudentSerializer
@@ -598,3 +598,180 @@ class StudentAPIContractTests(TestCase):
         user.refresh_from_db()
         self.assertTrue(user.is_active)
         self.assertTrue(user.roles.filter(name=Role.RoleChoices.STUDENT).exists())
+
+
+class StudentPromotionJobAPITests(TestCase):
+    def setUp(self):
+        self.client = APIClient()
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        self.admin = User.objects.create_user(
+            login_id='ADMIN-PROMOTION-JOB-001',
+            email='admin-promotion-job@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        self.admin.roles.add(admin_role)
+        self.client.force_authenticate(user=self.admin)
+
+        self.source_session = AcademicSession.objects.create(
+            name='2026/2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31),
+        )
+        self.destination_session = AcademicSession.objects.create(
+            name='2027/2028', start_date=date(2027, 9, 1), end_date=date(2028, 7, 31),
+        )
+        self.source_term = AcademicTerm.objects.create(
+            session=self.source_session, name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2026, 9, 1), end_date=date(2026, 12, 20),
+        )
+        AcademicTerm.objects.create(
+            session=self.destination_session, name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2027, 9, 1), end_date=date(2027, 12, 20),
+        )
+        self.source_class = Class.objects.create(
+            name='Promotion Source JSS 1', code='PROMO-SRC-1',
+            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
+        )
+        self.destination_class = Class.objects.create(
+            name='Promotion Destination JSS 2', code='PROMO-DEST-2',
+            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
+        )
+        self.destination_arm = ClassArm.objects.create(
+            class_obj=self.destination_class, name='A', capacity=100,
+        )
+
+    def create_source_students(self, count):
+        students = []
+        for index in range(count):
+            user = User.objects.create_user(
+                login_id=f'PROMO-JOB-STU-{index:04d}',
+                email=f'promo-job-{index}@example.invalid',
+                password='A-Strong-Test-Password-123',
+            )
+            student = Student.objects.create(
+                user=user,
+                first_name=f'Promotion{index}',
+                last_name='JobStudent',
+                date_of_birth=date(2012, 1, 1),
+                gender='MALE',
+                admission_date=date(2026, 9, 1),
+            )
+            StudentEnrollment.objects.create(
+                student=student,
+                academic_session=self.source_session,
+                academic_term=self.source_term,
+                class_obj=self.source_class,
+                enrollment_date=date(2026, 9, 1),
+            )
+            students.append(student)
+        return students
+
+    def create_job(self, students):
+        return self.client.post('/api/v1/students/promotion-jobs/', {
+            'source_session': str(self.source_session.pk),
+            'source_class': str(self.source_class.pk),
+            'destination_session': str(self.destination_session.pk),
+            'student_ids': [str(student.pk) for student in students],
+            'destination_class': str(self.destination_class.pk),
+            'destination_class_arm': str(self.destination_arm.pk),
+            'remarks': 'Resumable promotion API test.',
+        }, format='json')
+
+    def process_next(self, job_id):
+        return self.client.post(
+            f'/api/v1/students/promotion-jobs/{job_id}/process-next/', {}, format='json'
+        )
+
+    def test_large_promotion_is_committed_in_batches_under_one_audit_log(self):
+        students = self.create_source_students(25)
+        created = self.create_job(students)
+
+        self.assertEqual(created.status_code, 201, created.data)
+        job_id = created.data['data']['job_id']
+        job = StudentPromotionJob.objects.get(pk=job_id)
+        self.assertEqual(job.status, StudentPromotionJob.Status.QUEUED)
+        self.assertEqual(job.chunk_size, 10)
+        self.assertEqual(job.promotion_log.promoted_students_count, 0)
+
+        first = self.process_next(job_id)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data['data']['processed_students'], 10)
+        self.assertEqual(first.data['data']['status'], StudentPromotionJob.Status.PROCESSING)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                academic_session=self.destination_session,
+            ).count(),
+            10,
+        )
+
+        second = self.process_next(job_id)
+        self.assertEqual(second.status_code, 200, second.data)
+        self.assertEqual(second.data['data']['processed_students'], 20)
+
+        third = self.process_next(job_id)
+        self.assertEqual(third.status_code, 200, third.data)
+        self.assertEqual(third.data['data']['processed_students'], 25)
+        self.assertEqual(third.data['data']['status'], StudentPromotionJob.Status.COMPLETED)
+
+        job.refresh_from_db()
+        self.assertEqual(job.processed_students, 25)
+        self.assertEqual(job.promotion_log.promoted_students_count, 25)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                student__in=students,
+                academic_session=self.source_session,
+                status=StudentEnrollment.EnrollmentStatus.COMPLETED,
+            ).count(),
+            25,
+        )
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                student__in=students,
+                academic_session=self.destination_session,
+                enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION,
+            ).count(),
+            25,
+        )
+        self.assertEqual(
+            AuditLog.objects.filter(
+                metadata__operation='bulk_student_promotion',
+                metadata__promotion_log_id=str(job.promotion_log_id),
+            ).count(),
+            50,
+        )
+
+        # Replaying a completed job is idempotent and cannot create duplicates.
+        replay = self.process_next(job_id)
+        self.assertEqual(replay.status_code, 200, replay.data)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
+            25,
+        )
+
+    def test_failed_chunk_can_resume_without_reprocessing_committed_students(self):
+        students = self.create_source_students(11)
+        created = self.create_job(students)
+        self.assertEqual(created.status_code, 201, created.data)
+        job_id = created.data['data']['job_id']
+
+        first = self.process_next(job_id)
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data['data']['processed_students'], 10)
+
+        Student.objects.filter(pk=students[-1].pk).update(status=Student.StatusChoices.INACTIVE)
+        failed = self.process_next(job_id)
+        self.assertEqual(failed.status_code, 400, failed.data)
+        self.assertEqual(failed.data['data']['status'], StudentPromotionJob.Status.FAILED)
+        self.assertEqual(failed.data['data']['processed_students'], 10)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
+            10,
+        )
+
+        Student.objects.filter(pk=students[-1].pk).update(status=Student.StatusChoices.ACTIVE)
+        resumed = self.process_next(job_id)
+        self.assertEqual(resumed.status_code, 200, resumed.data)
+        self.assertEqual(resumed.data['data']['status'], StudentPromotionJob.Status.COMPLETED)
+        self.assertEqual(resumed.data['data']['processed_students'], 11)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
+            11,
+        )

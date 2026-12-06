@@ -339,6 +339,66 @@ class StudentPromotionLog(TimeStampedUUIDModel):
     def __str__(self) -> str:
         return f"Promotion: {self.source_session.name} -> {self.destination_session.name} ({self.promoted_students_count} students)"
 
+class StudentPromotionJob(TimeStampedUUIDModel):
+    """Database-backed, resumable job for large student promotion operations."""
+
+    class Status(models.TextChoices):
+        QUEUED = 'QUEUED', 'Queued'
+        PROCESSING = 'PROCESSING', 'Processing'
+        COMPLETED = 'COMPLETED', 'Completed'
+        FAILED = 'FAILED', 'Failed'
+
+    source_session = models.ForeignKey(
+        AcademicSession, on_delete=models.PROTECT, related_name='student_promotion_jobs_from'
+    )
+    source_class = models.ForeignKey(
+        Class, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_from'
+    )
+    source_class_arm = models.ForeignKey(
+        ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_from'
+    )
+    destination_session = models.ForeignKey(
+        AcademicSession, on_delete=models.PROTECT, related_name='student_promotion_jobs_to'
+    )
+    destination_class = models.ForeignKey(
+        Class, on_delete=models.PROTECT, related_name='student_promotion_jobs_to'
+    )
+    destination_class_arm = models.ForeignKey(
+        ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='student_promotion_jobs_to'
+    )
+    destination_arm_mapping = models.JSONField(default=dict, blank=True)
+    remarks = models.TextField(blank=True, null=True)
+    # The full selection is persisted once; processed_students is the durable
+    # offset, so a repeated request never replays already committed students.
+    student_ids = models.JSONField(default=list)
+    total_students = models.PositiveIntegerField(default=0)
+    processed_students = models.PositiveIntegerField(default=0)
+    chunk_size = models.PositiveSmallIntegerField(default=10)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
+    failure_message = models.TextField(blank=True, default='')
+    failure_offset = models.PositiveIntegerField(default=0)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL,
+        null=True, blank=True, related_name='student_promotion_jobs'
+    )
+    promotion_log = models.OneToOneField(
+        StudentPromotionLog, on_delete=models.CASCADE, related_name='promotion_job'
+    )
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['status', 'created_at'], name='promo_job_status_created'),
+        ]
+        verbose_name = 'Student promotion job'
+        verbose_name_plural = 'Student promotion jobs'
+
+    def __str__(self):
+        return f'Student promotion {self.pk} ({self.processed_students}/{self.total_students})'
+
+
 class StudentImportBatch(TimeStampedUUIDModel):
     class ImportType(models.TextChoices):
         STUDENT_MASTER = 'STUDENT_MASTER', 'Student master import'

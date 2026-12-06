@@ -200,7 +200,7 @@ def provision_student_account(validated_data, admin_user=None):
 
 
 @transaction.atomic
-def promote_students_service(validated_data, admin_user=None):
+def promote_students_service(validated_data, admin_user=None, promotion_log=None):
     """
     Atomically promote a selected group using bounded bulk database operations.
 
@@ -208,7 +208,7 @@ def promote_students_service(validated_data, admin_user=None):
     enrolments (compulsory subject registration and automatic confirmation)
     while avoiding per-student save hooks and their repeated database queries.
     """
-    from django.db.models import Count
+    from django.db.models import Count, F
     from apps.academics.models import ClassSubject
     from apps.students.models import StudentEnrollmentSubject
     from apps.audit.models import AuditLog, AuditAction, AuditCategory
@@ -474,25 +474,33 @@ def promote_students_service(validated_data, admin_user=None):
     log_remarks = remarks
     if destination_arms_by_source_key:
         mapping_labels = []
-        used_source_keys = {
-            str(row.class_arm_id) if row.class_arm_id else '__NO_ARM__'
-            for row in source_enrollments
-        }
         for source_key, target_arm in destination_arms_by_source_key.items():
-            if source_key in used_source_keys:
-                source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
-                mapping_labels.append(f'{source_label} -> {target_arm.name}')
+            source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
+            mapping_labels.append(f'{source_label} -> {target_arm.name}')
         log_remarks = f'{remarks}\nArm mapping: {", ".join(mapping_labels)}'
 
-    promotion_log = StudentPromotionLog.objects.create(
-        source_session=source_session,
-        destination_session=destination_session,
-        destination_class=destination_class,
-        destination_class_arm=default_destination_arm if not destination_arms_by_source_key else None,
-        promoted_students_count=len(students),
-        promoted_by=admin_user,
-        remarks=log_remarks,
-    )
+    if promotion_log is None:
+        promotion_log = StudentPromotionLog.objects.create(
+            source_session=source_session,
+            destination_session=destination_session,
+            destination_class=destination_class,
+            destination_class_arm=default_destination_arm if not destination_arms_by_source_key else None,
+            promoted_students_count=len(students),
+            promoted_by=admin_user,
+            remarks=log_remarks,
+        )
+    else:
+        # A resumable promotion job owns one audit log across all its chunks.
+        # The job row is locked by the caller, and this update is in the same
+        # transaction as the enrolment changes for the current chunk.
+        if promotion_log.promoted_students_count == 0:
+            promotion_log.remarks = log_remarks
+            promotion_log.save(update_fields=['remarks', 'updated_at'])
+        StudentPromotionLog.objects.filter(pk=promotion_log.pk).update(
+            promoted_students_count=F('promoted_students_count') + len(students),
+            updated_at=timezone.now(),
+        )
+        promotion_log.refresh_from_db(fields=['promoted_students_count'])
 
     # bulk_create/bulk_update intentionally bypass Django model signals. Write
     # equivalent per-enrolment audit rows in batches and invalidate dashboard
@@ -550,7 +558,7 @@ def promote_students_service(validated_data, admin_user=None):
         from apps.dashboard.cache import bump_dashboard_cache_version
         bump_dashboard_cache_version()
 
-    transaction.on_commit(invalidate_dashboard_cache)
+    transaction.on_commit(invalidate_dashboard_cache, robust=True)
     return promotion_log, len(students)
 
 def validate_enrollment_subject_selection(enrollment, requested_ids, for_submission=False):

@@ -1,5 +1,5 @@
 from django.contrib import admin
-from .models import Student, StudentGuardian, StudentEnrollment, StudentEnrollmentSubject, StudentDocument
+from .models import Student, StudentGuardian, StudentEnrollment, StudentEnrollmentSubject, StudentDocument, StudentPromotionJob
 
 class StudentGuardianInline(admin.TabularInline):
     model = StudentGuardian
@@ -61,3 +61,16 @@ class StudentDocumentAdmin(admin.ModelAdmin):
     list_filter = ('document_type',)
     search_fields = ('student__first_name', 'student__last_name', 'student__user__login_id', 'description')
     readonly_fields = ('id', 'created_at', 'updated_at')
+
+@admin.register(StudentPromotionJob)
+class StudentPromotionJobAdmin(admin.ModelAdmin):
+    list_display = ('id', 'source_session', 'destination_session', 'destination_class', 'status', 'processed_students', 'total_students', 'created_by', 'created_at')
+    list_filter = ('status', 'source_session', 'destination_session', 'destination_class')
+    search_fields = ('id', 'source_session__name', 'destination_session__name', 'destination_class__name')
+    readonly_fields = tuple(field.name for field in StudentPromotionJob._meta.fields)
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
