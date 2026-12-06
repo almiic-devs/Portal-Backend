@@ -144,6 +144,12 @@ class AssessmentComponent(TimeStampedUUIDModel):
         verbose_name_plural = 'Assessment Components'
         unique_together = ('academic_session', 'academic_term', 'class_obj', 'code')
         ordering = ['academic_session', 'academic_term', 'display_order', 'code']
+        indexes = [
+            models.Index(
+                fields=['academic_session', 'academic_term', 'class_obj', 'is_active', 'display_order'],
+                name='exam_comp_score_entry_idx',
+            ),
+        ]
 
     def __str__(self) -> str:
         scope = f"[{self.class_obj.name}]" if self.class_obj else "[All Classes]"
@@ -370,6 +376,12 @@ class StudentScore(TimeStampedUUIDModel):
         verbose_name_plural = 'Student Assessment Scores'
         unique_together = ('student_enrollment', 'academic_term', 'subject', 'assessment_component')
         ordering = ['student_enrollment__student__last_name', 'subject__name', 'assessment_component__display_order']
+        indexes = [
+            models.Index(
+                fields=['academic_term', 'subject', 'assessment_component', 'student_enrollment'],
+                name='score_term_sub_comp_idx',
+            ),
+        ]
 
     def __str__(self) -> str:
         val = "ABS" if self.is_absent else ("EXM" if self.is_exempted else f"{self.score}/{self.max_score_snapshot}")
@@ -498,6 +510,7 @@ class ScoreCorrectionRequest(TimeStampedUUIDModel):
         ]
         indexes = [
             models.Index(fields=['status', '-created_at'], name='exam_score_corr_status_idx'),
+            models.Index(fields=['student_score', '-created_at'], name='score_corr_student_created'),
         ]
 
     def __str__(self):

@@ -21,6 +21,24 @@ class IsExamAdminOrReadOnly(permissions.BasePermission):
         return has_any_role(request.user, {'SUPER_ADMIN', 'ADMIN'})
 
 
+class IsAssignedScoreEntryTeacher(permissions.BasePermission):
+    """Only authenticated STAFF accounts with a linked staff profile may use score entry.
+
+    Assignment scope is checked separately for the requested class, arm, subject,
+    and academic session. Administrator roles do not grant a score-sheet bypass.
+    """
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        if not has_role(user, 'STAFF') or not hasattr(user, 'staff_profile'):
+            return False
+        if request.method in permissions.SAFE_METHODS:
+            return True
+        return getattr(view, 'action', None) in {'bulk_entry', 'submit_scores'}
+
+
 class IsTeacherOrExamAdmin(permissions.BasePermission):
     """
     Allows full access to SUPER_ADMIN and ADMIN.

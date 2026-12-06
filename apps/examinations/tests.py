@@ -7,7 +7,7 @@ from django.test import SimpleTestCase, TestCase
 from django.http import HttpResponse
 from django.utils import timezone
 from django.core.management import call_command
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import ValidationError, PermissionDenied
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from apps.accounts.models import Role, User
@@ -366,7 +366,8 @@ class SubmitSubjectScoresTests(TestCase):
         admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
         admin_user.roles.add(admin_role)
 
-        with self.assertRaises(ValidationError):
+        # Administrator status alone no longer grants access to a teacher score sheet.
+        with self.assertRaises(PermissionDenied):
             submit_subject_scores(
                 academic_term_id=self.term.id,
                 class_id=self.class_obj.id,

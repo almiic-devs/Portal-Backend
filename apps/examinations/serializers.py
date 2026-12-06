@@ -516,6 +516,14 @@ class ScoreCorrectionRequestSerializer(serializers.ModelSerializer):
         student = obj.student_score.student_enrollment.student
         return f"{student.last_name}, {student.first_name} {student.middle_name or ''}".strip()
 
+class ScoreEntryComponentsQuerySerializer(serializers.Serializer):
+    """Query parameters for the teacher's applicable score-entry components."""
+    academic_term = serializers.UUIDField(required=True)
+    class_obj = serializers.UUIDField(required=True)
+    class_arm = serializers.UUIDField(required=False, allow_null=True)
+    subject = serializers.UUIDField(required=True)
+
+
 class ScoreSheetQuerySerializer(serializers.Serializer):
     """Query parameters for the assignment-scoped score sheet endpoint."""
     academic_term = serializers.UUIDField(required=True)

@@ -161,6 +161,12 @@ class StudentEnrollment(TimeStampedUUIDModel):
         verbose_name_plural = 'Student Enrollments'
         unique_together = ('student', 'academic_session')
         ordering = ['-academic_session__start_date', 'class_obj__display_order']
+        indexes = [
+            models.Index(
+                fields=['academic_session', 'class_obj', 'status', 'class_arm'],
+                name='enr_sess_class_status_arm',
+            ),
+        ]
 
     def clean(self):
         super().clean()

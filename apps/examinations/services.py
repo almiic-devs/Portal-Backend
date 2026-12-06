@@ -2,6 +2,7 @@ from decimal import Decimal, ROUND_HALF_UP
 from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
+from apps.accounts.role_utils import has_role
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, Subject
@@ -33,19 +34,19 @@ def is_admin_user(user) -> bool:
 
 
 def verify_teacher_subject_authority(user, academic_session, class_obj, subject, class_arm=None):
-    """
-    Enforce the exact teaching assignment tuple.
+    """Enforce the exact active subject-teacher assignment for every score-entry operation.
+
+    Administrator privileges never grant access to a teacher score sheet. A user
+    who also holds an administrator role may proceed only if they are an active
+    STAFF account with their own matching subject-teacher assignment.
 
     A class-wide assignment (class_arm=None) can access any arm in the class.
     An arm-specific assignment must explicitly supply that arm; omitting the
     arm must never widen access to the whole class.
     """
-    if is_admin_user(user):
-        return True
-
-    if not hasattr(user, 'staff_profile'):
+    if not user or not user.is_authenticated or not has_role(user, 'STAFF') or not hasattr(user, 'staff_profile'):
         raise PermissionDenied(
-            "Only authorized teaching staff or administrators can perform this operation."
+            "Only an assigned teaching staff member can access or submit this score sheet."
         )
 
     if class_arm and class_arm.class_obj_id != class_obj.id:
@@ -56,7 +57,13 @@ def verify_teacher_subject_authority(user, academic_session, class_obj, subject,
         academic_session=academic_session,
         class_obj=class_obj,
         subject=subject,
+        assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
         is_active=True,
+        staff__user__is_active=True,
+        class_obj__is_active=True,
+        subject__is_active=True,
+    ).filter(
+        Q(class_arm__isnull=True) | Q(class_arm__is_active=True)
     )
 
     if class_arm:

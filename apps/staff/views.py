@@ -34,6 +34,7 @@ from .serializers import (
     StaffProvisioningSerializer,
     StaffEmploymentSerializer,
     TeacherAssignmentSerializer,
+    TeacherAssignmentListSerializer,
     StaffQualificationSerializer,
     StaffDocumentSerializer
 )
@@ -341,6 +342,46 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     search_fields = ['staff__first_name', 'staff__last_name', 'class_obj__name', 'subject__name']
     ordering_fields = ['academic_session', 'class_obj__display_order']
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='my-score-entry-assignments',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def my_score_entry_assignments(self, request):
+        """Return only this staff member's active subject-teaching assignments.
+
+        This compact endpoint is dedicated to the staff score-entry workspace.
+        It intentionally does not use the administrator-wide assignment list,
+        even when the authenticated user also has an administrator role.
+        """
+        if not has_role(request.user, 'STAFF') or not hasattr(request.user, 'staff_profile'):
+            return Response(
+                {'detail': 'Only authenticated staff members can access their score-entry assignments.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
+        assignments = TeacherAssignment.objects.filter(
+            staff_id=request.user.staff_profile.pk,
+            staff__user__is_active=True,
+            is_active=True,
+            assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+            subject__isnull=False,
+            subject__is_active=True,
+            class_obj__is_active=True,
+            academic_session__isnull=False,
+        ).filter(
+            Q(class_arm__isnull=True) | Q(class_arm__is_active=True)
+        ).select_related(
+            'staff__user', 'academic_session', 'class_obj', 'class_arm', 'subject'
+        ).order_by(
+            '-academic_session__start_date', 'class_obj__display_order',
+            'class_arm__name', 'subject__name',
+        )
+
+        serializer = TeacherAssignmentListSerializer(assignments, many=True)
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
     def get_queryset(self):
         user = self.request.user

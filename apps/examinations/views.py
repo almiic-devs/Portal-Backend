@@ -7,7 +7,7 @@ from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.db import transaction
-from django.db.models import Q, Prefetch
+from django.db.models import Q, Prefetch, Exists, OuterRef, Subquery
 from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.shortcuts import get_object_or_404
@@ -57,6 +57,7 @@ from .serializers import (
     ScoreCorrectionRequestSerializer,
     ScoreCorrectionReviewSerializer,
     ScoreSheetQuerySerializer,
+    ScoreEntryComponentsQuerySerializer,
     ReportCardAssessmentUpdateSerializer,
 )
 from .schemas import (
@@ -77,7 +78,7 @@ from .filters import (
 )
 from .permissions import (
     IsExamAdminOrReadOnly,
-    IsTeacherOrExamAdmin,
+    IsAssignedScoreEntryTeacher,
     CanAccessResultRecord,
     CanManageClassTeacherReportCard,
     IsTeachingStaff,
@@ -214,6 +215,42 @@ class AssessmentComponentViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'code']
     ordering_fields = ['display_order', 'weight_percentage']
 
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='for-score-entry',
+        permission_classes=[permissions.IsAuthenticated, IsAssignedScoreEntryTeacher],
+    )
+    def for_score_entry(self, request):
+        """Return only the components actually applicable to this teacher's assignment."""
+        query = ScoreEntryComponentsQuerySerializer(data=request.query_params)
+        query.is_valid(raise_exception=True)
+        data = query.validated_data
+
+        academic_term = get_object_or_404(
+            AcademicTerm.objects.select_related('session'), pk=data['academic_term']
+        )
+        class_obj = get_object_or_404(Class, pk=data['class_obj'])
+        subject = get_object_or_404(Subject, pk=data['subject'])
+        class_arm = get_object_or_404(ClassArm, pk=data['class_arm']) if data.get('class_arm') else None
+
+        if class_arm and class_arm.class_obj_id != class_obj.id:
+            raise ValidationError({'class_arm': 'The selected class arm does not belong to this class.'})
+
+        verify_teacher_subject_authority(
+            request.user, academic_term.session, class_obj, subject, class_arm
+        )
+        if not class_obj.class_subjects.filter(subject=subject, is_active=True, subject__is_active=True).exists():
+            raise ValidationError({'subject': 'The selected subject is not active for this class.'})
+
+        components = get_applicable_components(
+            academic_term.session, academic_term, class_obj
+        ).select_related('academic_session', 'academic_term', 'class_obj')
+        return Response(
+            AssessmentComponentSerializer(components, many=True).data,
+            status=status.HTTP_200_OK,
+        )
+
 
 @extend_schema_view(
     list=extend_schema(
@@ -305,7 +342,7 @@ class PassMarkConfigurationViewSet(viewsets.ModelViewSet):
     list=extend_schema(
         tags=['Examinations - Score Entry'],
         summary='List student raw assessment scores',
-        description='Admins view all scores; Teachers automatically view scores scoped to their active TeacherAssignments.',
+        description='Only authenticated STAFF accounts with a linked profile can access score records, and only within their own active subject-teacher assignments. Administrator roles do not grant score-sheet access.',
     ),
     retrieve=extend_schema(
         tags=['Examinations - Score Entry'],
@@ -338,7 +375,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
         'assessment_component',
     ).all()
     serializer_class = StudentScoreSerializer
-    permission_classes = [permissions.IsAuthenticated, IsTeacherOrExamAdmin]
+    permission_classes = [permissions.IsAuthenticated, IsAssignedScoreEntryTeacher]
     filterset_class = StudentScoreFilter
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     search_fields = [
@@ -392,7 +429,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             academic_term.session, academic_term, class_obj
         ).filter(pk=component.pk).exists():
             raise ValidationError({"assessment_component": "Component is not active for this class and term."})
-        if not class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
+        if not class_obj.class_subjects.filter(subject=subject, is_active=True, subject__is_active=True).exists():
             raise ValidationError({"subject": "The selected subject is not active for this class."})
 
         verify_teacher_subject_authority(
@@ -407,7 +444,12 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             academic_session=academic_term.session,
             class_obj=class_obj,
             status__in=enrollment_statuses,
-        ).select_related('student__user', 'class_arm').order_by(
+        ).select_related('student__user', 'class_arm').only(
+            'id', 'student_id', 'class_arm_id',
+            'student__first_name', 'student__last_name', 'student__middle_name',
+            'student__user__login_id',
+            'class_arm__id', 'class_arm__name',
+        ).order_by(
             'student__last_name', 'student__first_name'
         )
         if class_arm:
@@ -428,23 +470,20 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             existing_scores_qs = existing_scores_qs.filter(
                 student_enrollment__class_arm=class_arm
             )
-        existing_scores = existing_scores_qs.only(
+        latest_correction = ScoreCorrectionRequest.objects.filter(
+            student_score_id=OuterRef('pk'),
+        ).order_by('-created_at', '-id')
+        existing_scores = existing_scores_qs.annotate(
+            latest_correction_id=Subquery(latest_correction.values('id')[:1]),
+            latest_correction_status=Subquery(latest_correction.values('status')[:1]),
+            latest_correction_review_reason=Subquery(latest_correction.values('review_reason')[:1]),
+        ).only(
             'id', 'student_enrollment_id', 'score', 'is_absent',
             'is_exempted', 'remarks', 'status', 'submitted_at', 'max_score_snapshot',
         )
         score_by_enrollment = {
             score.student_enrollment_id: score for score in existing_scores
         }
-        score_ids = [score.id for score in score_by_enrollment.values()]
-        latest_correction_by_score = {}
-        if score_ids:
-            correction_rows = ScoreCorrectionRequest.objects.filter(
-                student_score_id__in=score_ids,
-            ).only(
-                'id', 'student_score_id', 'status', 'review_reason', 'created_at',
-            ).order_by('student_score_id', '-created_at')
-            for correction in correction_rows:
-                latest_correction_by_score.setdefault(correction.student_score_id, correction)
 
         rows = []
         for enrollment in enrollment_rows:
@@ -467,12 +506,10 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
                 "status": score.status if score else None,
                 "submitted_at": score.submitted_at.isoformat() if score and score.submitted_at else None,
                 "max_score_snapshot": str(score.max_score_snapshot) if score else None,
-                "latest_correction_id": str(latest_correction_by_score[score.id].id)
-                    if score and score.id in latest_correction_by_score else None,
-                "latest_correction_status": latest_correction_by_score[score.id].status
-                    if score and score.id in latest_correction_by_score else None,
-                "latest_correction_review_reason": latest_correction_by_score[score.id].review_reason
-                    if score and score.id in latest_correction_by_score else None,
+                "latest_correction_id": str(score.latest_correction_id)
+                    if score and score.latest_correction_id else None,
+                "latest_correction_status": score.latest_correction_status if score else None,
+                "latest_correction_review_reason": score.latest_correction_review_reason if score else None,
             })
 
         return Response({
@@ -583,33 +620,30 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
     def get_queryset(self):
         user = self.request.user
         qs = super().get_queryset()
-        if user.is_superuser or has_any_role(user, {'SUPER_ADMIN', 'ADMIN'}):
-            return qs
-        if hasattr(user, 'staff_profile'):
-            # Keep each assignment's session/class/subject/arm tuple intact.
-            # Separate IN filters create a cross-product and can expose scores
-            # for class/subject combinations the teacher was never assigned.
-            assignments = TeacherAssignment.objects.filter(
-                staff=user.staff_profile,
-                is_active=True,
-                subject__isnull=False,
-            ).values_list(
-                'academic_session_id', 'class_obj_id', 'class_arm_id', 'subject_id'
-            )
+        if not has_role(user, 'STAFF') or not hasattr(user, 'staff_profile'):
+            return qs.none()
 
-            assignment_scope = Q(pk__in=[])
-            for session_id, class_id, class_arm_id, subject_id in assignments:
-                scope = Q(
-                    student_enrollment__academic_session_id=session_id,
-                    student_enrollment__class_obj_id=class_id,
-                    subject_id=subject_id,
-                )
-                if class_arm_id:
-                    scope &= Q(student_enrollment__class_arm_id=class_arm_id)
-                assignment_scope |= scope
-
-            return qs.filter(assignment_scope)
-        return qs.none()
+        # Keep the assignment tuple correlated in SQL. This avoids materialising
+        # every assignment and constructing a large OR expression per teacher.
+        # Administrator roles do not widen this queryset; only the user's own
+        # active subject-teacher assignments can expose score records.
+        assigned_scope = TeacherAssignment.objects.filter(
+            staff_id=user.staff_profile.pk,
+            academic_session_id=OuterRef('student_enrollment__academic_session_id'),
+            class_obj_id=OuterRef('student_enrollment__class_obj_id'),
+            subject_id=OuterRef('subject_id'),
+            assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+            is_active=True,
+            staff__user__is_active=True,
+            class_obj__is_active=True,
+            subject__is_active=True,
+        ).filter(
+            Q(class_arm__isnull=True, class_obj__is_active=True)
+            | Q(class_arm_id=OuterRef('student_enrollment__class_arm_id'), class_arm__is_active=True)
+        )
+        return qs.annotate(
+            _has_active_score_assignment=Exists(assigned_scope)
+        ).filter(_has_active_score_assignment=True)
 
     @extend_schema(
         tags=['Examinations - Score Entry'],
