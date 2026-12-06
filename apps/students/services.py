@@ -201,74 +201,138 @@ def provision_student_account(validated_data, admin_user=None):
 
 @transaction.atomic
 def promote_students_service(validated_data, admin_user=None):
-    """Atomically promote a selected student group, optionally mapping source arms to destination arms."""
-    source_session_value = validated_data['source_session']
-    destination_session_value = validated_data['destination_session']
-    destination_class_value = validated_data['destination_class']
-    source_session = source_session_value if isinstance(source_session_value, AcademicSession) else AcademicSession.objects.get(pk=source_session_value)
-    destination_session = destination_session_value if isinstance(destination_session_value, AcademicSession) else AcademicSession.objects.get(pk=destination_session_value)
-    destination_class = destination_class_value if isinstance(destination_class_value, Class) else Class.objects.get(pk=destination_class_value)
+    """
+    Atomically promote a selected group using bounded bulk database operations.
+
+    The implementation deliberately mirrors StudentEnrollment.save() for new
+    enrolments (compulsory subject registration and automatic confirmation)
+    while avoiding per-student save hooks and their repeated database queries.
+    """
+    from django.db.models import Count
+    from apps.academics.models import ClassSubject
+    from apps.students.models import StudentEnrollmentSubject
+    from apps.audit.models import AuditLog, AuditAction, AuditCategory
+    from django.contrib.contenttypes.models import ContentType
+    from apps.audit.middleware import get_current_ip, get_current_user_agent
+    from apps.audit.services import capture_model_state
+
+    source_session = validated_data['source_session']
+    destination_session = validated_data['destination_session']
+    destination_class = validated_data['destination_class']
     destination_arm_value = validated_data.get('destination_class_arm')
     destination_arm_mapping = validated_data.get('destination_arm_mapping') or {}
     remarks = validated_data.get('remarks', 'Promoted to new academic session.')
 
-    if source_session.id == destination_session.id:
+    if source_session.pk == destination_session.pk:
         raise ValidationError('Source and destination academic sessions cannot be the same.')
     if not destination_class.is_active:
         raise ValidationError('The destination class is inactive.')
 
-    student_values = validated_data['student_ids']
-    students = [
-        value if isinstance(value, Student) else Student.objects.get(pk=value)
-        for value in student_values
+    supplied_students = validated_data['student_ids']
+    student_ids = [
+        value.pk if isinstance(value, Student) else value
+        for value in supplied_students
     ]
-    student_ids = [student.pk for student in students]
     if len(student_ids) != len(set(student_ids)):
         raise ValidationError({'student_ids': 'A student can only be included once in a promotion request.'})
-    inactive = [student for student in students if student.status != Student.StatusChoices.ACTIVE]
+
+    # Lock the student rows once. This prevents two concurrent requests from
+    # promoting the same student into different destination sessions.
+    locked_students = list(
+        Student.objects.select_for_update(of=('self',))
+        .filter(pk__in=student_ids)
+        .select_related('user')
+    )
+    students_by_id = {student.pk: student for student in locked_students}
+    missing_students = [str(student_id) for student_id in student_ids if student_id not in students_by_id]
+    if missing_students:
+        raise ValidationError({'student_ids': f'Student records no longer exist: {", ".join(missing_students)}'})
+
+    students = [students_by_id[student_id] for student_id in student_ids]
+    inactive = [student.user.login_id or str(student.pk) for student in students
+                if student.status != Student.StatusChoices.ACTIVE]
     if inactive:
-        raise ValidationError({'student_ids': f'Inactive students cannot be promoted: {", ".join(str(item) for item in inactive)}'})
-    existing_destination_ids = set(StudentEnrollment.objects.filter(
-        student_id__in=student_ids,
-        academic_session=destination_session,
-    ).values_list('student_id', flat=True))
-    if existing_destination_ids:
         raise ValidationError({
-            'student_ids': 'These students already have an enrollment record in the destination session: '
-            + ', '.join(str(value) for value in existing_destination_ids)
+            'student_ids': f'Inactive students cannot be promoted: {", ".join(inactive)}'
         })
 
     active_statuses = [
         StudentEnrollment.EnrollmentStatus.ENROLLED,
         StudentEnrollment.EnrollmentStatus.REPEATING,
     ]
-    source_enrollments = list(StudentEnrollment.objects.select_for_update(of=('self',)).filter(
-        student_id__in=student_ids,
-        academic_session=source_session,
-        status__in=active_statuses,
-    ).select_related('class_arm', 'class_obj'))
+
+    # Lock and fetch all source enrolments in one query.
+    source_enrollments = list(
+        StudentEnrollment.objects.select_for_update(of=('self',))
+        .filter(
+            student_id__in=student_ids,
+            academic_session=source_session,
+            status__in=active_statuses,
+        )
+        .select_related('student__user', 'academic_session', 'class_obj', 'class_arm')
+    )
     source_by_student = {row.student_id: row for row in source_enrollments}
     missing = [str(student_id) for student_id in student_ids if student_id not in source_by_student]
     if missing:
-        raise ValidationError({'student_ids': f'Students without an active source-session enrollment: {", ".join(missing)}'})
+        raise ValidationError({
+            'student_ids': f'Students without an active source-session enrollment: {", ".join(missing)}'
+        })
 
-    if validated_data.get('source_class'):
-        source_class_value = validated_data['source_class']
-        source_class = source_class_value if isinstance(source_class_value, Class) else Class.objects.get(pk=source_class_value)
-        source_arm_value = validated_data.get('source_class_arm')
-        source_arm = source_arm_value if isinstance(source_arm_value, ClassArm) else (ClassArm.objects.get(pk=source_arm_value) if source_arm_value else None)
+    # Recheck destination duplicates inside the transaction; serializer checks
+    # alone are not sufficient when concurrent requests are possible.
+    existing_destination_ids = set(
+        StudentEnrollment.objects.filter(
+            student_id__in=student_ids,
+            academic_session=destination_session,
+        ).values_list('student_id', flat=True)
+    )
+    if existing_destination_ids:
+        raise ValidationError({
+            'student_ids': 'These students already have an enrollment record in the destination session: '
+            + ', '.join(str(value) for value in existing_destination_ids)
+        })
+
+    source_class = validated_data.get('source_class')
+    source_arm = validated_data.get('source_class_arm')
+    if source_arm and source_class and source_arm.class_obj_id != source_class.pk:
+        raise ValidationError({'source_class_arm': 'The source arm does not belong to the selected source class.'})
+    if source_arm and not source_class:
+        raise ValidationError({'source_class': 'Select a source class when filtering by source arm.'})
+    if source_class:
         outside = [
             str(student_id) for student_id, enrollment in source_by_student.items()
-            if enrollment.class_obj_id != source_class.id
-            or (source_arm and enrollment.class_arm_id != source_arm.id)
+            if enrollment.class_obj_id != source_class.pk
+            or (source_arm and enrollment.class_arm_id != source_arm.pk)
         ]
         if outside:
-            raise ValidationError({'student_ids': f'Students outside the selected source class/arm: {", ".join(outside)}'})
+            raise ValidationError({
+                'student_ids': f'Students outside the selected source class/arm: {", ".join(outside)}'
+            })
+
+    # Lock every destination arm in one query, then validate class ownership.
+    target_arm_ids = set()
+    if destination_arm_value:
+        target_arm_ids.add(
+            destination_arm_value.pk if isinstance(destination_arm_value, ClassArm)
+            else destination_arm_value
+        )
+    for target_value in destination_arm_mapping.values():
+        target_arm_ids.add(target_value.pk if isinstance(target_value, ClassArm) else target_value)
+
+    locked_arms = {}
+    if target_arm_ids:
+        locked_arms = ClassArm.objects.select_for_update(of=('self',)).filter(
+            pk__in=target_arm_ids
+        ).select_related('class_obj').in_bulk()
+
+    if len(locked_arms) != len(target_arm_ids):
+        raise ValidationError({'destination_class_arm': 'One or more selected destination arms no longer exist.'})
 
     default_destination_arm = None
     if destination_arm_value:
-        default_destination_arm = destination_arm_value if isinstance(destination_arm_value, ClassArm) else ClassArm.objects.select_for_update().get(pk=destination_arm_value)
-        if default_destination_arm.class_obj_id != destination_class.id or not default_destination_arm.is_active:
+        arm_id = destination_arm_value.pk if isinstance(destination_arm_value, ClassArm) else destination_arm_value
+        default_destination_arm = locked_arms[arm_id]
+        if default_destination_arm.class_obj_id != destination_class.pk or not default_destination_arm.is_active:
             raise ValidationError('The destination class arm is invalid or inactive.')
 
     destination_arms_by_source_key = {}
@@ -276,8 +340,9 @@ def promote_students_service(validated_data, admin_user=None):
         if default_destination_arm:
             raise ValidationError('Use either a single destination arm or an arm mapping, not both.')
         for source_key, target_value in destination_arm_mapping.items():
-            target_arm = target_value if isinstance(target_value, ClassArm) else ClassArm.objects.select_for_update().get(pk=target_value)
-            if target_arm.class_obj_id != destination_class.id or not target_arm.is_active:
+            arm_id = target_value.pk if isinstance(target_value, ClassArm) else target_value
+            target_arm = locked_arms[arm_id]
+            if target_arm.class_obj_id != destination_class.pk or not target_arm.is_active:
                 raise ValidationError(f'Destination arm {target_arm} is not an active arm of the destination class.')
             destination_arms_by_source_key[str(source_key)] = target_arm
 
@@ -288,65 +353,138 @@ def promote_students_service(validated_data, admin_user=None):
             source_key = str(source_enrollment.class_arm_id) if source_enrollment.class_arm_id else '__NO_ARM__'
             target_arm = destination_arms_by_source_key.get(source_key)
             if not target_arm:
-                raise ValidationError({'destination_arm_mapping': f'Missing destination arm mapping for source group {source_key}.'})
+                raise ValidationError({
+                    'destination_arm_mapping': f'Missing destination arm mapping for source group {source_key}.'
+                })
         else:
             target_arm = default_destination_arm
         destination_arm_for_student[student_id] = target_arm
         if target_arm:
-            grouped_target_counts[target_arm.id] = grouped_target_counts.get(target_arm.id, 0) + 1
+            grouped_target_counts[target_arm.pk] = grouped_target_counts.get(target_arm.pk, 0) + 1
 
-    for target_arm_id, group_count in grouped_target_counts.items():
-        target_arm = ClassArm.objects.select_for_update().get(pk=target_arm_id)
-        current_count = StudentEnrollment.objects.filter(
-            academic_session=destination_session,
-            class_arm=target_arm,
-            status__in=active_statuses,
-        ).count()
-        if current_count + group_count > target_arm.capacity:
-            raise ValidationError({
-                'destination_class_arm': f'Destination arm {target_arm.name} does not have enough remaining capacity.'
-            })
+    # Aggregate destination occupancy once, after locking the arm rows. This
+    # replaces one COUNT query and one model validation per student.
+    if grouped_target_counts:
+        existing_counts = dict(
+            StudentEnrollment.objects.filter(
+                academic_session=destination_session,
+                class_arm_id__in=grouped_target_counts.keys(),
+                status__in=active_statuses,
+            )
+            .values('class_arm_id')
+            .annotate(total=Count('id'))
+            .values_list('class_arm_id', 'total')
+        )
+        for target_arm_id, group_count in grouped_target_counts.items():
+            target_arm = locked_arms[target_arm_id]
+            if existing_counts.get(target_arm_id, 0) + group_count > target_arm.capacity:
+                raise ValidationError({
+                    'destination_class_arm': f'Destination arm {target_arm.name} does not have enough remaining capacity.'
+                })
+
+    # Resolve the destination term once, preserving the previous FIRST-term
+    # preference and fallback to the session's first configured term.
+    destination_terms = list(destination_session.terms.all())
+    destination_term = next(
+        (term for term in destination_terms if term.name == 'FIRST'),
+        destination_terms[0] if destination_terms else None,
+    )
+
+    # Reproduce StudentEnrollment.save()'s automatic compulsory-subject
+    # registration and auto-confirmation rules using one class-subject query.
+    class_subjects = list(
+        ClassSubject.objects.filter(
+            class_obj=destination_class,
+            is_active=True,
+            subject__is_active=True,
+        ).select_related('subject').order_by('display_order', 'subject__name')
+    )
+    track_plans = {}
+    for track in {source_by_student[student_id].academic_track for student_id in student_ids}:
+        applicable_links = [link for link in class_subjects if link.is_available_for_track(track)]
+        required_links = [link for link in applicable_links if link.is_required_for_track(track)]
+        optional_count = sum(1 for link in applicable_links if not link.is_required_for_track(track))
+        has_required_choice = any(
+            link.choice_group and link.choice_group_min_select > 0
+            for link in applicable_links
+        )
+        needs_student_selection = (
+            optional_count > 0
+            or has_required_choice
+            or len(required_links) < destination_class.get_minimum_subject_count(track)
+        )
+        track_plans[track] = (required_links, needs_student_selection)
 
     today = datetime.date.today()
-    for student in students:
-        source_enrollment = source_by_student[student.id]
-        target_arm = destination_arm_for_student[student.id]
-        source_enrollment.status = StudentEnrollment.EnrollmentStatus.COMPLETED
-        source_enrollment.save(update_fields=['status'])
+    now = timezone.now()
+    source_previous_status = {row.pk: row.status for row in source_enrollments}
 
-        destination_enrollment, created = StudentEnrollment.objects.get_or_create(
+    # Update source enrolments in one statement. bulk_update bypasses model
+    # signals, so equivalent immutable audit records are written explicitly below.
+    for source_enrollment in source_enrollments:
+        source_enrollment.status = StudentEnrollment.EnrollmentStatus.COMPLETED
+        source_enrollment.updated_at = now
+    StudentEnrollment.objects.bulk_update(
+        source_enrollments,
+        ['status', 'updated_at'],
+        batch_size=500,
+    )
+
+    destination_enrollments = []
+    subject_registration_rows = []
+    for student in students:
+        source_enrollment = source_by_student[student.pk]
+        target_arm = destination_arm_for_student[student.pk]
+        required_links, needs_student_selection = track_plans[source_enrollment.academic_track]
+        destination_enrollment = StudentEnrollment(
             student=student,
             academic_session=destination_session,
-            defaults={
-                'academic_term': destination_session.terms.filter(name='FIRST').first() or destination_session.terms.first(),
-                'class_obj': destination_class,
-                'class_arm': target_arm,
-                'enrollment_date': today,
-                'status': StudentEnrollment.EnrollmentStatus.ENROLLED,
-                'enrollment_type': StudentEnrollment.EnrollmentType.PROMOTION,
-                'academic_track': source_enrollment.academic_track,
-                'remarks': remarks,
-            },
+            academic_term=destination_term,
+            class_obj=destination_class,
+            class_arm=target_arm,
+            enrollment_date=today,
+            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+            enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION,
+            academic_track=source_enrollment.academic_track,
+            remarks=remarks,
+            subjects_submitted=not needs_student_selection,
+            subjects_confirmed=not needs_student_selection,
+            subjects_submitted_at=None if needs_student_selection else now,
         )
-        if not created:
-            destination_enrollment.class_obj = destination_class
-            destination_enrollment.class_arm = target_arm
-            destination_enrollment.status = StudentEnrollment.EnrollmentStatus.ENROLLED
-            destination_enrollment.enrollment_type = StudentEnrollment.EnrollmentType.PROMOTION
-            destination_enrollment.academic_track = source_enrollment.academic_track
-            destination_enrollment.remarks = remarks
-        destination_enrollment.full_clean()
-        destination_enrollment.save()
+        destination_enrollments.append(destination_enrollment)
+
+    StudentEnrollment.objects.bulk_create(destination_enrollments, batch_size=500)
+
+    for enrollment in destination_enrollments:
+        required_links, _needs_student_selection = track_plans[enrollment.academic_track]
+        subject_registration_rows.extend(
+            StudentEnrollmentSubject(
+                student_enrollment=enrollment,
+                class_subject=class_subject,
+            )
+            for class_subject in required_links
+        )
+    if subject_registration_rows:
+        StudentEnrollmentSubject.objects.bulk_create(
+            subject_registration_rows,
+            batch_size=1000,
+            ignore_conflicts=True,
+        )
 
     log_remarks = remarks
     if destination_arms_by_source_key:
         mapping_labels = []
+        used_source_keys = {
+            str(row.class_arm_id) if row.class_arm_id else '__NO_ARM__'
+            for row in source_enrollments
+        }
         for source_key, target_arm in destination_arms_by_source_key.items():
-            source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
-            mapping_labels.append(f'{source_label} -> {target_arm.name}')
+            if source_key in used_source_keys:
+                source_label = 'No source arm' if source_key == '__NO_ARM__' else source_key
+                mapping_labels.append(f'{source_label} -> {target_arm.name}')
         log_remarks = f'{remarks}\nArm mapping: {", ".join(mapping_labels)}'
 
-    log = StudentPromotionLog.objects.create(
+    promotion_log = StudentPromotionLog.objects.create(
         source_session=source_session,
         destination_session=destination_session,
         destination_class=destination_class,
@@ -355,7 +493,65 @@ def promote_students_service(validated_data, admin_user=None):
         promoted_by=admin_user,
         remarks=log_remarks,
     )
-    return log, len(students)
+
+    # bulk_create/bulk_update intentionally bypass Django model signals. Write
+    # equivalent per-enrolment audit rows in batches and invalidate dashboard
+    # aggregates once after the transaction commits.
+    content_type = ContentType.objects.get_for_model(StudentEnrollment)
+    actor_identifier = (
+        getattr(admin_user, 'login_id', None)
+        or getattr(admin_user, 'email', None)
+        or (str(admin_user.pk) if admin_user else 'SYSTEM')
+    )
+    ip_address = get_current_ip()
+    user_agent = get_current_user_agent()
+    audit_metadata = {
+        'operation': 'bulk_student_promotion',
+        'promotion_log_id': str(promotion_log.pk),
+        'source_session_id': str(source_session.pk),
+        'destination_session_id': str(destination_session.pk),
+    }
+    audit_rows = []
+    for source_enrollment in source_enrollments:
+        audit_rows.append(AuditLog(
+            actor=admin_user,
+            actor_identifier=actor_identifier,
+            action=AuditAction.UPDATE,
+            category=AuditCategory.STUDENTS,
+            content_type=content_type,
+            object_id=str(source_enrollment.pk),
+            object_repr=str(source_enrollment)[:255],
+            description=f'Updated Student Enrollment: {source_enrollment}',
+            previous_values={'status': source_previous_status[source_enrollment.pk]},
+            new_values={'status': StudentEnrollment.EnrollmentStatus.COMPLETED},
+            metadata=audit_metadata,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        ))
+    for enrollment in destination_enrollments:
+        audit_rows.append(AuditLog(
+            actor=admin_user,
+            actor_identifier=actor_identifier,
+            action=AuditAction.CREATE,
+            category=AuditCategory.STUDENTS,
+            content_type=content_type,
+            object_id=str(enrollment.pk),
+            object_repr=str(enrollment)[:255],
+            description=f'Created Student Enrollment: {enrollment}',
+            new_values=capture_model_state(enrollment),
+            metadata=audit_metadata,
+            ip_address=ip_address,
+            user_agent=user_agent,
+        ))
+    if audit_rows:
+        AuditLog.objects.bulk_create(audit_rows, batch_size=500)
+
+    def invalidate_dashboard_cache():
+        from apps.dashboard.cache import bump_dashboard_cache_version
+        bump_dashboard_cache_version()
+
+    transaction.on_commit(invalidate_dashboard_cache)
+    return promotion_log, len(students)
 
 def validate_enrollment_subject_selection(enrollment, requested_ids, for_submission=False):
     """Validate a selection against the student's academic track and class rules."""

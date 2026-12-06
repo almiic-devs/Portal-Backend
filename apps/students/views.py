@@ -2,7 +2,7 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.exceptions import MethodNotAllowed, ValidationError
+from rest_framework.exceptions import MethodNotAllowed, ValidationError, PermissionDenied
 from drf_spectacular.utils import extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
@@ -11,7 +11,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework.filters import SearchFilter, OrderingFilter
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
-from apps.accounts.profile_permissions import assert_can_edit_user_profile
+from apps.accounts.profile_permissions import assert_can_edit_user_profile, is_super_admin_account
 from .models import Student, StudentGuardian, StudentEnrollment, StudentDocument
 from .serializers import (
     StudentSerializer,
@@ -176,8 +176,24 @@ class StudentViewSet(viewsets.ModelViewSet):
         """
         serializer = StudentPromotionSerializer(data=request.data)
         if serializer.is_valid():
-            for student in serializer.validated_data.get('student_ids', []):
-                assert_can_edit_user_profile(request.user, student.user)
+            selected_student_ids = [
+                student.pk if isinstance(student, Student) else student
+                for student in serializer.validated_data.get('student_ids', [])
+            ]
+            # The hierarchy rule is checked with one query instead of calling
+            # assert_can_edit_user_profile once per student in a large batch.
+            if not is_super_admin_account(request.user):
+                protected_login_ids = list(
+                    Student.objects.filter(
+                        pk__in=selected_student_ids,
+                        user__roles__name='SUPER_ADMIN',
+                    ).values_list('user__login_id', flat=True)
+                )
+                if protected_login_ids:
+                    raise PermissionDenied(
+                        'An ADMIN account cannot promote a SUPER_ADMIN student profile: '
+                        + ', '.join(protected_login_ids)
+                    )
             log, count = serializer.save(admin_user=request.user)
             return Response({
                 "success": True,

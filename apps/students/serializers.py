@@ -1,5 +1,6 @@
 import json
 from django.db import transaction
+from django.db.models import Count
 from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -358,16 +359,18 @@ class StudentPromotionSerializer(serializers.Serializer):
     source_class = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=False)
     source_class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
     destination_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), required=True)
+    # Resolve student UUIDs in one batched query during validate(), rather than
+    # performing one PrimaryKeyRelatedField lookup per student.
     student_ids = serializers.ListField(
-        child=serializers.PrimaryKeyRelatedField(queryset=Student.objects.all()),
+        child=serializers.UUIDField(),
         required=True,
         min_length=1,
-        help_text="List of student UUIDs to promote"
+        help_text="List of student UUIDs to promote",
     )
     destination_class = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True), required=True)
     destination_class_arm = serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True), required=False, allow_null=True)
     destination_arm_mapping = serializers.DictField(
-        child=serializers.PrimaryKeyRelatedField(queryset=ClassArm.objects.filter(is_active=True)),
+        child=serializers.UUIDField(),
         required=False,
     )
     remarks = serializers.CharField(required=False, allow_blank=True)
@@ -375,28 +378,58 @@ class StudentPromotionSerializer(serializers.Serializer):
     def validate(self, attrs):
         if attrs['source_session'].id == attrs['destination_session'].id:
             raise serializers.ValidationError("Source and destination academic sessions cannot be the same.")
+
+        destination_class = attrs['destination_class']
         destination_arm = attrs.get('destination_class_arm')
-        destination_arm_mapping = attrs.get('destination_arm_mapping') or {}
-        if destination_arm_mapping and destination_arm:
+        raw_arm_mapping = attrs.get('destination_arm_mapping') or {}
+        if raw_arm_mapping and destination_arm:
             raise serializers.ValidationError({
                 'destination_class_arm': 'Use either one destination arm or a source-to-destination arm mapping, not both.'
             })
-        for mapped_arm in destination_arm_mapping.values():
-            if mapped_arm.class_obj_id != attrs['destination_class'].id:
-                raise serializers.ValidationError({
-                    'destination_arm_mapping': 'Every mapped destination arm must belong to the selected destination class.'
-                })
-        if destination_arm and destination_arm.class_obj_id != attrs['destination_class'].id:
+        if destination_arm and (
+            destination_arm.class_obj_id != destination_class.id or not destination_arm.is_active
+        ):
             raise serializers.ValidationError({
-                'destination_class_arm': 'The selected class arm does not belong to the destination class.'
+                'destination_class_arm': 'The selected class arm must be active and belong to the destination class.'
             })
 
-        student_ids = [student.id for student in attrs['student_ids']]
+        # Resolve all destination arm IDs with one query, preserving the
+        # source-arm-key -> ClassArm mapping expected by the promotion service.
+        destination_arm_mapping = {}
+        if raw_arm_mapping:
+            mapping_arm_ids = set(raw_arm_mapping.values())
+            arms_by_id = ClassArm.objects.filter(pk__in=mapping_arm_ids).in_bulk()
+            missing_arm_ids = mapping_arm_ids - set(arms_by_id)
+            if missing_arm_ids:
+                raise serializers.ValidationError({
+                    'destination_arm_mapping': 'One or more destination arms no longer exist.'
+                })
+            for source_key, arm_id in raw_arm_mapping.items():
+                mapped_arm = arms_by_id[arm_id]
+                if mapped_arm.class_obj_id != destination_class.id or not mapped_arm.is_active:
+                    raise serializers.ValidationError({
+                        'destination_arm_mapping': 'Every mapped destination arm must be active and belong to the selected destination class.'
+                    })
+                destination_arm_mapping[str(source_key)] = mapped_arm
+        attrs['destination_arm_mapping'] = destination_arm_mapping
+
+        student_ids = attrs['student_ids']
         if len(student_ids) != len(set(student_ids)):
             raise serializers.ValidationError({'student_ids': 'A student can only be included once in a promotion request.'})
+
+        # One batched lookup replaces a per-student PrimaryKeyRelatedField query.
+        students_by_id = Student.objects.select_related('user').filter(
+            pk__in=student_ids
+        ).in_bulk()
+        missing_students = [str(student_id) for student_id in student_ids if student_id not in students_by_id]
+        if missing_students:
+            raise serializers.ValidationError({
+                'student_ids': f'These student records do not exist: {", ".join(missing_students)}'
+            })
+        students = [students_by_id[student_id] for student_id in student_ids]
         inactive_students = [
-            student.login_id or str(student.id)
-            for student in attrs['student_ids']
+            student.user.login_id or str(student.pk)
+            for student in students
             if student.status != Student.StatusChoices.ACTIVE
         ]
         if inactive_students:
@@ -404,116 +437,120 @@ class StudentPromotionSerializer(serializers.Serializer):
                 'student_ids': f"Only active students can be promoted. Ineligible accounts: {', '.join(inactive_students)}"
             })
 
-        if destination_arm:
-            active_statuses = [
-                StudentEnrollment.EnrollmentStatus.ENROLLED,
-                StudentEnrollment.EnrollmentStatus.REPEATING,
-            ]
-            current_arm_count = StudentEnrollment.objects.filter(
-                academic_session=attrs['destination_session'],
-                class_arm=destination_arm,
-                status__in=active_statuses,
-            ).count()
-            already_in_destination_arm = StudentEnrollment.objects.filter(
-                academic_session=attrs['destination_session'],
-                class_arm=destination_arm,
-                student_id__in=student_ids,
-                status__in=active_statuses,
-            ).count()
-            projected_count = current_arm_count + len(student_ids) - already_in_destination_arm
-            if projected_count > destination_arm.capacity:
-                raise serializers.ValidationError({
-                    'destination_class_arm': 'The selected destination class arm does not have enough remaining capacity for this promotion.'
-                })
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        student_id_set = set(student_ids)
 
-        already_promoted_ids = set(StudentEnrollment.objects.filter(
-            student_id__in=student_ids,
-            academic_session=attrs['destination_session'],
-        ).values_list('student_id', flat=True))
+        # Fetch all source enrolments once. This single result is reused for
+        # source eligibility, source class/arm validation and arm mapping.
+        source_enrollments = list(
+            StudentEnrollment.objects.filter(
+                student_id__in=student_id_set,
+                academic_session=attrs['source_session'],
+                status__in=active_statuses,
+            ).select_related('class_obj', 'class_arm')
+        )
+        source_by_student = {row.student_id: row for row in source_enrollments}
+        missing_source_ids = [
+            str(student_id) for student_id in student_ids
+            if student_id not in source_by_student
+        ]
+        if missing_source_ids:
+            raise serializers.ValidationError({
+                'student_ids': f'These students do not have an active source-session enrollment: {", ".join(missing_source_ids)}'
+            })
+
+        # Destination membership is checked in one query for the complete batch.
+        already_promoted_ids = set(
+            StudentEnrollment.objects.filter(
+                student_id__in=student_id_set,
+                academic_session=attrs['destination_session'],
+            ).values_list('student_id', flat=True)
+        )
         if already_promoted_ids:
             raise serializers.ValidationError({
                 'student_ids': 'These students already have an enrollment record in the destination session: '
                 + ', '.join(str(value) for value in already_promoted_ids)
             })
 
-        enrolled_ids = set(StudentEnrollment.objects.filter(
-            student_id__in=student_ids,
-            academic_session=attrs['source_session'],
-            status__in=[
-                StudentEnrollment.EnrollmentStatus.ENROLLED,
-                StudentEnrollment.EnrollmentStatus.REPEATING,
-            ],
-        ).values_list('student_id', flat=True))
-        missing_ids = [str(student_id) for student_id in student_ids if student_id not in enrolled_ids]
-        if missing_ids:
-            raise serializers.ValidationError({
-                'student_ids': f'These students do not have an active enrollment in the source session: {", ".join(missing_ids)}'
-            })
         source_class = attrs.get('source_class')
         source_class_arm = attrs.get('source_class_arm')
-        if source_class_arm and source_class and source_class_arm.class_obj_id != source_class.id:
-            raise serializers.ValidationError({'source_class_arm': 'The source arm does not belong to the selected source class.'})
         if source_class_arm and not source_class:
-            raise serializers.ValidationError({'source_class': 'Select a source class when filtering by source arm.'})
+            raise serializers.ValidationError({
+                'source_class': 'Select a source class when filtering by source arm.'
+            })
+        if source_class_arm and source_class_arm.class_obj_id != source_class.id:
+            raise serializers.ValidationError({
+                'source_class_arm': 'The source arm does not belong to the selected source class.'
+            })
         if source_class:
-            scoped = StudentEnrollment.objects.filter(
-                student_id__in=student_ids,
-                academic_session=attrs['source_session'],
-                class_obj=source_class,
-                status__in=[
-                    StudentEnrollment.EnrollmentStatus.ENROLLED,
-                    StudentEnrollment.EnrollmentStatus.REPEATING,
-                ],
-            )
-            if source_class_arm:
-                scoped = scoped.filter(class_arm=source_class_arm)
-            scoped_ids = set(scoped.values_list('student_id', flat=True))
-            outside_scope = [str(value) for value in student_ids if value not in scoped_ids]
+            outside_scope = [
+                str(student_id)
+                for student_id, enrollment in source_by_student.items()
+                if enrollment.class_obj_id != source_class.id
+                or (source_class_arm and enrollment.class_arm_id != source_class_arm.id)
+            ]
             if outside_scope:
                 raise serializers.ValidationError({
                     'student_ids': 'Some selected students do not belong to the selected source class/arm: '
                     + ', '.join(outside_scope)
                 })
+
+        # Validate mapping coverage and calculate destination arm occupancy
+        # from the already-fetched source enrolments.
+        mapped_counts = {}
         if destination_arm_mapping:
-            source_enrollments = StudentEnrollment.objects.filter(
-                student_id__in=student_ids,
-                academic_session=attrs['source_session'],
-                status__in=[
-                    StudentEnrollment.EnrollmentStatus.ENROLLED,
-                    StudentEnrollment.EnrollmentStatus.REPEATING,
-                ],
-            ).values('student_id', 'class_arm_id')
-            mapped_counts = {}
+            source_keys = {
+                str(row.class_arm_id) if row.class_arm_id else '__NO_ARM__'
+                for row in source_enrollments
+            }
             for source_enrollment in source_enrollments:
-                source_key = str(source_enrollment['class_arm_id']) if source_enrollment['class_arm_id'] else '__NO_ARM__'
+                source_key = str(source_enrollment.class_arm_id) if source_enrollment.class_arm_id else '__NO_ARM__'
                 if source_key not in destination_arm_mapping:
                     raise serializers.ValidationError({
                         'destination_arm_mapping': f'Provide a destination arm for source arm {source_key}.'
                     })
                 target_arm = destination_arm_mapping[source_key]
                 mapped_counts[target_arm.id] = mapped_counts.get(target_arm.id, 0) + 1
-            unused_keys = set(destination_arm_mapping) - {
-                str(row['class_arm_id']) if row['class_arm_id'] else '__NO_ARM__'
-                for row in source_enrollments
-            }
+
+            unused_keys = set(destination_arm_mapping) - source_keys
             if unused_keys:
                 raise serializers.ValidationError({
                     'destination_arm_mapping': 'Remove mappings that do not correspond to a source arm in the selected student group.'
                 })
-            for target_arm_id, group_count in mapped_counts.items():
-                target_arm = next(arm for arm in destination_arm_mapping.values() if arm.id == target_arm_id)
-                existing_count = StudentEnrollment.objects.filter(
+        elif destination_arm:
+            mapped_counts[destination_arm.id] = len(students)
+
+        if mapped_counts:
+            target_arm_ids = set(mapped_counts)
+            target_arms = {arm.id: arm for arm in destination_arm_mapping.values()}
+            if destination_arm:
+                target_arms[destination_arm.id] = destination_arm
+            existing_counts = dict(
+                StudentEnrollment.objects.filter(
                     academic_session=attrs['destination_session'],
-                    class_arm=target_arm,
-                    status__in=[
-                        StudentEnrollment.EnrollmentStatus.ENROLLED,
-                        StudentEnrollment.EnrollmentStatus.REPEATING,
-                    ],
-                ).count()
-                if existing_count + group_count > target_arm.capacity:
+                    class_arm_id__in=target_arm_ids,
+                    status__in=active_statuses,
+                )
+                .values('class_arm_id')
+                .annotate(total=Count('id'))
+                .values_list('class_arm_id', 'total')
+            )
+            for target_arm_id, group_count in mapped_counts.items():
+                target_arm = target_arms[target_arm_id]
+                if existing_counts.get(target_arm_id, 0) + group_count > target_arm.capacity:
+                    field = 'destination_arm_mapping' if destination_arm_mapping else 'destination_class_arm'
                     raise serializers.ValidationError({
-                        'destination_arm_mapping': f'Destination arm {target_arm.name} does not have enough remaining capacity.'
+                        field: (
+                            f'Destination arm {target_arm.name} does not have enough remaining capacity.'
+                        )
                     })
+
+        # The service receives resolved Student instances in the same order as
+        # submitted IDs, but performs its own transactional locks and rechecks.
+        attrs['student_ids'] = students
         return attrs
 
     def save(self, admin_user=None):

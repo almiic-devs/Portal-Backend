@@ -6,9 +6,10 @@ from django.urls import resolve, reverse
 from rest_framework.test import APIClient, APIRequestFactory
 
 from apps.accounts.models import Role, User
-from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, SchoolSettings
+from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, SchoolSettings, Subject
 from apps.dashboard.permissions import IsParentPortalUser
-from .models import Student, StudentEnrollment, StudentGuardian, StudentPromotionLog
+from .models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian, StudentPromotionLog
+from apps.audit.models import AuditLog
 from .permissions import IsStudentAdminOrAuthorizedStaff
 from .serializers import StudentPromotionSerializer, StudentProvisioningSerializer, StudentReadSerializer, StudentSerializer
 
@@ -357,6 +358,103 @@ class StudentProvisioningValidationTests(TestCase):
         self.assertEqual(destination_enrollment.class_obj, self.class_two)
         self.assertEqual(destination_enrollment.class_arm, self.arm_two)
         self.assertEqual(destination_enrollment.academic_term, destination_term)
+
+    def test_bulk_promotion_processes_twenty_five_students_and_preserves_required_subjects(self):
+        destination_session = AcademicSession.objects.create(
+            name='2027/2028',
+            start_date=date(2027, 9, 1),
+            end_date=date(2028, 7, 31),
+        )
+        destination_term = AcademicTerm.objects.create(
+            session=destination_session,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2027, 9, 1),
+            end_date=date(2027, 12, 20),
+        )
+        compulsory_subject = Subject.objects.create(
+            name='Bulk Promotion Mathematics',
+            code='BPM-001',
+        )
+        class_subject = ClassSubject.objects.create(
+            class_obj=self.class_two,
+            subject=compulsory_subject,
+            is_compulsory=True,
+        )
+
+        students = []
+        for index in range(25):
+            user = User.objects.create_user(
+                login_id=f'STU-BULK-PROMO-{index:03d}',
+                email=f'bulk-promo-{index}@example.invalid',
+                password='A-Strong-Test-Password-123',
+            )
+            student = Student.objects.create(
+                user=user,
+                first_name=f'Bulk{index:03d}',
+                last_name='Promotion',
+                date_of_birth=date(2012, 1, 1),
+                gender='MALE',
+                admission_date=date(2026, 9, 1),
+            )
+            StudentEnrollment.objects.create(
+                student=student,
+                academic_session=self.session,
+                academic_term=self.term,
+                class_obj=self.class_one,
+                enrollment_date=date(2026, 9, 1),
+            )
+            students.append(student)
+
+        serializer = StudentPromotionSerializer(data={
+            'source_session': str(self.session.id),
+            'source_class': str(self.class_one.id),
+            'destination_session': str(destination_session.id),
+            'student_ids': [str(student.id) for student in students],
+            'destination_class': str(self.class_two.id),
+            'destination_class_arm': str(self.arm_two.id),
+            'remarks': 'Bulk promotion regression test.',
+        })
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+
+        promotion_log, promoted_count = serializer.save()
+
+        self.assertEqual(promoted_count, 25)
+        self.assertEqual(promotion_log.promoted_students_count, 25)
+        self.assertEqual(
+            StudentEnrollment.objects.filter(
+                student__in=students,
+                academic_session=self.session,
+                status=StudentEnrollment.EnrollmentStatus.COMPLETED,
+            ).count(),
+            25,
+        )
+        destination_enrollments = StudentEnrollment.objects.filter(
+            student__in=students,
+            academic_session=destination_session,
+        )
+        self.assertEqual(destination_enrollments.count(), 25)
+        self.assertTrue(destination_enrollments.filter(
+            class_obj=self.class_two,
+            class_arm=self.arm_two,
+            academic_term=destination_term,
+            enrollment_type=StudentEnrollment.EnrollmentType.PROMOTION,
+            subjects_submitted=True,
+            subjects_confirmed=True,
+        ).count() == 25)
+        self.assertEqual(
+            StudentEnrollmentSubject.objects.filter(
+                student_enrollment__in=destination_enrollments,
+                class_subject=class_subject,
+            ).count(),
+            25,
+        )
+        self.assertEqual(
+            AuditLog.objects.filter(
+                metadata__operation='bulk_student_promotion',
+                metadata__promotion_log_id=str(promotion_log.pk),
+            ).count(),
+            50,
+        )
 
     def test_promotion_rejects_class_arm_from_another_destination_class(self):
         destination_session = AcademicSession.objects.create(
