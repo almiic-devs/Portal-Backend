@@ -1,3 +1,4 @@
+## class teacher fixed
 ## PRODUCTION
 When deployed to production, let's say Render.com or other sites and the product is live.
 Log into your django admin using the Admin settings from `.env`. Navigate to the school settings and set up your school directly from there.
