@@ -30,9 +30,10 @@ class Role(TimeStampedUUIDModel):
 
 class User(AbstractUser, TimeStampedUUIDModel):
     """
-    Custom User model using UUID primary key and supporting dual authentication:
+    Custom User model using UUID primary key and supporting role-aware authentication:
     - login_id for Students and Staff (e.g., STU/2026/0001)
-    - email for Parents and Administrators
+    - phone_number as the primary identifier for Parents
+    - email for Administrators and as an optional alternate parent identifier
     """
     id = models.UUIDField(
         primary_key=True,
@@ -58,7 +59,15 @@ class User(AbstractUser, TimeStampedUUIDModel):
         null=True,
         blank=True,
         db_index=True,
-        help_text="Email address for parents and administrators"
+        help_text="Email address for administrators and optional alternate parent sign-in"
+    )
+
+    phone_number = models.CharField(
+        max_length=16,
+        unique=True,
+        null=True,
+        blank=True,
+        help_text="Unique phone number in E.164 format; used as the primary parent login identifier."
     )
 
     # Account status flags
@@ -111,7 +120,7 @@ class User(AbstractUser, TimeStampedUUIDModel):
         ]
 
     def __str__(self) -> str:
-        return self.login_id or self.email or str(self.id)
+        return self.login_id or self.phone_number or self.email or str(self.id)
 
     def get_full_name(self) -> str:
         return f"{self.first_name} {self.last_name}".strip()

@@ -31,7 +31,7 @@ class LoginView(APIView):
 
     @extend_schema(
         summary="User Login",
-        description="Authenticate using login_id (students/staff) or email (parents/admins). Returns JWT access/refresh tokens and user profile.",
+        description="Authenticate using login_id (students/staff), phone number (parents), or email address. Returns JWT access/refresh tokens and user profile.",
         responses={200: UserSerializer}
     )
     def post(self, request):

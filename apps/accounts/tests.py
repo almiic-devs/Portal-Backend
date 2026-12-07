@@ -261,3 +261,40 @@ class UserDirectoryPermissionTests(APITestCase):
         )
         self.assertEqual(response.status_code, 403)
 
+
+
+class ParentPhoneAuthenticationTests(TestCase):
+    def test_parent_can_authenticate_with_normalized_phone_number(self):
+        from .backends import MultiTypeAuthBackend
+        parent_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.PARENT)
+        parent = User.objects.create_user(
+            phone_number='+2348012345678',
+            password='Parent-Phone-Password-123!',
+            first_name='Phone',
+            last_name='Parent',
+        )
+        parent.roles.add(parent_role)
+
+        authenticated = MultiTypeAuthBackend().authenticate(
+            None,
+            username='08012345678',
+            password='Parent-Phone-Password-123!',
+        )
+        self.assertEqual(authenticated.pk, parent.pk)
+
+    def test_non_parent_cannot_use_phone_as_parent_login_identifier(self):
+        from .backends import MultiTypeAuthBackend
+        staff_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STAFF)
+        staff = User.objects.create_user(
+            login_id='PHONE-STAFF-001',
+            phone_number='+2348012345679',
+            password='Staff-Phone-Password-123!',
+        )
+        staff.roles.add(staff_role)
+
+        authenticated = MultiTypeAuthBackend().authenticate(
+            None,
+            username='08012345679',
+            password='Staff-Phone-Password-123!',
+        )
+        self.assertIsNone(authenticated)

@@ -13,15 +13,15 @@ class UserRoleInline(admin.TabularInline):
 class UserAdmin(BaseUserAdmin):
     inlines = [UserRoleInline]
     list_display = (
-        'login_id', 'email', 'first_name', 'last_name',
+        'login_id', 'phone_number', 'email', 'first_name', 'last_name',
         'is_active', 'is_staff', 'is_verified', 'created_at',
     )
     list_filter = ('is_active', 'is_staff', 'is_superuser', 'is_verified', 'roles')
-    search_fields = ('login_id', 'email', 'first_name', 'last_name', 'username')
+    search_fields = ('login_id', 'phone_number', 'email', 'first_name', 'last_name', 'username')
     ordering = ('-created_at',)
 
     fieldsets = (
-        ('Authentication Identifiers', {'fields': ('login_id', 'email', 'password')}),
+        ('Authentication Identifiers', {'fields': ('login_id', 'phone_number', 'email', 'password')}),
         ('Personal Info', {'fields': ('first_name', 'last_name', 'username')}),
         ('Status & Permissions', {
             'fields': (
@@ -46,7 +46,7 @@ class RoleAdmin(admin.ModelAdmin):
 class UserRoleAdmin(admin.ModelAdmin):
     list_display = ('user', 'role', 'created_at')
     list_filter = ('role',)
-    search_fields = ('user__login_id', 'user__email', 'role__name')
+    search_fields = ('user__login_id', 'user__phone_number', 'user__email', 'role__name')
     readonly_fields = ('id', 'created_at', 'updated_at')
 
 

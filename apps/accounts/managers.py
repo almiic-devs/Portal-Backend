@@ -5,11 +5,11 @@ from django.contrib.auth.base_user import BaseUserManager
 class UserManager(BaseUserManager):
     
     """
-    Custom user manager where either login_id or email can be used for identification.
+    Custom user manager allowing login_id, email, or a phone-first parent identity.
     """
     def create_user(self, login_id=None, email=None, password=None, **extra_fields):
-        if not login_id and not email:
-            raise ValueError('Users must have either a login_id or an email address.')
+        if not login_id and not email and not extra_fields.get('phone_number'):
+            raise ValueError('Users must have a login_id, email address, or phone number.')
 
         if email:
             email = self.normalize_email(email)

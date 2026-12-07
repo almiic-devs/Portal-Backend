@@ -69,6 +69,7 @@ class ParentAPITests(APITestCase):
             'first_name': 'Grace',
             'last_name': 'Guardian',
             'email': 'grace.guardian@example.invalid',
+            'phone_number': '08012345678',
             'wards': [{
                 'student_id': str(self.student.pk),
                 'relationship_type': 'MOTHER',
@@ -81,7 +82,9 @@ class ParentAPITests(APITestCase):
         parent_data = response.data['data']['parent']
         parent = User.objects.get(pk=parent_data['id'])
         self.assertTrue(parent.roles.filter(name='PARENT').exists())
-        self.assertTrue(parent.check_password(response.data['data']['temporary_password']))
+        self.assertEqual(response.data['data']['temporary_password'], '+2348012345678')
+        self.assertTrue(parent.check_password('+2348012345678'))
+        self.assertTrue(parent.must_change_password)
         self.assertEqual(parent.wards.count(), 1)
         self.assertEqual(parent_data['wards_count'], 1)
         self.assertEqual(parent_data['wards'][0]['admission_number'], 'STU-PARENT-TEST-001')
@@ -90,7 +93,7 @@ class ParentAPITests(APITestCase):
         parent = self.create_parent()
         before = User.objects.count()
         response = self.client.post(reverse('parent-provision'), {
-            'first_name': 'Another', 'last_name': 'Parent', 'email': parent.email,
+            'first_name': 'Another', 'last_name': 'Parent', 'email': parent.email, 'phone_number': '08012345679',
         }, format='json')
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
         self.assertEqual(User.objects.count(), before)
@@ -107,6 +110,7 @@ class ParentAPITests(APITestCase):
         response = self.client.post(reverse('parent-provision'), {
             'existing_user_id': str(existing.pk),
             'email': existing.email,
+            'phone_number': '08012345680',
             'wards': [{'student_id': str(self.student.pk), 'relationship_type': 'GUARDIAN'}],
         }, format='json')
 
@@ -117,6 +121,60 @@ class ParentAPITests(APITestCase):
         self.assertTrue(existing.roles.filter(name='PARENT').exists())
         self.assertIsNone(response.data['data']['temporary_password'])
         self.assertFalse(response.data['data']['account_created'])
+
+    def test_new_parent_can_be_created_with_phone_only_and_phone_is_normalized(self):
+        response = self.client.post(reverse('parent-provision'), {
+            'first_name': 'Phone',
+            'last_name': 'Only',
+            'phone_number': '08012345681',
+        }, format='json')
+
+        self.assertEqual(response.status_code, status.HTTP_201_CREATED, response.data)
+        parent = User.objects.get(pk=response.data['data']['parent']['id'])
+        self.assertEqual(parent.phone_number, '+2348012345681')
+        self.assertIsNone(parent.email)
+        self.assertTrue(parent.roles.filter(name='PARENT').exists())
+        self.assertEqual(response.data['data']['temporary_password'], '+2348012345681')
+        self.assertTrue(parent.check_password('+2348012345681'))
+        self.assertTrue(parent.must_change_password)
+
+        from apps.accounts.backends import MultiTypeAuthBackend
+        authenticated = MultiTypeAuthBackend().authenticate(
+            None, username='08012345681',
+            password='+2348012345681',
+        )
+        self.assertEqual(authenticated.pk, parent.pk)
+
+    def test_duplicate_parent_phone_number_is_rejected(self):
+        self.create_parent()
+        first = self.client.post(reverse('parent-provision'), {
+            'first_name': 'First', 'last_name': 'Parent',
+            'phone_number': '08012345678',
+        }, format='json')
+        self.assertEqual(first.status_code, status.HTTP_201_CREATED, first.data)
+        duplicate = self.client.post(reverse('parent-provision'), {
+            'first_name': 'Second', 'last_name': 'Parent',
+            'phone_number': '+2348012345678',
+        }, format='json')
+        self.assertEqual(duplicate.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('phone_number', duplicate.data['errors'])
+
+    def test_existing_account_can_receive_phone_and_parent_role(self):
+        existing = User.objects.create_user(
+            login_id='EXISTING-PHONE-PARENT',
+            password='Existing-Password-123!',
+            first_name='Existing',
+            last_name='Account',
+        )
+        response = self.client.post(reverse('parent-provision'), {
+            'existing_user_id': str(existing.pk),
+            'phone_number': '08012345682',
+        }, format='json')
+        self.assertEqual(response.status_code, status.HTTP_200_OK, response.data)
+        existing.refresh_from_db()
+        self.assertEqual(existing.phone_number, '+2348012345682')
+        self.assertTrue(existing.roles.filter(name='PARENT').exists())
+        self.assertIsNone(response.data['data']['temporary_password'])
 
     def test_admin_can_update_parent_but_cannot_edit_super_admin_profile(self):
         parent = self.create_parent()

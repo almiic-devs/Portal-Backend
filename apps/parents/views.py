@@ -37,11 +37,11 @@ class ParentViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     filterset_class = ParentFilter
     search_fields = [
-        'first_name', 'last_name', 'email',
+        'first_name', 'last_name', 'phone_number', 'email',
         'wards__student__first_name', 'wards__student__last_name',
         'wards__student__user__login_id',
     ]
-    ordering_fields = ['first_name', 'last_name', 'email', 'date_joined', 'last_login', 'created_at']
+    ordering_fields = ['first_name', 'last_name', 'phone_number', 'email', 'date_joined', 'last_login', 'created_at']
     ordering = ['last_name', 'first_name']
 
     def get_queryset(self):

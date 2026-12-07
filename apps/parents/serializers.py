@@ -3,6 +3,7 @@ from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from rest_framework import serializers
 from rest_framework.exceptions import ValidationError
+from apps.accounts.phone_numbers import normalize_phone_number, PhoneNumberFormatError
 
 from apps.accounts.models import Role
 from apps.accounts.serializers import RoleSerializer
@@ -47,7 +48,7 @@ class ParentListSerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = (
-            'id', 'login_id', 'email', 'first_name', 'last_name',
+            'id', 'login_id', 'phone_number', 'email', 'first_name', 'last_name',
             'is_active', 'is_verified', 'roles', 'role_names',
             'wards_count', 'date_joined', 'last_login', 'created_at', 'updated_at',
         )
@@ -63,7 +64,7 @@ class ParentAccountSummarySerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ('id', 'email', 'first_name', 'last_name', 'is_active', 'role_names')
+        fields = ('id', 'phone_number', 'email', 'first_name', 'last_name', 'is_active', 'role_names')
         read_only_fields = fields
 
 
@@ -76,14 +77,30 @@ class ParentDetailSerializer(ParentListSerializer):
 
 
 class ParentUpdateSerializer(UserDirectoryUpdateSerializer):
+    phone_number = serializers.CharField(required=False, allow_blank=True, allow_null=True, max_length=32)
+
     class Meta(UserDirectoryUpdateSerializer.Meta):
         model = User
-        fields = ('first_name', 'last_name', 'email', 'is_active')
+        fields = ('first_name', 'last_name', 'phone_number', 'email', 'is_active')
+
+    def validate_phone_number(self, value):
+        if value is None or not value.strip():
+            if self.instance.phone_number:
+                raise serializers.ValidationError(
+                    'A parent phone number is required because it is the primary login identifier.'
+                )
+            return None
+        try:
+            normalized = normalize_phone_number(value)
+        except PhoneNumberFormatError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+        if User.objects.filter(phone_number=normalized).exclude(pk=self.instance.pk).exists():
+            raise serializers.ValidationError('Another account already uses this phone number.')
+        return normalized
 
     def validate_email(self, value):
-        if not value:
-            raise serializers.ValidationError('An email address is required for a parent account.')
-        queryset = User.objects.filter(email__iexact=value).exclude(pk=self.instance.pk)
+        value = (value or '').strip() or None
+        queryset = User.objects.filter(email__iexact=value).exclude(pk=self.instance.pk) if value else User.objects.none()
         if queryset.exists():
             raise serializers.ValidationError('A user with this email address already exists.')
         return value
@@ -102,42 +119,65 @@ class ParentWardInputSerializer(serializers.Serializer):
 
 
 class ParentProvisionSerializer(serializers.Serializer):
-    """Creates a parent account, or adds the PARENT role to an explicitly selected existing account."""
+    """Create a phone-first parent account or add PARENT role to an existing account."""
     first_name = serializers.CharField(max_length=150, required=False, allow_blank=False)
     last_name = serializers.CharField(max_length=150, required=False, allow_blank=False)
-    email = serializers.EmailField(required=False)
+    phone_number = serializers.CharField(max_length=32, required=True, allow_blank=False)
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
     existing_user_id = serializers.PrimaryKeyRelatedField(
         source='existing_user', queryset=User.objects.all(), required=False, write_only=True,
         help_text='Supply this to add the PARENT role to an existing account instead of creating a duplicate user.',
     )
     wards = ParentWardInputSerializer(many=True, required=False)
 
+    def validate_phone_number(self, value):
+        try:
+            return normalize_phone_number(value)
+        except PhoneNumberFormatError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+
+    def validate_email(self, value):
+        return (value or '').strip() or None
+
     def validate(self, attrs):
         existing = attrs.get('existing_user')
+        phone_number = attrs['phone_number']
         email = attrs.get('email')
+
+        duplicate_phone = User.objects.filter(phone_number=phone_number)
+        if existing:
+            duplicate_phone = duplicate_phone.exclude(pk=existing.pk)
+        if duplicate_phone.exists():
+            raise serializers.ValidationError({
+                'phone_number': 'An account already uses this phone number. Use the existing account instead.'
+            })
+
+        if email:
+            email_matches = User.objects.filter(email__iexact=email)
+            if existing:
+                email_matches = email_matches.exclude(pk=existing.pk)
+            if email_matches.exists():
+                raise serializers.ValidationError({
+                    'email': 'An account with this email already exists. Select the existing account instead.'
+                })
+
         if existing:
             actor = self.context['request'].user
             from apps.accounts.profile_permissions import assert_can_edit_user_profile
             assert_can_edit_user_profile(actor, existing)
             if not existing.is_active:
                 raise serializers.ValidationError({'existing_user_id': 'The selected account is inactive.'})
-            if not email:
-                raise serializers.ValidationError({'email': 'An email address is required when assigning the PARENT role.'})
-            if existing.email and existing.email.casefold() != email.casefold():
+            if existing.phone_number and existing.phone_number != phone_number:
+                raise serializers.ValidationError({
+                    'phone_number': 'The selected account already has a different phone number. Edit the account first if this number needs to change.'
+                })
+            if existing.email and email and existing.email.casefold() != email.casefold():
                 raise serializers.ValidationError({'email': 'The email must match the selected existing account.'})
-            if not existing.email and User.objects.filter(email__iexact=email).exclude(pk=existing.pk).exists():
-                raise serializers.ValidationError({'email': 'Another account already uses this email address.'})
         else:
             if not attrs.get('first_name'):
                 raise serializers.ValidationError({'first_name': 'This field is required for a new parent account.'})
             if not attrs.get('last_name'):
                 raise serializers.ValidationError({'last_name': 'This field is required for a new parent account.'})
-            if not email:
-                raise serializers.ValidationError({'email': 'An email address is required for a new parent account.'})
-            if User.objects.filter(email__iexact=email).exists():
-                raise serializers.ValidationError({
-                    'email': 'An account with this email already exists. Supply existing_user_id to add the PARENT role to that account.'
-                })
 
         wards = attrs.get('wards', [])
         student_ids = [item['student'].pk for item in wards]
@@ -165,29 +205,37 @@ class ParentProvisionSerializer(serializers.Serializer):
 
         if existing:
             parent = existing
-            if not parent.email:
-                parent.email = data['email']
-                parent.is_verified = False
-                parent.save(update_fields=['email', 'is_verified', 'updated_at'])
+            update_fields = []
+            if not parent.phone_number:
+                parent.phone_number = data['phone_number']
+                update_fields.append('phone_number')
+            if data.get('email') and not parent.email:
+                parent.email = User.objects.normalize_email(data['email'])
+                update_fields.append('email')
+                parent.is_verified = True
+                update_fields.append('is_verified')
+            if update_fields:
+                parent.save(update_fields=[*update_fields, 'updated_at'])
             parent.roles.add(parent_role)
         else:
-            normalized_email = User.objects.normalize_email(data['email'].strip())
-            temporary_password = normalized_email
+            # The validated phone_number is already normalized to E.164 (+234... for Nigerian numbers).
+            # Use it as the one-time initial password; must_change_password forces replacement at first sign-in.
+            temporary_password = data['phone_number']
+            normalized_email = User.objects.normalize_email(data['email']) if data.get('email') else None
             parent = User.objects.create_user(
+                phone_number=data['phone_number'],
                 email=normalized_email,
                 password=temporary_password,
                 first_name=data['first_name'],
                 last_name=data['last_name'],
                 is_active=True,
-                is_verified=True,
+                is_verified=bool(normalized_email),
                 must_change_password=True,
             )
             parent.roles.add(parent_role)
 
         for ward_data in data.get('wards', []):
             link = StudentGuardian(guardian=parent, **ward_data)
-            # Lock the student row so concurrent primary-guardian changes for
-            # the same student are serialised on databases that support row locks.
             Student.objects.select_for_update().get(pk=link.student_id)
             if link.is_primary:
                 StudentGuardian.objects.filter(student=link.student, is_primary=True).exclude(

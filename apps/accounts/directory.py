@@ -32,7 +32,7 @@ class UserDirectorySerializer(serializers.ModelSerializer):
     class Meta:
         model = User
         fields = [
-            'id', 'login_id', 'email', 'first_name', 'last_name',
+            'id', 'login_id', 'phone_number', 'email', 'first_name', 'last_name',
             'is_active', 'is_verified', 'is_superuser', 'must_change_password', 'roles', 'role_names',
             'date_joined', 'last_login', 'staff_profile', 'student_profile',
             'guardian_of',
@@ -148,6 +148,7 @@ class UserDirectoryListView(generics.ListAPIView):
                 Q(first_name__icontains=search) |
                 Q(last_name__icontains=search) |
                 Q(login_id__icontains=search) |
+                Q(phone_number__icontains=search) |
                 Q(email__icontains=search)
             )
         return queryset.distinct()

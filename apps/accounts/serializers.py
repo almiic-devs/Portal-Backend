@@ -25,8 +25,8 @@ class UserSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = User
-        fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
-        read_only_fields = ['id', 'login_id', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
+        fields = ['id', 'login_id', 'phone_number', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
+        read_only_fields = ['id', 'login_id', 'phone_number', 'email', 'first_name', 'last_name', 'is_verified', 'is_active', 'is_superuser', 'must_change_password', 'roles', 'role_names']
 
 
 class IdentitySettingsSerializer(serializers.ModelSerializer):
@@ -75,7 +75,7 @@ class IdentitySettingsSerializer(serializers.ModelSerializer):
 
 
 class LoginSerializer(serializers.Serializer):
-    username = serializers.CharField(required=True, help_text="Login ID (Students/Staff) or Email (Parents/Admins)")
+    username = serializers.CharField(required=True, help_text="Login ID (Students/Staff), phone number (Parents), or email address")
     password = serializers.CharField(required=True, write_only=True)
 
     def validate(self, attrs):
