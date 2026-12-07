@@ -233,6 +233,20 @@ def build_report_card_payload(
         else class_teacher
     )
 
+    configured_exam_days = (
+        summary.examination.total_school_days
+        if summary.examination_id and summary.examination.total_school_days is not None
+        else summary.attendance_total_school_days
+    )
+    absent_days = summary.attendance_days_absent
+    if absent_days is None and configured_exam_days is not None and summary.attendance_days_present is not None:
+        absent_days = configured_exam_days - summary.attendance_days_present
+    present_days = (
+        configured_exam_days - absent_days
+        if configured_exam_days is not None and absent_days is not None
+        else summary.attendance_days_present
+    )
+
     return {
         "school_info": {
             "school_name": settings_obj.school_name,
@@ -258,7 +272,7 @@ def build_report_card_payload(
         "academic_context": {
             "session": session.name,
             "term": term.get_name_display(),
-            "exam_title": f"{session.name} {term.get_name_display()} EXAMINATION".upper(),
+            "exam_title": (summary.examination.name if summary.examination_id else f"{session.name} {term.get_name_display()} EXAMINATION").upper(),
             "class": enrollment.class_obj.name,
             "class_arm": enrollment.class_arm.name if enrollment.class_arm else "",
             "class_teacher": class_teacher_name,
@@ -277,18 +291,10 @@ def build_report_card_payload(
             "total_students_in_class": summary.total_students_in_class,
         },
         "attendance": {
-            "is_recorded": (
-                summary.attendance_total_school_days is not None
-                and summary.attendance_days_present is not None
-            ),
-            "total_school_days": summary.attendance_total_school_days,
-            "days_present": summary.attendance_days_present,
-            "days_absent": (
-                summary.attendance_total_school_days - summary.attendance_days_present
-                if summary.attendance_total_school_days is not None
-                and summary.attendance_days_present is not None
-                else None
-            ),
+            "is_recorded": configured_exam_days is not None and absent_days is not None,
+            "total_school_days": configured_exam_days,
+            "days_present": present_days,
+            "days_absent": absent_days,
         },
         "affective_assessment": [
             {"trait": trait, "rating": (summary.affective_assessment or {}).get(trait, "")}

@@ -12,6 +12,7 @@ from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.shortcuts import get_object_or_404
 from django.utils.text import slugify
+from django.utils import timezone
 from uuid import UUID
 from drf_spectacular.utils import (
     extend_schema,
@@ -59,6 +60,7 @@ from .serializers import (
     ScoreSheetQuerySerializer,
     ScoreEntryComponentsQuerySerializer,
     ReportCardAssessmentUpdateSerializer,
+    BulkReportCardAssessmentSerializer,
 )
 from .schemas import (
     BulkScoreEntryResponseSerializer,
@@ -906,6 +908,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
         'student_enrollment__class_obj',
         'student_enrollment__class_arm',
         'academic_term',
+        'examination',
     ).prefetch_related(
         Prefetch(
             'student_enrollment__subject_results',
@@ -1007,14 +1010,14 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                 raise ValidationError({'detail': 'Provide at least one report-card field to update.'})
 
             previous_values = {
-                field: getattr(summary, field)
+                field: (str(getattr(summary, field).pk) if hasattr(getattr(summary, field), 'pk') else getattr(summary, field))
                 for field in changes
             }
             for field, value in changes.items():
                 setattr(summary, field, value)
             summary.save(update_fields=[*changes.keys(), 'updated_at'])
             new_values = {
-                field: getattr(summary, field)
+                field: (str(getattr(summary, field).pk) if hasattr(getattr(summary, field), 'pk') else getattr(summary, field))
                 for field in changes
             }
 
@@ -1039,25 +1042,31 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
 
         affective = summary.affective_assessment or {}
         psychomotor = summary.psychomotor_assessment or {}
+        total_school_days = (
+            summary.examination.total_school_days
+            if summary.examination_id and summary.examination.total_school_days is not None
+            else summary.attendance_total_school_days
+        )
+        days_absent = summary.attendance_days_absent
+        if days_absent is None and total_school_days is not None and summary.attendance_days_present is not None:
+            days_absent = total_school_days - summary.attendance_days_present
+        days_present = (
+            total_school_days - days_absent
+            if total_school_days is not None and days_absent is not None
+            else summary.attendance_days_present
+        )
         attendance = {
-            'is_recorded': (
-                summary.attendance_total_school_days is not None
-                and summary.attendance_days_present is not None
-            ),
-            'total_school_days': summary.attendance_total_school_days,
-            'days_present': summary.attendance_days_present,
-            'days_absent': (
-                summary.attendance_total_school_days - summary.attendance_days_present
-                if summary.attendance_total_school_days is not None
-                and summary.attendance_days_present is not None
-                else None
-            ),
+            'is_recorded': total_school_days is not None and days_absent is not None,
+            'total_school_days': total_school_days,
+            'days_present': days_present,
+            'days_absent': days_absent,
         }
         details_complete = (
             attendance['total_school_days'] is not None
-            and attendance['days_present'] is not None
-            and all(str(affective.get(trait, '')).strip() for trait in AFFECTIVE_TRAITS)
-            and all(str(psychomotor.get(trait, '')).strip() for trait in PSYCHOMOTOR_TRAITS)
+            and attendance['days_absent'] is not None
+            and all(str(affective.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in AFFECTIVE_TRAITS)
+            and all(str(psychomotor.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in PSYCHOMOTOR_TRAITS)
+            and bool((summary.teacher_remarks or '').strip())
         )
         return Response({
             'success': True,
@@ -1073,6 +1082,172 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                     for trait in PSYCHOMOTOR_TRAITS
                 ],
                 'report_card_details_complete': details_complete,
+            },
+        }, status=status.HTTP_200_OK)
+
+    @extend_schema(
+        tags=['Examinations - Results & Report Cards'],
+        summary='Save all class-teacher report-card details in one batch',
+        description=(
+            'Atomically saves attendance days absent, 1-to-5 affective and psychomotor ratings, '
+            'and teacher remarks for every student in the selected class/term/examination.'
+        ),
+        request=BulkReportCardAssessmentSerializer,
+        responses={200: OpenApiResponse(description='Batch report-card details saved.')},
+    )
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='bulk-report-card-assessment',
+        permission_classes=[permissions.IsAuthenticated, CanManageClassTeacherReportCard],
+    )
+    def bulk_report_card_assessment(self, request):
+        serializer = BulkReportCardAssessmentSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+
+        academic_term = get_object_or_404(AcademicTerm, pk=data['academic_term'])
+        class_obj = get_object_or_404(Class, pk=data['class_obj'])
+        class_arm = None
+        if data.get('class_arm'):
+            class_arm = get_object_or_404(ClassArm, pk=data['class_arm'], class_obj=class_obj)
+        examination = data['examination']
+        save_mode = data.get('save_mode', 'COMPLETE')
+        if (
+            examination.academic_term_id != academic_term.pk
+            or examination.academic_session_id != academic_term.session_id
+        ):
+            raise ValidationError({'examination': 'The selected examination does not belong to the selected academic term and session.'})
+        if examination.applicable_classes.exists() and not examination.applicable_classes.filter(pk=class_obj.pk).exists():
+            raise ValidationError({'examination': 'The selected examination does not apply to this class.'})
+
+        student_payloads = {str(item['summary_id']): item for item in data['students']}
+        requested_ids = list(student_payloads.keys())
+        scoped = self.get_queryset().filter(
+            pk__in=requested_ids,
+            academic_term=academic_term,
+            student_enrollment__academic_session=academic_term.session,
+            student_enrollment__class_obj=class_obj,
+        )
+        if class_arm:
+            scoped = scoped.filter(student_enrollment__class_arm=class_arm)
+        summaries = list(scoped.select_related('student_enrollment__student', 'student_enrollment__class_obj', 'student_enrollment__class_arm'))
+        if len(summaries) != len(requested_ids):
+            raise ValidationError({'students': 'One or more student report records are outside the selected class, term, or your authorised class-teacher assignment.'})
+
+        for summary in summaries:
+            self.check_object_permissions(request, summary)
+            if summary.status in (
+                ResultWorkflowStatus.APPROVED,
+                ResultWorkflowStatus.PUBLISHED,
+                ResultWorkflowStatus.LOCKED,
+            ):
+                raise ValidationError({
+                    'students': f'{summary.student_enrollment.student} has a locked result. Reopen the class result before completing this batch.'
+                })
+
+        previous_by_id = {}
+        with transaction.atomic():
+            locked_queryset = StudentTermSummary.objects.select_for_update().filter(
+                pk__in=requested_ids,
+                academic_term=academic_term,
+                student_enrollment__academic_session=academic_term.session,
+                student_enrollment__class_obj=class_obj,
+            )
+            if class_arm:
+                locked_queryset = locked_queryset.filter(student_enrollment__class_arm=class_arm)
+            locked_summaries = list(locked_queryset.select_related('student_enrollment__student'))
+            if len(locked_summaries) != len(requested_ids):
+                raise ValidationError({'students': 'The class roster changed while the batch was being prepared. Refresh the list and try again.'})
+            now = timezone.now()
+            for summary in locked_summaries:
+                self.check_object_permissions(request, summary)
+                if summary.status in (
+                    ResultWorkflowStatus.APPROVED,
+                    ResultWorkflowStatus.PUBLISHED,
+                    ResultWorkflowStatus.LOCKED,
+                ):
+                    raise ValidationError({'students': 'One or more student results were locked while the batch was being prepared. Refresh and try again.'})
+                row = student_payloads[str(summary.pk)]
+                # Draft saves preserve values that were not supplied. New
+                # records default to zero days absent, as requested.
+                absent_days = row.get('attendance_days_absent', summary.attendance_days_absent)
+                if absent_days is None:
+                    absent_days = 0
+                if absent_days > examination.total_school_days:
+                    raise ValidationError({
+                        'students': f'{summary.student_enrollment.student} has more absent days than the configured examination school days.'
+                    })
+                previous_by_id[str(summary.pk)] = {
+                    'examination': str(summary.examination_id) if summary.examination_id else None,
+                    'attendance_days_absent': summary.attendance_days_absent,
+                    'affective_assessment': summary.affective_assessment or {},
+                    'psychomotor_assessment': summary.psychomotor_assessment or {},
+                    'teacher_remarks': summary.teacher_remarks or '',
+                }
+                summary.examination = examination
+                summary.attendance_total_school_days = examination.total_school_days
+                summary.attendance_days_absent = absent_days
+                summary.attendance_days_present = examination.total_school_days - absent_days
+                summary.affective_assessment = {
+                    **(summary.affective_assessment or {}),
+                    **row.get('affective_assessment', {}),
+                }
+                summary.psychomotor_assessment = {
+                    **(summary.psychomotor_assessment or {}),
+                    **row.get('psychomotor_assessment', {}),
+                }
+                if 'teacher_remarks' in row:
+                    summary.teacher_remarks = row['teacher_remarks']
+                summary.updated_at = now
+
+            StudentTermSummary.objects.bulk_update(
+                locked_summaries,
+                [
+                    'examination', 'attendance_total_school_days', 'attendance_days_absent',
+                    'attendance_days_present', 'affective_assessment', 'psychomotor_assessment',
+                    'teacher_remarks', 'updated_at',
+                ],
+                batch_size=200,
+            )
+
+            for summary in locked_summaries:
+                row = student_payloads[str(summary.pk)]
+                student = summary.student_enrollment.student
+                student_name = f'{student.last_name}, {student.first_name} {student.middle_name or ""}'.strip()
+                log_audit_event(
+                    action=AuditAction.UPDATE,
+                    category=AuditCategory.EXAMINATIONS,
+                    description=(f'Saved draft report-card details for {student_name} in a class-teacher batch.' if save_mode == 'DRAFT' else f'Completed report-card details for {student_name} in a class-teacher batch.'),
+                    actor=request.user,
+                    affected_object=summary,
+                    previous_values=previous_by_id[str(summary.pk)],
+                    new_values={
+                        'examination': str(examination.pk),
+                        'attendance_days_absent': summary.attendance_days_absent,
+                        'affective_assessment': summary.affective_assessment,
+                        'psychomotor_assessment': summary.psychomotor_assessment,
+                        'teacher_remarks': summary.teacher_remarks or '',
+                        'save_mode': save_mode,
+                    },
+                    metadata={
+                        'academic_term_id': str(academic_term.pk),
+                        'academic_session_id': str(academic_term.session_id),
+                        'class_id': str(class_obj.pk),
+                        'class_arm_id': str(class_arm.pk) if class_arm else None,
+                        'examination_id': str(examination.pk),
+                        'batch_size': len(locked_summaries),
+                    },
+                )
+
+        return Response({
+            'success': True,
+            'message': (f'Report-card draft saved for {len(locked_summaries)} student(s).' if save_mode == 'DRAFT' else f'Report-card details saved for {len(locked_summaries)} student(s).'),
+            'data': {
+                'updated_count': len(locked_summaries),
+                'save_mode': save_mode,
+                'examination_id': str(examination.pk),
+                'total_school_days': examination.total_school_days,
             },
         }, status=status.HTTP_200_OK)
 
@@ -1213,6 +1388,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             'student_enrollment__class_obj',
             'student_enrollment__class_arm',
             'academic_term',
+            'examination',
         ).prefetch_related(
             Prefetch(
                 'student_enrollment__subject_results',

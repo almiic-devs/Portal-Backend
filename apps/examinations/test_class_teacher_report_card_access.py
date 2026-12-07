@@ -8,7 +8,8 @@ from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm
 from apps.staff.models import Staff, TeacherAssignment
 from apps.students.models import Student, StudentEnrollment
-from .models import ResultWorkflowStatus, StudentTermSummary
+from .models import Examination, ResultWorkflowStatus, StudentTermSummary
+from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 from .views import StudentTermSummaryViewSet
 
 
@@ -91,6 +92,7 @@ class ClassTeacherReportCardPermissionTests(TestCase):
 
         self.factory = APIRequestFactory()
         self.view = StudentTermSummaryViewSet.as_view({"patch": "report_card_assessment"})
+        self.bulk_view = StudentTermSummaryViewSet.as_view({"post": "bulk_report_card_assessment"})
 
     def patch_as(self, user, payload):
         request = self.factory.patch(
@@ -100,6 +102,80 @@ class ClassTeacherReportCardPermissionTests(TestCase):
         )
         force_authenticate(request, user=user)
         return self.view(request, pk=str(self.summary.pk))
+
+    def bulk_as(self, user, payload):
+        request = self.factory.post(
+            "/api/v1/examinations/term-summaries/bulk-report-card-assessment/",
+            payload,
+            format="json",
+        )
+        force_authenticate(request, user=user)
+        return self.bulk_view(request)
+
+    def make_bulk_payload(self):
+        examination = Examination.objects.create(
+            name="2026/2027 First Term Examination",
+            examination_type=Examination.ExamType.FIRST_TERM,
+            academic_session=self.session,
+            academic_term=self.term,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 12, 10),
+            total_school_days=60,
+        )
+        return examination, {
+            "academic_term": str(self.term.pk),
+            "class_obj": str(self.class_obj.pk),
+            "class_arm": str(self.arm.pk),
+            "examination": str(examination.pk),
+            "students": [{
+                "summary_id": str(self.summary.pk),
+                "attendance_days_absent": 2,
+                "affective_assessment": {trait: 4 for trait in AFFECTIVE_TRAITS},
+                "psychomotor_assessment": {trait: 3 for trait in PSYCHOMOTOR_TRAITS},
+                "teacher_remarks": "A respectful learner who is making good progress.",
+            }],
+        }
+
+    @patch("apps.examinations.views.log_audit_event")
+    def test_assigned_class_teacher_can_complete_report_cards_in_one_batch(self, audit_mock):
+        examination, payload = self.make_bulk_payload()
+        response = self.bulk_as(self.teacher_user, payload)
+        self.assertEqual(response.status_code, 200, getattr(response, "data", None))
+        self.summary.refresh_from_db()
+        self.assertEqual(self.summary.examination_id, examination.pk)
+        self.assertEqual(self.summary.attendance_days_absent, 2)
+        self.assertEqual(self.summary.attendance_days_present, 58)
+        audit_mock.assert_called_once()
+
+    def test_subject_teacher_without_class_teacher_assignment_cannot_bulk_complete_reports(self):
+        other_user = User.objects.create_user(
+            login_id="STF-CT-BULK-002",
+            email="subject-bulk-teacher@example.invalid",
+            password="A-Strong-Test-Password-123",
+        )
+        staff_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STAFF)
+        other_user.roles.add(staff_role)
+        other_staff = Staff.objects.create(
+            user=other_user,
+            first_name="Subject",
+            last_name="BulkTeacher",
+            gender="MALE",
+        )
+        TeacherAssignment.objects.create(
+            staff=other_staff,
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            class_arm=self.arm,
+            subject=None,
+            assignment_type=TeacherAssignment.AssignmentType.CLASS_SUPERVISOR,
+            is_class_teacher=False,
+            is_active=True,
+        )
+        _examination, payload = self.make_bulk_payload()
+        response = self.bulk_as(other_user, payload)
+        self.assertEqual(response.status_code, 403)
+        self.summary.refresh_from_db()
+        self.assertIsNone(self.summary.examination_id)
 
     @patch("apps.examinations.views.log_audit_event")
     def test_assigned_class_teacher_can_save_report_card_details_and_teacher_remark(self, audit_mock):

@@ -141,14 +141,10 @@ class StaffEmployment(TimeStampedUUIDModel):
             raise ValidationError("Employment start date cannot be later than the end date.")
 
     def save(self, *args, **kwargs):
-        # Serialize assignment writes for the same class. Validation in the
-        # serializer is useful for friendly API errors, but it happens before
-        # persistence and cannot by itself prevent two concurrent requests
-        # from both passing the duplicate/class-teacher checks. Locking the
-        # parent Class row makes the final model-level validation authoritative.
+        # Employment records do not belong to a class. Keep employment
+        # validation and staff offboarding behaviour here; class-level
+        # assignment locking belongs to TeacherAssignment.save().
         with transaction.atomic():
-            if self.class_obj_id:
-                Class.objects.select_for_update().only('pk').get(pk=self.class_obj_id)
             self.full_clean()
             super().save(*args, **kwargs)
             terminal_statuses = [
@@ -262,7 +258,14 @@ class TeacherAssignment(TimeStampedUUIDModel):
                 raise ValidationError('This staff member already has an active assignment with the same academic scope.')
 
     def save(self, *args, **kwargs):
+        # Serialize assignment writes for the same class. Validation in the
+        # serializer happens before persistence and cannot by itself prevent
+        # concurrent requests from both passing duplicate/class-teacher checks.
+        # Locking the parent Class row makes the model-level validation
+        # authoritative for assignments targeting the same class.
         with transaction.atomic():
+            if self.class_obj_id:
+                Class.objects.select_for_update().only('pk').get(pk=self.class_obj_id)
             self.full_clean()
             super().save(*args, **kwargs)
 

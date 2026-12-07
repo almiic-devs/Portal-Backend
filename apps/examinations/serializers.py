@@ -32,7 +32,7 @@ class ExaminationSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'name', 'examination_type', 'academic_session', 'session_name',
             'academic_term', 'term_name', 'applicable_classes', 'start_date',
-            'end_date', 'status', 'is_active', 'instructions', 'remarks',
+            'end_date', 'total_school_days', 'status', 'is_active', 'instructions', 'remarks',
             'created_at', 'updated_at',
         ]
         read_only_fields = ['id', 'created_at', 'updated_at']
@@ -48,6 +48,46 @@ class ExaminationSerializer(serializers.ModelSerializer):
             if model_field.many_to_many:
                 continue
             setattr(instance, attr, value)
+        if self.instance:
+            linked_summaries = StudentTermSummary.objects.filter(examination=self.instance)
+            if linked_summaries.exists():
+                if 'academic_session' in attrs and attrs['academic_session'].pk != self.instance.academic_session_id:
+                    raise serializers.ValidationError({
+                        'academic_session': 'The academic session cannot be changed after this examination has been used on student report cards.'
+                    })
+                if 'academic_term' in attrs and attrs['academic_term'].pk != self.instance.academic_term_id:
+                    raise serializers.ValidationError({
+                        'academic_term': 'The academic term cannot be changed after this examination has been used on student report cards.'
+                    })
+                if 'applicable_classes' in attrs:
+                    selected_class_ids = {item.pk for item in attrs['applicable_classes']}
+                    if selected_class_ids and linked_summaries.exclude(student_enrollment__class_obj_id__in=selected_class_ids).exists():
+                        raise serializers.ValidationError({
+                            'applicable_classes': 'The applicable classes cannot exclude a class that already has linked student report cards.'
+                        })
+
+                if 'total_school_days' in attrs:
+                    configured_days = attrs['total_school_days']
+                    if configured_days is None:
+                        raise serializers.ValidationError({
+                            'total_school_days': 'Total school days cannot be cleared after this examination has been used on student report cards.'
+                        })
+                    if linked_summaries.filter(attendance_days_absent__gt=configured_days).exists():
+                        raise serializers.ValidationError({
+                            "total_school_days": "Total school days cannot be lower than a linked student's recorded days absent."
+                        })
+                    legacy_rows = linked_summaries.filter(
+                        attendance_days_absent__isnull=True,
+                        attendance_total_school_days__isnull=False,
+                        attendance_days_present__isnull=False,
+                    ).only('attendance_total_school_days', 'attendance_days_present')
+                    if any(
+                        row.attendance_total_school_days - row.attendance_days_present > configured_days
+                        for row in legacy_rows
+                    ):
+                        raise serializers.ValidationError({
+                            "total_school_days": "Total school days cannot be lower than a linked student's previously recorded days absent."
+                        })
         _validate_model_clean(instance)
         return attrs
 
@@ -324,6 +364,8 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
         fields = [
             'id', 'student_enrollment', 'student_id', 'admission_number', 'student_name',
             'session_name', 'academic_term', 'term_name', 'class_name', 'class_arm_name',
+            'examination', 'attendance_total_school_days', 'attendance_days_present',
+            'attendance_days_absent', 'affective_assessment', 'psychomotor_assessment',
             'subjects_offered', 'subjects_passed', 'total_score', 'average_score',
             'gpa', 'class_position', 'arm_position', 'total_students_in_class',
             'teacher_remarks', 'principal_remarks', 'status', 'approved_by',
@@ -335,6 +377,8 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
             'subjects_passed', 'total_score', 'average_score', 'gpa',
             'class_position', 'arm_position', 'total_students_in_class',
             'status', 'approved_by', 'approved_at', 'published_by', 'published_at',
+            'examination', 'attendance_total_school_days', 'attendance_days_present',
+            'attendance_days_absent', 'affective_assessment', 'psychomotor_assessment',
         ]
 
     def get_student_name(self, obj) -> str:
@@ -365,33 +409,43 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
         return StudentResultSerializer(results, many=True).data
 
     def get_report_card_details_complete(self, obj) -> bool:
-        attendance_complete = (
-            obj.attendance_total_school_days is not None
-            and obj.attendance_days_present is not None
+        total_days = (
+            obj.examination.total_school_days
+            if obj.examination_id and obj.examination.total_school_days is not None
+            else obj.attendance_total_school_days
         )
+        absent_days = obj.attendance_days_absent
+        if absent_days is None and total_days is not None and obj.attendance_days_present is not None:
+            absent_days = total_days - obj.attendance_days_present
+        attendance_complete = total_days is not None and absent_days is not None
         affective = obj.affective_assessment or {}
         psychomotor = obj.psychomotor_assessment or {}
-        affective_complete = all(str(affective.get(trait, '')).strip() for trait in AFFECTIVE_TRAITS)
-        psychomotor_complete = all(str(psychomotor.get(trait, '')).strip() for trait in PSYCHOMOTOR_TRAITS)
-        return attendance_complete and affective_complete and psychomotor_complete
+        affective_complete = all(str(affective.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in AFFECTIVE_TRAITS)
+        psychomotor_complete = all(str(psychomotor.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in PSYCHOMOTOR_TRAITS)
+        return attendance_complete and affective_complete and psychomotor_complete and bool((obj.teacher_remarks or '').strip())
 
 
 class ReportCardAssessmentUpdateSerializer(serializers.Serializer):
-    """Validate supplementary report-card data without changing computed marks."""
+    """Validate one student's report-card details without changing computed marks."""
 
+    examination = serializers.PrimaryKeyRelatedField(
+        queryset=Examination.objects.filter(is_active=True), required=False,
+    )
+    # Kept for compatibility with older clients. New clients send examination + days absent.
     attendance_total_school_days = serializers.IntegerField(
         required=False, allow_null=True, min_value=0, max_value=366,
     )
     attendance_days_present = serializers.IntegerField(
         required=False, allow_null=True, min_value=0, max_value=366,
     )
+    attendance_days_absent = serializers.IntegerField(
+        required=False, allow_null=True, min_value=0, max_value=366,
+    )
     affective_assessment = serializers.DictField(
-        child=serializers.CharField(max_length=60, allow_blank=True, trim_whitespace=True),
-        required=False,
+        child=serializers.IntegerField(min_value=1, max_value=5), required=False,
     )
     psychomotor_assessment = serializers.DictField(
-        child=serializers.CharField(max_length=60, allow_blank=True, trim_whitespace=True),
-        required=False,
+        child=serializers.IntegerField(min_value=1, max_value=5), required=False,
     )
     teacher_remarks = serializers.CharField(
         required=False, allow_blank=True, max_length=2000, trim_whitespace=True,
@@ -399,17 +453,51 @@ class ReportCardAssessmentUpdateSerializer(serializers.Serializer):
 
     def validate(self, attrs):
         summary = self.context.get('summary')
-        total_days = attrs.get('attendance_total_school_days', summary.attendance_total_school_days if summary else None)
-        days_present = attrs.get('attendance_days_present', summary.attendance_days_present if summary else None)
-
-        if (total_days is None) != (days_present is None):
+        examination = attrs.get('examination')
+        if examination:
+            enrollment = summary.student_enrollment
+            if (
+                examination.academic_term_id != summary.academic_term_id
+                or examination.academic_session_id != enrollment.academic_session_id
+            ):
+                raise serializers.ValidationError({
+                    'examination': 'The selected examination must belong to this student report card academic session and term.'
+                })
+            if examination.total_school_days is None:
+                raise serializers.ValidationError({
+                    'examination': 'The administrator must set total school days in Examination Setup before report cards can be completed.'
+                })
+            if examination.applicable_classes.exists() and not examination.applicable_classes.filter(pk=enrollment.class_obj_id).exists():
+                raise serializers.ValidationError({
+                    "examination": "The selected examination does not apply to this student's class."
+                })
+            attrs['attendance_total_school_days'] = examination.total_school_days
+            existing_absent = summary.attendance_days_absent
+            if existing_absent is None and summary.attendance_total_school_days is not None and summary.attendance_days_present is not None:
+                existing_absent = summary.attendance_total_school_days - summary.attendance_days_present
+            absent = attrs.get('attendance_days_absent', existing_absent)
+            if absent is None:
+                raise serializers.ValidationError({"attendance_days_absent": "Enter the student's days absent for this examination."})
+            attrs['attendance_days_absent'] = absent
+            if absent > examination.total_school_days:
+                raise serializers.ValidationError({'attendance_days_absent': 'Days absent cannot exceed total school days.'})
+            attrs['attendance_days_present'] = examination.total_school_days - absent
+            attrs['examination'] = examination
+        elif 'attendance_days_absent' in attrs:
             raise serializers.ValidationError({
-                'attendance': 'Enter both total school days and days present, or leave both blank.'
+                'examination': 'Select the examination configured by the administrator before entering days absent.'
             })
-        if total_days is not None and days_present is not None and days_present > total_days:
-            raise serializers.ValidationError({
-                'attendance_days_present': 'Days present cannot exceed total school days.'
-            })
+        else:
+            total_days = attrs.get('attendance_total_school_days', summary.attendance_total_school_days if summary else None)
+            days_present = attrs.get('attendance_days_present', summary.attendance_days_present if summary else None)
+            if (total_days is None) != (days_present is None):
+                raise serializers.ValidationError({
+                    'attendance': 'For legacy attendance updates, enter both total school days and days present, or leave both blank.'
+                })
+            if total_days is not None and days_present is not None and days_present > total_days:
+                raise serializers.ValidationError({'attendance_days_present': 'Days present cannot exceed total school days.'})
+            if 'attendance_total_school_days' in attrs or 'attendance_days_present' in attrs:
+                attrs['attendance_days_absent'] = (total_days - days_present) if total_days is not None and days_present is not None else None
 
         for field, allowed_traits in (
             ('affective_assessment', AFFECTIVE_TRAITS),
@@ -420,14 +508,76 @@ class ReportCardAssessmentUpdateSerializer(serializers.Serializer):
             values = attrs[field]
             unknown = sorted(set(values) - set(allowed_traits))
             if unknown:
-                raise serializers.ValidationError({
-                    field: f'Unknown trait(s): {", ".join(unknown)}.'
-                })
-            existing_values = (getattr(self.context.get('summary'), field, {}) or {})
-            attrs[field] = {
-                trait: str(values.get(trait, existing_values.get(trait, ''))).strip()
-                for trait in allowed_traits
-            }
+                raise serializers.ValidationError({field: f'Unknown trait(s): {", ".join(unknown)}.'})
+            attrs[field] = {trait: values.get(trait, '') for trait in allowed_traits}
+        return attrs
+
+
+class BulkStudentReportCardAssessmentInputSerializer(serializers.Serializer):
+    summary_id = serializers.UUIDField(required=True)
+    # Drafts may omit fields while a teacher is still working. Attendance is
+    # nevertheless persisted as an integer (the frontend defaults it to zero).
+    attendance_days_absent = serializers.IntegerField(min_value=0, max_value=366, required=False)
+    affective_assessment = serializers.DictField(
+        child=serializers.IntegerField(min_value=1, max_value=5), required=False, default=dict,
+    )
+    psychomotor_assessment = serializers.DictField(
+        child=serializers.IntegerField(min_value=1, max_value=5), required=False, default=dict,
+    )
+    teacher_remarks = serializers.CharField(
+        max_length=2000, allow_blank=True, required=False,
+        trim_whitespace=True,
+    )
+
+    def validate(self, attrs):
+        for field, allowed_traits in (
+            ('affective_assessment', AFFECTIVE_TRAITS),
+            ('psychomotor_assessment', PSYCHOMOTOR_TRAITS),
+        ):
+            values = attrs.get(field, {})
+            unknown = sorted(set(values) - set(allowed_traits))
+            if unknown:
+                raise serializers.ValidationError({field: f'Unknown traits: {", ".join(unknown)}.'})
+        return attrs
+
+
+class BulkReportCardAssessmentSerializer(serializers.Serializer):
+    academic_term = serializers.UUIDField(required=True)
+    class_obj = serializers.UUIDField(required=True)
+    class_arm = serializers.UUIDField(required=False, allow_null=True)
+    examination = serializers.PrimaryKeyRelatedField(queryset=Examination.objects.filter(is_active=True))
+    save_mode = serializers.ChoiceField(choices=('DRAFT', 'COMPLETE'), required=False, default='COMPLETE')
+    students = BulkStudentReportCardAssessmentInputSerializer(many=True, min_length=1)
+
+    def validate(self, attrs):
+        summary_ids = [item['summary_id'] for item in attrs['students']]
+        if len(summary_ids) != len(set(summary_ids)):
+            raise serializers.ValidationError({'students': 'Each student report may appear only once in a batch.'})
+        examination = attrs['examination']
+        if examination.total_school_days is None:
+            raise serializers.ValidationError({'examination': 'The administrator must set total school days in Examination Setup before saving reports.'})
+
+        if attrs['save_mode'] == 'COMPLETE':
+            for item in attrs['students']:
+                if 'attendance_days_absent' not in item:
+                    raise serializers.ValidationError({'students': 'Days absent is required before completing the batch.'})
+                if item['attendance_days_absent'] > examination.total_school_days:
+                    raise serializers.ValidationError({'students': "A student's days absent cannot exceed the examination total school days."})
+                for field, allowed_traits in (
+                    ('affective_assessment', AFFECTIVE_TRAITS),
+                    ('psychomotor_assessment', PSYCHOMOTOR_TRAITS),
+                ):
+                    values = item.get(field, {})
+                    missing = sorted(set(allowed_traits) - set(values))
+                    if missing:
+                        raise serializers.ValidationError({field: f'Missing traits: {", ".join(missing)}.'})
+                if not item.get('teacher_remarks', '').strip():
+                    raise serializers.ValidationError({'teacher_remarks': 'A teacher remark is required before completing the batch.'})
+        else:
+            for item in attrs['students']:
+                absent = item.get('attendance_days_absent')
+                if absent is not None and absent > examination.total_school_days:
+                    raise serializers.ValidationError({'students': "A student's days absent cannot exceed the examination total school days."})
         return attrs
 
 

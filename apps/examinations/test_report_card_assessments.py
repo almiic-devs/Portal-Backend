@@ -8,7 +8,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm
 from apps.students.models import Student, StudentEnrollment
-from .models import ResultWorkflowStatus, StudentTermSummary
+from .models import Examination, ResultWorkflowStatus, StudentTermSummary
 from .reports import build_report_card_payload
 from .views import StudentTermSummaryViewSet
 from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
@@ -69,6 +69,7 @@ class ReportCardSupplementaryAssessmentTests(TestCase):
         self.admin.roles.add(admin_role)
         self.factory = APIRequestFactory()
         self.view = StudentTermSummaryViewSet.as_view({'patch': 'report_card_assessment'})
+        self.bulk_view = StudentTermSummaryViewSet.as_view({'post': 'bulk_report_card_assessment'})
 
     def _patch(self, payload):
         request = self.factory.patch(
@@ -81,13 +82,14 @@ class ReportCardSupplementaryAssessmentTests(TestCase):
 
     @patch('apps.examinations.views.log_audit_event')
     def test_admin_can_save_attendance_and_trait_ratings(self, audit_mock):
-        affective = {trait: 'Good' for trait in AFFECTIVE_TRAITS}
-        psychomotor = {trait: 'Very Good' for trait in PSYCHOMOTOR_TRAITS}
+        affective = {trait: 4 for trait in AFFECTIVE_TRAITS}
+        psychomotor = {trait: 5 for trait in PSYCHOMOTOR_TRAITS}
         response = self._patch({
             'attendance_total_school_days': 60,
             'attendance_days_present': 57,
             'affective_assessment': affective,
             'psychomotor_assessment': psychomotor,
+            'teacher_remarks': 'A diligent learner who is making steady progress.',
         })
 
         self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
@@ -127,8 +129,8 @@ class ReportCardSupplementaryAssessmentTests(TestCase):
     def test_report_card_payload_uses_saved_attendance_and_ratings(self):
         self.summary.attendance_total_school_days = 60
         self.summary.attendance_days_present = 57
-        self.summary.affective_assessment = {trait: 'Good' for trait in AFFECTIVE_TRAITS}
-        self.summary.psychomotor_assessment = {trait: 'Very Good' for trait in PSYCHOMOTOR_TRAITS}
+        self.summary.affective_assessment = {trait: 4 for trait in AFFECTIVE_TRAITS}
+        self.summary.psychomotor_assessment = {trait: 5 for trait in PSYCHOMOTOR_TRAITS}
         self.summary.save()
 
         settings_obj = SimpleNamespace(
@@ -151,5 +153,186 @@ class ReportCardSupplementaryAssessmentTests(TestCase):
             'days_present': 57,
             'days_absent': 3,
         })
-        self.assertEqual(payload['affective_assessment'][0]['rating'], 'Good')
-        self.assertEqual(payload['psychomotor_assessment'][0]['rating'], 'Very Good')
+        self.assertEqual(payload['affective_assessment'][0]['rating'], 4)
+        self.assertEqual(payload['psychomotor_assessment'][0]['rating'], 5)
+
+
+    @patch('apps.examinations.views.log_audit_event')
+    def test_single_report_update_uses_exam_school_days_and_editable_days_absent(self, audit_mock):
+        examination = Examination.objects.create(
+            name='2026/2027 First Term Examination',
+            examination_type=Examination.ExamType.FIRST_TERM,
+            academic_session=self.session,
+            academic_term=self.term,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 12, 10),
+            total_school_days=60,
+        )
+        response = self._patch({
+            'examination': str(examination.pk),
+            'attendance_days_absent': 6,
+            'affective_assessment': {trait: 3 for trait in AFFECTIVE_TRAITS},
+            'psychomotor_assessment': {trait: 4 for trait in PSYCHOMOTOR_TRAITS},
+            'teacher_remarks': 'A focused learner who is making steady progress.',
+        })
+        self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
+        self.summary.refresh_from_db()
+        self.assertEqual(self.summary.examination_id, examination.pk)
+        self.assertEqual(self.summary.attendance_total_school_days, 60)
+        self.assertEqual(self.summary.attendance_days_absent, 6)
+        self.assertEqual(self.summary.attendance_days_present, 54)
+        self.assertEqual(response.data['data']['attendance']['days_present'], 54)
+        self.assertEqual(response.data['data']['attendance']['days_absent'], 6)
+        audit_mock.assert_called_once()
+
+    @patch('apps.examinations.views.log_audit_event')
+    def test_batch_report_saves_all_student_details_and_calculates_days_present(self, audit_mock):
+        examination = Examination.objects.create(
+            name='2026/2027 First Term Examination',
+            examination_type=Examination.ExamType.FIRST_TERM,
+            academic_session=self.session,
+            academic_term=self.term,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 12, 10),
+            total_school_days=60,
+        )
+        payload = {
+            'academic_term': str(self.term.pk),
+            'class_obj': str(self.class_obj.pk),
+            'examination': str(examination.pk),
+            'students': [{
+                'summary_id': str(self.summary.pk),
+                'attendance_days_absent': 4,
+                'affective_assessment': {trait: 4 for trait in AFFECTIVE_TRAITS},
+                'psychomotor_assessment': {trait: 5 for trait in PSYCHOMOTOR_TRAITS},
+                'teacher_remarks': 'A capable learner who should maintain this effort.',
+            }],
+        }
+        request = self.factory.post(
+            '/api/v1/examinations/term-summaries/bulk-report-card-assessment/',
+            payload,
+            format='json',
+        )
+        force_authenticate(request, user=self.admin)
+        response = self.bulk_view(request)
+
+        self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
+        self.summary.refresh_from_db()
+        self.assertEqual(self.summary.examination_id, examination.pk)
+        self.assertEqual(self.summary.attendance_total_school_days, 60)
+        self.assertEqual(self.summary.attendance_days_absent, 4)
+        self.assertEqual(self.summary.attendance_days_present, 56)
+        self.assertEqual(self.summary.affective_assessment[AFFECTIVE_TRAITS[0]], 4)
+        self.assertEqual(self.summary.psychomotor_assessment[PSYCHOMOTOR_TRAITS[0]], 5)
+        self.assertEqual(response.data['data']['updated_count'], 1)
+        self.assertEqual(audit_mock.call_count, 1)
+
+    @patch('apps.examinations.views.log_audit_event')
+    def test_batch_draft_saves_partial_details_and_preserves_result_workflow_status(self, audit_mock):
+        examination = Examination.objects.create(
+            name='2026/2027 First Term Examination',
+            examination_type=Examination.ExamType.FIRST_TERM,
+            academic_session=self.session,
+            academic_term=self.term,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 12, 10),
+            total_school_days=60,
+        )
+        original_status = self.summary.status
+        request = self.factory.post(
+            '/api/v1/examinations/term-summaries/bulk-report-card-assessment/',
+            {
+                'academic_term': str(self.term.pk),
+                'class_obj': str(self.class_obj.pk),
+                'examination': str(examination.pk),
+                'save_mode': 'DRAFT',
+                'students': [{
+                    'summary_id': str(self.summary.pk),
+                    'attendance_days_absent': 0,
+                    'affective_assessment': {AFFECTIVE_TRAITS[0]: 4},
+                    'psychomotor_assessment': {PSYCHOMOTOR_TRAITS[0]: 3},
+                    'teacher_remarks': '',
+                }],
+            },
+            format='json',
+        )
+        force_authenticate(request, user=self.admin)
+        response = self.bulk_view(request)
+
+        self.assertEqual(response.status_code, 200, getattr(response, 'data', None))
+        self.assertEqual(response.data['data']['updated_count'], 1)
+        self.assertEqual(response.data['data']['save_mode'], 'DRAFT')
+        self.summary.refresh_from_db()
+        self.assertEqual(self.summary.attendance_days_absent, 0)
+        self.assertEqual(self.summary.attendance_days_present, 60)
+        self.assertEqual(self.summary.affective_assessment, {AFFECTIVE_TRAITS[0]: 4})
+        self.assertEqual(self.summary.psychomotor_assessment, {PSYCHOMOTOR_TRAITS[0]: 3})
+        self.assertEqual(self.summary.teacher_remarks, '')
+        self.assertEqual(self.summary.status, original_status)
+        audit_mock.assert_called_once()
+
+    def test_complete_batch_rejects_incomplete_draft_values(self):
+        examination = Examination.objects.create(
+            name='2026/2027 First Term Examination',
+            examination_type=Examination.ExamType.FIRST_TERM,
+            academic_session=self.session,
+            academic_term=self.term,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 12, 10),
+            total_school_days=60,
+        )
+        request = self.factory.post(
+            '/api/v1/examinations/term-summaries/bulk-report-card-assessment/',
+            {
+                'academic_term': str(self.term.pk),
+                'class_obj': str(self.class_obj.pk),
+                'examination': str(examination.pk),
+                'save_mode': 'COMPLETE',
+                'students': [{
+                    'summary_id': str(self.summary.pk),
+                    'attendance_days_absent': 0,
+                    'affective_assessment': {},
+                    'psychomotor_assessment': {},
+                    'teacher_remarks': '',
+                }],
+            },
+            format='json',
+        )
+        force_authenticate(request, user=self.admin)
+        response = self.bulk_view(request)
+        self.assertEqual(response.status_code, 400)
+        self.summary.refresh_from_db()
+        self.assertIsNone(self.summary.examination_id)
+
+    def test_batch_report_rejects_days_absent_above_exam_total(self):
+        examination = Examination.objects.create(
+            name='Short First Term Examination',
+            examination_type=Examination.ExamType.FIRST_TERM,
+            academic_session=self.session,
+            academic_term=self.term,
+            start_date=date(2026, 11, 1),
+            end_date=date(2026, 12, 10),
+            total_school_days=30,
+        )
+        request = self.factory.post(
+            '/api/v1/examinations/term-summaries/bulk-report-card-assessment/',
+            {
+                'academic_term': str(self.term.pk),
+                'class_obj': str(self.class_obj.pk),
+                'examination': str(examination.pk),
+                'students': [{
+                    'summary_id': str(self.summary.pk),
+                    'attendance_days_absent': 31,
+                    'affective_assessment': {trait: 3 for trait in AFFECTIVE_TRAITS},
+                    'psychomotor_assessment': {trait: 3 for trait in PSYCHOMOTOR_TRAITS},
+                    'teacher_remarks': 'A good learner.',
+                }],
+            },
+            format='json',
+        )
+        force_authenticate(request, user=self.admin)
+        response = self.bulk_view(request)
+        self.assertEqual(response.status_code, 400)
+        self.summary.refresh_from_db()
+        self.assertIsNone(self.summary.examination_id)
+

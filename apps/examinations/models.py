@@ -65,6 +65,12 @@ class Examination(TimeStampedUUIDModel):
     )
     start_date = models.DateField()
     end_date = models.DateField()
+    total_school_days = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        validators=[MinValueValidator(1), MaxValueValidator(366)],
+        help_text='Total number of instructional days covered by this examination/reporting period.',
+    )
     status = models.CharField(max_length=20, choices=ExamStatus.choices, default=ExamStatus.SCHEDULED)
     is_active = models.BooleanField(default=True)
     instructions = models.TextField(blank=True, null=True)
@@ -583,6 +589,14 @@ class StudentTermSummary(TimeStampedUUIDModel):
         on_delete=models.PROTECT,
         related_name='term_summaries'
     )
+    examination = models.ForeignKey(
+        Examination,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='student_term_summaries',
+        help_text='Examination configuration used for this report card, including total school days.',
+    )
 
     subjects_offered = models.PositiveSmallIntegerField(default=0)
     subjects_passed = models.PositiveSmallIntegerField(default=0)
@@ -609,6 +623,11 @@ class StudentTermSummary(TimeStampedUUIDModel):
         null=True,
         blank=True,
         help_text='Number of days the student was present during the term.',
+    )
+    attendance_days_absent = models.PositiveSmallIntegerField(
+        null=True,
+        blank=True,
+        help_text='Teacher-entered number of days absent for the linked examination.',
     )
     affective_assessment = models.JSONField(
         default=dict,

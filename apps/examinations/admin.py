@@ -12,7 +12,7 @@ from .models import (
 
 @admin.register(Examination)
 class ExaminationAdmin(admin.ModelAdmin):
-    list_display = ('name', 'examination_type', 'academic_session', 'academic_term', 'start_date', 'end_date', 'status', 'is_active')
+    list_display = ('name', 'examination_type', 'academic_session', 'academic_term', 'start_date', 'end_date', 'total_school_days', 'status', 'is_active')
     list_filter = ('examination_type', 'status', 'is_active', 'academic_session')
     search_fields = ('name', 'academic_session__name')
     filter_horizontal = ('applicable_classes',)
@@ -63,7 +63,7 @@ class StudentResultAdmin(admin.ModelAdmin):
 
 @admin.register(StudentTermSummary)
 class StudentTermSummaryAdmin(admin.ModelAdmin):
-    list_display = ('student_enrollment', 'academic_term', 'subjects_offered', 'total_score', 'average_score', 'class_position', 'status')
+    list_display = ('student_enrollment', 'academic_term', 'examination', 'attendance_days_absent', 'subjects_offered', 'total_score', 'average_score', 'class_position', 'status')
     list_filter = ('status', 'academic_term', 'student_enrollment__class_obj')
     search_fields = (
         'student_enrollment__student__first_name',
