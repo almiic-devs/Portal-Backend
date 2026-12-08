@@ -1,15 +1,24 @@
+from uuid import UUID
+
+from django.db.models import Prefetch, Q, Subquery
 from rest_framework import permissions, status
+from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from drf_spectacular.utils import extend_schema, OpenApiParameter, OpenApiResponse
 from drf_spectacular.types import OpenApiTypes
 
+from apps.academics.models import AcademicSession, SchoolSettings
+from apps.core.pagination import StandardResultsSetPagination
 from apps.dashboard.services.academic_services import build_academic_overview_payload, build_enrollment_analytics_payload, build_result_analytics_payload, build_staff_analytics_payload
 from apps.dashboard.services.admin_services import build_admin_dashboard_payload
 from apps.dashboard.services.guardian_services import build_parent_dashboard_payload
 from apps.dashboard.services.staff_services import build_staff_dashboard_payload
 from apps.dashboard.services.student_services import build_student_dashboard_payload
+from apps.staff.models import TeacherAssignment
+from apps.students.models import Student, StudentEnrollment
+from apps.students.serializers import StudentListSerializer
 from .permissions import (
     IsAdminPortalUser,
     IsStaffPortalUser,
@@ -396,6 +405,144 @@ class StaffDashboardAPIView(APIView):
             "success": True,
             "data": payload,
         }, status=status.HTTP_200_OK)
+
+
+
+class StaffClassStudentsAPIView(APIView):
+    """Return the current-session student roster for one class-teacher assignment.
+
+    The assignment UUID is the only scope selector accepted from the client.
+    The server resolves the current academic session and verifies that the
+    assignment belongs to the authenticated staff member before querying the
+    matching StudentEnrollment rows.
+    """
+    permission_classes = [permissions.IsAuthenticated, IsStaffPortalUser]
+    pagination_class = StandardResultsSetPagination
+
+    @extend_schema(
+        tags=['Portal - Staff Workspace'],
+        summary='List students in an assigned class-teacher scope',
+        description=(
+            'Returns active and repeating students enrolled in the current academic session '
+            'for a class-teacher assignment owned by the authenticated staff member. '
+            'Class, arm, session and enrollment status are applied to the same enrollment record. '
+            'A class-wide assignment (no arm) includes every arm in that class.'
+        ),
+        parameters=[
+            OpenApiParameter(
+                name='assignment_id',
+                type=OpenApiTypes.UUID,
+                location=OpenApiParameter.QUERY,
+                required=True,
+                description='The current-session class-teacher assignment UUID from the staff dashboard.',
+            ),
+            OpenApiParameter(
+                name='search',
+                type=OpenApiTypes.STR,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description='Search student name, admission number or email.',
+            ),
+            OpenApiParameter(
+                name='page',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+            ),
+            OpenApiParameter(
+                name='page_size',
+                type=OpenApiTypes.INT,
+                location=OpenApiParameter.QUERY,
+                required=False,
+                description='Page size (maximum 100).',
+            ),
+        ],
+        responses={
+            200: OpenApiResponse(description='Paginated current-session student roster.'),
+            403: OpenApiResponse(description='The assignment is not an active class-teacher assignment belonging to this staff member.'),
+        },
+    )
+    def get(self, request):
+        raw_assignment_id = request.query_params.get('assignment_id')
+        if not raw_assignment_id:
+            raise ValidationError({'assignment_id': 'Select one of your current-session class-teacher assignments.'})
+
+        try:
+            assignment_id = UUID(str(raw_assignment_id))
+        except (TypeError, ValueError, AttributeError):
+            raise ValidationError({'assignment_id': 'A valid assignment UUID is required.'})
+
+        settings_obj = SchoolSettings.load()
+        current_session = (
+            settings_obj.current_session
+            or AcademicSession.objects.order_by('-start_date').first()
+        )
+        if current_session is None:
+            return Response(
+                {'detail': 'No current academic session has been configured.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        assignment = (
+            TeacherAssignment.objects.filter(
+                pk=assignment_id,
+                staff_id=request.user.staff_profile.pk,
+                academic_session_id=current_session.pk,
+                is_active=True,
+            )
+            .filter(
+                Q(is_class_teacher=True)
+                | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
+            )
+            .select_related('class_obj', 'class_arm', 'academic_session')
+            .first()
+        )
+        if assignment is None:
+            raise PermissionDenied(
+                'You can only view students for an active class-teacher assignment assigned to you in the current academic session.'
+            )
+
+        active_enrollments = StudentEnrollment.objects.filter(
+            academic_session_id=current_session.pk,
+            class_obj_id=assignment.class_obj_id,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
+        )
+        if assignment.class_arm_id:
+            active_enrollments = active_enrollments.filter(class_arm_id=assignment.class_arm_id)
+
+        students = (
+            Student.objects.filter(pk__in=Subquery(active_enrollments.order_by().values('student_id')))
+            .select_related('user')
+            .prefetch_related(
+                'user__roles',
+                Prefetch(
+                    'enrollments',
+                    queryset=active_enrollments.select_related(
+                        'academic_session', 'class_obj', 'class_arm'
+                    ).order_by('-academic_session__start_date', '-created_at'),
+                    to_attr='_list_enrollments',
+                ),
+            )
+        )
+
+        search = request.query_params.get('search', '').strip()
+        if search:
+            students = students.filter(
+                Q(first_name__icontains=search)
+                | Q(middle_name__icontains=search)
+                | Q(last_name__icontains=search)
+                | Q(user__login_id__icontains=search)
+                | Q(user__email__icontains=search)
+            )
+
+        students = students.order_by('last_name', 'first_name', 'middle_name', 'pk')
+        paginator = self.pagination_class()
+        page = paginator.paginate_queryset(students, request, view=self)
+        serializer = StudentListSerializer(page, many=True, context={'request': request})
+        return paginator.get_paginated_response(serializer.data)
 
 
 

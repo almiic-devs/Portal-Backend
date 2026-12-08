@@ -9,6 +9,7 @@ from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, SchoolSettings, Subject
 from apps.dashboard.permissions import IsParentPortalUser
 from .models import Student, StudentEnrollment, StudentEnrollmentSubject, StudentGuardian, StudentPromotionLog, StudentPromotionJob
+from .filters import StudentFilter
 from apps.audit.models import AuditLog
 from .permissions import IsStudentAdminOrAuthorizedStaff
 from .serializers import StudentPromotionSerializer, StudentProvisioningSerializer, StudentReadSerializer, StudentSerializer
@@ -893,4 +894,124 @@ class StudentPromotionJobAPITests(TestCase):
         self.assertEqual(
             StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
             11,
+        )
+
+
+class StudentDirectoryEnrollmentFilterTests(TestCase):
+    """Directory filters must match one exact session-bound enrollment."""
+
+    def setUp(self):
+        self.previous_session = AcademicSession.objects.create(
+            name='2025/2026',
+            start_date=date(2025, 9, 1),
+            end_date=date(2026, 7, 31),
+        )
+        self.selected_session = AcademicSession.objects.create(
+            name='2026/2027',
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 31),
+        )
+        self.ss1 = Class.objects.create(
+            name='SS1',
+            code='SS1',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        self.ss2 = Class.objects.create(
+            name='SS2',
+            code='SS2',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        self.ss1_science = ClassArm.objects.create(
+            class_obj=self.ss1,
+            name='Science',
+            code='SCI',
+        )
+        self.ss2_science = ClassArm.objects.create(
+            class_obj=self.ss2,
+            name='Science',
+            code='SCI',
+        )
+
+        self.promoted_student = self.create_student(
+            'DIR-PROMOTED-001',
+            'Promoted',
+        )
+        StudentEnrollment.objects.create(
+            student=self.promoted_student,
+            academic_session=self.previous_session,
+            class_obj=self.ss1,
+            class_arm=self.ss1_science,
+            enrollment_date=date(2025, 9, 1),
+            status=StudentEnrollment.EnrollmentStatus.COMPLETED,
+            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+        StudentEnrollment.objects.create(
+            student=self.promoted_student,
+            academic_session=self.selected_session,
+            class_obj=self.ss2,
+            class_arm=self.ss2_science,
+            enrollment_date=date(2026, 9, 1),
+            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+
+        self.correct_student = self.create_student(
+            'DIR-CORRECT-001',
+            'Correct',
+        )
+        StudentEnrollment.objects.create(
+            student=self.correct_student,
+            academic_session=self.selected_session,
+            class_obj=self.ss1,
+            class_arm=self.ss1_science,
+            # The session foreign key, not this date field or the student's
+            # original admission year, determines which session owns the row.
+            enrollment_date=date(2025, 9, 1),
+            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+
+    @staticmethod
+    def create_student(login_id, first_name):
+        user = User.objects.create_user(
+            login_id=login_id,
+            email=f'{login_id.lower()}@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        return Student.objects.create(
+            user=user,
+            first_name=first_name,
+            last_name='Directory',
+            date_of_birth=date(2010, 1, 1),
+            gender=Student.GenderChoices.MALE,
+            admission_date=date(2025, 9, 1),
+        )
+
+    def test_session_class_arm_and_track_must_match_the_same_enrollment(self):
+        student_ids = list(
+            StudentFilter(
+                data={
+                    'session_id': str(self.selected_session.pk),
+                    'class_id': str(self.ss1.pk),
+                    'class_arm': str(self.ss1_science.pk),
+                    'academic_track': StudentEnrollment.AcademicTrack.SCIENCE,
+                },
+                queryset=Student.objects.all(),
+            ).qs.values_list('pk', flat=True)
+        )
+
+        self.assertEqual(student_ids, [self.correct_student.pk])
+        self.assertNotIn(self.promoted_student.pk, student_ids)
+
+    def test_session_filter_does_not_depend_on_admission_or_enrollment_date_year(self):
+        student_ids = list(
+            StudentFilter(
+                data={'session_id': str(self.selected_session.pk)},
+                queryset=Student.objects.all(),
+            ).qs.values_list('pk', flat=True)
+        )
+
+        self.assertCountEqual(
+            student_ids,
+            [self.promoted_student.pk, self.correct_student.pk],
         )

@@ -8,6 +8,7 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
 from django.db.models import Q, Prefetch
 from django.core.exceptions import ValidationError as DjangoValidationError
+from uuid import UUID
 from rest_framework.filters import SearchFilter, OrderingFilter
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
@@ -102,7 +103,40 @@ class StudentViewSet(viewsets.ModelViewSet):
         if self.action == 'list':
             list_enrollments = StudentEnrollment.objects.select_related(
                 'academic_session', 'class_obj', 'class_arm'
-            ).order_by('-academic_session__start_date', '-created_at')[:1]
+            )
+
+            # When the directory is filtered by an academic session, class,
+            # arm or track, show that matching enrollment in the row instead
+            # of always displaying the student's latest enrollment. Apply the
+            # same constraints together so the displayed placement agrees
+            # with the correlated enrollment filter in StudentFilter.
+            enrollment_filter_fields = {
+                'session_id': 'academic_session_id',
+                'class_id': 'class_obj_id',
+                'class_arm': 'class_arm_id',
+                'academic_track': 'academic_track',
+            }
+            selected_enrollment_filters = {}
+            for query_param, model_field in enrollment_filter_fields.items():
+                value = self.request.query_params.get(query_param)
+                if value in (None, ''):
+                    continue
+                if model_field.endswith('_id'):
+                    try:
+                        value = UUID(value)
+                    except (TypeError, ValueError, AttributeError):
+                        # Let django-filter return the normal validation error;
+                        # do not fail early while constructing the display prefetch.
+                        continue
+                selected_enrollment_filters[model_field] = value
+
+            if selected_enrollment_filters:
+                list_enrollments = list_enrollments.filter(**selected_enrollment_filters)
+
+            list_enrollments = list_enrollments.order_by(
+                '-academic_session__start_date', '-created_at'
+            )[:1]
+
             qs = qs.prefetch_related(
                 'user__roles',
                 Prefetch('enrollments', queryset=list_enrollments, to_attr='_list_enrollments')
