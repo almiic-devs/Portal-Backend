@@ -1017,3 +1017,148 @@ class StudentDirectoryEnrollmentFilterTests(TestCase):
             student_ids,
             [self.promoted_student.pk, self.correct_student.pk],
         )
+
+
+class StudentEnrollmentDeletionTests(TestCase):
+    """Only SUPER_ADMIN may remove an enrollment, and academic history is protected."""
+
+    def setUp(self):
+        self.super_admin_role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.SUPER_ADMIN,
+        )
+        self.admin_role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.ADMIN,
+        )
+        student_role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.STUDENT,
+        )
+
+        self.super_admin = User.objects.create_user(
+            login_id='SUPER-ENROLL-DELETE-001',
+            email='super-enroll-delete@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        self.super_admin.roles.add(self.super_admin_role)
+
+        self.admin = User.objects.create_user(
+            login_id='ADMIN-ENROLL-DELETE-001',
+            email='admin-enroll-delete@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        self.admin.roles.add(self.admin_role)
+
+        self.session = AcademicSession.objects.create(
+            name='2026/2027',
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 31),
+        )
+        self.term = AcademicTerm.objects.create(
+            session=self.session,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2026, 9, 1),
+            end_date=date(2026, 12, 20),
+        )
+        self.class_obj = Class.objects.create(
+            name='SS1',
+            code='SS1-ENR-DEL',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        self.subject = Subject.objects.create(
+            name='Enrollment Deletion Mathematics',
+            code='ENR-DEL-MTH',
+        )
+        ClassSubject.objects.create(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.subject,
+            is_compulsory=True,
+        )
+
+        student_user = User.objects.create_user(
+            login_id='STU-ENROLL-DELETE-001',
+            email='student-enroll-delete@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student_user.roles.add(student_role)
+        self.student = Student.objects.create(
+            user=student_user,
+            first_name='Enrollment',
+            last_name='Deletion',
+            date_of_birth=date(2010, 1, 1),
+            gender=Student.GenderChoices.FEMALE,
+            admission_date=date(2026, 9, 1),
+        )
+        self.enrollment = StudentEnrollment.objects.create(
+            student=self.student,
+            academic_session=self.session,
+            academic_term=self.term,
+            class_obj=self.class_obj,
+            enrollment_date=date(2026, 9, 1),
+            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+            enrollment_type=StudentEnrollment.EnrollmentType.NEW_ADMISSION,
+            academic_track=StudentEnrollment.AcademicTrack.GENERAL,
+        )
+        self.url = reverse(
+            'students:student-enrollment-detail',
+            kwargs={'pk': self.enrollment.pk},
+        )
+        self.client = APIClient()
+
+    def test_super_admin_can_delete_enrollment_without_academic_history(self):
+        registration_ids = list(
+            StudentEnrollmentSubject.objects.filter(
+                student_enrollment=self.enrollment,
+            ).values_list('pk', flat=True)
+        )
+        self.assertTrue(registration_ids, 'The fixture should create the compulsory subject registration.')
+
+        self.client.force_authenticate(user=self.super_admin)
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(
+            StudentEnrollment.objects.filter(pk=self.enrollment.pk).exists()
+        )
+        self.assertFalse(
+            StudentEnrollmentSubject.objects.filter(pk__in=registration_ids).exists()
+        )
+        self.assertTrue(Student.objects.filter(pk=self.student.pk).exists())
+        self.assertTrue(
+            AuditLog.objects.filter(
+                action='DELETE',
+                category='STUDENTS',
+                object_id=str(self.enrollment.pk),
+            ).exists()
+        )
+
+    def test_admin_cannot_delete_enrollment(self):
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, 403)
+        self.assertTrue(
+            StudentEnrollment.objects.filter(pk=self.enrollment.pk).exists()
+        )
+
+    def test_super_admin_cannot_delete_enrollment_with_subject_results(self):
+        from apps.examinations.models import StudentResult
+
+        result = StudentResult.objects.create(
+            student_enrollment=self.enrollment,
+            academic_term=self.term,
+            subject=self.subject,
+        )
+
+        self.client.force_authenticate(user=self.super_admin)
+        response = self.client.delete(self.url)
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.data['code'],
+            'ENROLLMENT_HAS_ACADEMIC_RECORDS',
+        )
+        self.assertEqual(response.data['protected_records']['subject_results'], 1)
+        self.assertTrue(
+            StudentEnrollment.objects.filter(pk=self.enrollment.pk).exists()
+        )
+        self.assertTrue(StudentResult.objects.filter(pk=result.pk).exists())

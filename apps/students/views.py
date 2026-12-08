@@ -2,10 +2,11 @@
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.exceptions import MethodNotAllowed, ValidationError, PermissionDenied
+from rest_framework.exceptions import MethodNotAllowed, ValidationError, PermissionDenied, NotFound
 from drf_spectacular.utils import extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
+from django.db.models.deletion import ProtectedError
 from django.db.models import Q, Prefetch
 from django.core.exceptions import ValidationError as DjangoValidationError
 from uuid import UUID
@@ -46,6 +47,12 @@ class IsStudentEnrollmentAccess(permissions.BasePermission):
         user = request.user
         if not user or not user.is_authenticated:
             return False
+        # Permanently deleting an enrollment is a higher-risk operation than
+        # ordinary enrollment maintenance. ADMIN may create/update records, but
+        # only SUPER_ADMIN (or the Django root superuser) may delete them.
+        if request.method == 'DELETE':
+            return user.is_superuser or user.roles.filter(name='SUPER_ADMIN').exists()
+
         if user.is_superuser or user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists():
             return True
 
@@ -353,6 +360,60 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         assert_can_edit_user_profile(self.request.user, serializer.validated_data['student'].user)
         serializer.save()
 
+    def destroy(self, request, *args, **kwargs):
+        """Delete one session enrollment only when no protected academic history exists.
+
+        StudentEnrollmentSubject rows cascade with the enrollment. Scores,
+        computed subject results and term summaries are intentionally
+        protected because deleting their parent would destroy official
+        academic history. The row lock also prevents a score/result write from
+        racing the deletion check on PostgreSQL.
+        """
+        enrollment = self.get_object()
+        from apps.examinations.models import StudentScore, StudentResult, StudentTermSummary
+
+        try:
+            with transaction.atomic():
+                enrollment = StudentEnrollment.objects.select_for_update().get(pk=enrollment.pk)
+                protected_records = {
+                    'scores': StudentScore.objects.filter(student_enrollment=enrollment).count(),
+                    'subject_results': StudentResult.objects.filter(student_enrollment=enrollment).count(),
+                    'term_summaries': StudentTermSummary.objects.filter(student_enrollment=enrollment).count(),
+                }
+                if any(protected_records.values()):
+                    return Response(
+                        {
+                            'success': False,
+                            'code': 'ENROLLMENT_HAS_ACADEMIC_RECORDS',
+                            'message': (
+                                'This enrollment cannot be deleted because assessment scores, '
+                                'subject results or term report cards are linked to it. '
+                                'Those academic records have been preserved.'
+                            ),
+                            'protected_records': protected_records,
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+                enrollment.delete()
+        except StudentEnrollment.DoesNotExist:
+            raise NotFound('The enrollment no longer exists.')
+        except ProtectedError:
+            # Defensive fallback for any additional PROTECT relationship added
+            # elsewhere in the application in the future.
+            return Response(
+                {
+                    'success': False,
+                    'code': 'ENROLLMENT_HAS_PROTECTED_RECORDS',
+                    'message': (
+                        'This enrollment is referenced by protected records and cannot be deleted. '
+                        'No records were removed.'
+                    ),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @transaction.atomic
     def perform_update(self, serializer):
         enrollment = serializer.instance
@@ -430,10 +491,12 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 academic_session=enrollment.academic_session,
                 class_obj=enrollment.class_obj,
             ).select_related('subject').order_by('display_order', 'subject__name')
-            if not is_admin:
-                links = [link for link in links if link.is_available_for_track(enrollment.academic_track)]
-            else:
-                links = list(links)
+            # Return every subject offering configured for this class and
+            # session. Student/parent clients need the unavailable offerings as
+            # disabled explanations (e.g. "not available for Arts"), rather
+            # than silently hiding them. The save/submit service below remains
+            # authoritative and rejects a new selection outside the track.
+            links = list(links)
             minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track, enrollment.academic_session)
             return Response({
                 'enrollment_id': str(enrollment.id),
@@ -450,11 +513,18 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                         'name': link.subject.name,
                         'code': link.subject.code,
                         'category': link.subject.category,
-                        'is_compulsory': link.is_required_for_track(enrollment.academic_track),
+                        'is_compulsory': (
+                            link.is_active
+                            and link.subject.is_active
+                            and link.is_available_for_track(enrollment.academic_track)
+                            and link.is_required_for_track(enrollment.academic_track)
+                        ),
                         'is_compulsory_for_all': link.is_compulsory,
                         'required_for_tracks': link.required_for_tracks or [],
                         'available_tracks': link.available_tracks or [],
                         'is_available_for_track': link.is_available_for_track(enrollment.academic_track),
+                        'is_class_subject_active': link.is_active,
+                        'is_subject_active': link.subject.is_active,
                         'choice_group': link.choice_group,
                         'choice_group_min_select': link.choice_group_min_select,
                         'choice_group_max_select': link.choice_group_max_select,
