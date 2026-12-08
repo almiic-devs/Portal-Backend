@@ -1,8 +1,8 @@
 from uuid import UUID
 
-from django.db.models import Prefetch, Q, Subquery
+from django.db.models import Exists, OuterRef, Prefetch, Q, Subquery
 from rest_framework import permissions, status
-from rest_framework.exceptions import PermissionDenied, ValidationError
+from rest_framework.exceptions import NotFound, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -18,7 +18,7 @@ from apps.dashboard.services.staff_services import build_staff_dashboard_payload
 from apps.dashboard.services.student_services import build_student_dashboard_payload
 from apps.staff.models import TeacherAssignment
 from apps.students.models import Student, StudentEnrollment
-from apps.students.serializers import StudentListSerializer
+from apps.students.serializers import StudentListSerializer, StudentReadSerializer
 from .permissions import (
     IsAdminPortalUser,
     IsStaffPortalUser,
@@ -543,6 +543,85 @@ class StaffClassStudentsAPIView(APIView):
         page = paginator.paginate_queryset(students, request, view=self)
         serializer = StudentListSerializer(page, many=True, context={'request': request})
         return paginator.get_paginated_response(serializer.data)
+
+
+
+class StaffClassStudentDetailAPIView(APIView):
+    """Return a read-only student profile within the staff member's current class-teacher scope."""
+    permission_classes = [permissions.IsAuthenticated, IsStaffPortalUser]
+
+    @extend_schema(
+        tags=['Portal - Staff Workspace'],
+        summary='Retrieve a student profile from an assigned class-teacher scope',
+        description=(
+            'Returns the read-only student profile only when the authenticated staff member has an active '
+            'class-teacher assignment for the current academic session and the student has an active or '
+            'repeating enrollment in that exact class/arm scope. Internal administrative notes are excluded.'
+        ),
+        responses={
+            200: OpenApiResponse(description='Read-only student profile.'),
+            404: OpenApiResponse(description="Student is not in one of the staff member's current-session class-teacher scopes."),
+        },
+    )
+    def get(self, request, student_id):
+        settings_obj = SchoolSettings.load()
+        current_session = (
+            settings_obj.current_session
+            or AcademicSession.objects.order_by('-start_date').first()
+        )
+        if current_session is None:
+            return Response(
+                {'detail': 'No current academic session has been configured.'},
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        assignments = TeacherAssignment.objects.filter(
+            staff_id=request.user.staff_profile.pk,
+            academic_session_id=current_session.pk,
+            is_active=True,
+        ).filter(
+            Q(is_class_teacher=True)
+            | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
+        ).values_list('class_obj_id', 'class_arm_id')
+
+        assignment_scope = Q(pk__in=[])
+        for class_id, class_arm_id in assignments:
+            scope = Q(class_obj_id=class_id)
+            if class_arm_id:
+                scope &= Q(class_arm_id=class_arm_id)
+            assignment_scope |= scope
+
+        authorized_enrollments = StudentEnrollment.objects.filter(
+            student_id=OuterRef('pk'),
+            academic_session_id=current_session.pk,
+            status__in=[
+                StudentEnrollment.EnrollmentStatus.ENROLLED,
+                StudentEnrollment.EnrollmentStatus.REPEATING,
+            ],
+        ).filter(assignment_scope)
+
+        student = (
+            Student.objects.filter(pk=student_id)
+            .annotate(_in_class_teacher_scope=Exists(authorized_enrollments))
+            .filter(_in_class_teacher_scope=True)
+            .select_related('user')
+            .prefetch_related(
+                'user__roles',
+                'guardians__guardian__roles',
+                'enrollments__academic_session__terms',
+                'enrollments__class_obj__arms',
+                'enrollments__class_obj__class_subjects__subject',
+                'enrollments__class_arm',
+                'documents__uploaded_by',
+            )
+            .first()
+        )
+        if student is None:
+            # Return 404 rather than revealing whether an out-of-scope student ID exists.
+            raise NotFound('The student is not in one of your assigned classes for the current academic session.')
+
+        serializer = StudentReadSerializer(student, context={'request': request})
+        return Response(serializer.data, status=status.HTTP_200_OK)
 
 
 

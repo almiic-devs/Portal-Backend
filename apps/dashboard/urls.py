@@ -4,6 +4,7 @@ from .views import (
     AdminDashboardAPIView,
     StaffDashboardAPIView,
     StaffClassStudentsAPIView,
+    StaffClassStudentDetailAPIView,
     StudentDashboardAPIView,
     ParentDashboardAPIView,
     AcademicOverviewAPIView,
@@ -20,6 +21,7 @@ urlpatterns = [
     path('admin/', AdminDashboardAPIView.as_view(), name='dashboard-admin'),
     path('staff/', StaffDashboardAPIView.as_view(), name='dashboard-staff'),
     path('staff/class-students/', StaffClassStudentsAPIView.as_view(), name='dashboard-staff-class-students'),
+    path('staff/class-students/<uuid:student_id>/', StaffClassStudentDetailAPIView.as_view(), name='dashboard-staff-class-student-detail'),
     path('student/', StudentDashboardAPIView.as_view(), name='dashboard-student'),
     path('parent/', ParentDashboardAPIView.as_view(), name='dashboard-parent'),
 

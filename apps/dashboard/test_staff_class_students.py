@@ -223,6 +223,116 @@ class StaffClassStudentsEndpointTests(TestCase):
 
         self.assertEqual(response.status_code, 403)
 
+
+    def _get_student_detail(self, student):
+        return self.client.get(f'/api/v1/dashboard/staff/class-students/{student.pk}/')
+
+    def test_class_teacher_can_view_read_only_profile_for_current_assigned_class(self):
+        student = self._create_student('STUDENT-DETAIL-001', 'Ifeoma')
+        student.administrative_notes = 'Internal office note'
+        student.medical_info = 'Requires attention during sports activities'
+        student.save(update_fields=['administrative_notes', 'medical_info'])
+        self._enroll(student, self.current_session, self.class_one, self.arm_a)
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['id'], str(student.pk))
+        self.assertEqual(response.data['first_name'], 'Ifeoma')
+        self.assertNotIn('administrative_notes', response.data)
+        self.assertIn('enrollments', response.data)
+        self.assertIn('guardians', response.data)
+        self.assertIn('documents', response.data)
+
+    def test_class_teacher_cannot_view_student_outside_assigned_arm(self):
+        student = self._create_student('STUDENT-DETAIL-OTHER-ARM', 'Kelechi')
+        self._enroll(student, self.current_session, self.class_one, self.arm_b)
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_class_teacher_cannot_view_student_in_unassigned_class(self):
+        unassigned_class = Class.objects.create(
+            name='SS 3',
+            code='SS3',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        unassigned_arm = ClassArm.objects.create(class_obj=unassigned_class, name='A')
+        student = self._create_student('STUDENT-DETAIL-UNASSIGNED', 'Lara')
+        self._enroll(student, self.current_session, unassigned_class, unassigned_arm)
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_class_teacher_cannot_view_previous_session_only_student(self):
+        student = self._create_student('STUDENT-DETAIL-OLD-SESSION', 'Musa')
+        self._enroll(student, self.previous_session, self.class_one, self.arm_a)
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_class_wide_assignment_allows_student_from_any_arm(self):
+        student = self._create_student('STUDENT-DETAIL-CLASS-WIDE', 'Nneka')
+        self._enroll(student, self.current_session, self.class_two, self.class_two_arm_b)
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['id'], str(student.pk))
+
+    def test_student_detail_endpoint_does_not_allow_mutations(self):
+        student = self._create_student('STUDENT-DETAIL-READONLY', 'Ola')
+        self._enroll(student, self.current_session, self.class_one, self.arm_a)
+        url = f'/api/v1/dashboard/staff/class-students/{student.pk}/'
+
+        patch_response = self.client.patch(url, {'first_name': 'Changed'}, format='json')
+        delete_response = self.client.delete(url)
+
+        self.assertEqual(patch_response.status_code, 405)
+        self.assertEqual(delete_response.status_code, 405)
+
+    def test_staff_without_class_teacher_assignment_cannot_view_profile(self):
+        other_user = self._create_user('STAFF-SUBJECT-ONLY-001', Role.RoleChoices.STAFF)
+        other_staff = Staff.objects.create(
+            user=other_user,
+            first_name='Subject',
+            last_name='Teacher',
+            gender='MALE',
+        )
+        TeacherAssignment.objects.create(
+            staff=other_staff,
+            academic_session=self.current_session,
+            class_obj=self.class_one,
+            class_arm=self.arm_a,
+            subject=None,
+            assignment_type=TeacherAssignment.AssignmentType.CLASS_SUPERVISOR,
+            is_class_teacher=False,
+        )
+        student = self._create_student('STUDENT-DETAIL-NO-CLASS-TEACHER', 'Pius')
+        self._enroll(student, self.current_session, self.class_one, self.arm_a)
+        self.client.force_authenticate(user=other_user)
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 404)
+
+    def test_completed_current_session_enrollment_is_not_visible(self):
+        student = self._create_student('STUDENT-DETAIL-COMPLETED', 'Ruth')
+        self._enroll(
+            student,
+            self.current_session,
+            self.class_one,
+            self.arm_a,
+            StudentEnrollment.EnrollmentStatus.COMPLETED,
+        )
+
+        response = self._get_student_detail(student)
+
+        self.assertEqual(response.status_code, 404)
+
     def test_missing_or_invalid_assignment_id_is_rejected(self):
         missing = self.client.get('/api/v1/dashboard/staff/class-students/')
         invalid = self.client.get(
