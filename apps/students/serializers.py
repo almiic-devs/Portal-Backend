@@ -5,6 +5,7 @@ from rest_framework import serializers
 from django.contrib.auth import get_user_model
 from django.core.exceptions import ValidationError as DjangoValidationError
 from apps.accounts.serializers import UserSerializer
+from apps.accounts.phone_numbers import normalize_phone_number, PhoneNumberFormatError
 from apps.academics.serializers import AcademicSessionSerializer, ClassSerializer, ClassArmSerializer
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, SchoolSettings
 from .models import Student, StudentGuardian, StudentEnrollment, StudentDocument
@@ -223,6 +224,45 @@ class GuardianInputSerializer(serializers.Serializer):
         return value
 
 
+class NewGuardianInputSerializer(serializers.Serializer):
+    first_name = serializers.CharField(max_length=150, required=True, allow_blank=False)
+    last_name = serializers.CharField(max_length=150, required=True, allow_blank=False)
+    phone_number = serializers.CharField(max_length=32, required=True, allow_blank=False)
+    email = serializers.EmailField(required=False, allow_blank=True, allow_null=True)
+    relationship_type = serializers.ChoiceField(
+        choices=StudentGuardian.RelationshipChoices.choices,
+        default=StudentGuardian.RelationshipChoices.GUARDIAN,
+    )
+    is_primary = serializers.BooleanField(default=True)
+    is_emergency_contact = serializers.BooleanField(default=True)
+
+    def validate_phone_number(self, value):
+        try:
+            return normalize_phone_number(value)
+        except PhoneNumberFormatError as exc:
+            raise serializers.ValidationError(str(exc)) from exc
+
+    def validate_email(self, value):
+        return (value or '').strip() or None
+
+    def validate(self, attrs):
+        phone_number = attrs['phone_number']
+        existing_phone = User.objects.filter(phone_number=phone_number).first()
+        if existing_phone:
+            if existing_phone.roles.filter(name='PARENT').exists():
+                message = 'A parent account already uses this phone number. Search for and select the existing parent instead.'
+            else:
+                message = 'This phone number is already associated with another school account.'
+            raise serializers.ValidationError({'phone_number': message})
+
+        email = attrs.get('email')
+        if email and User.objects.filter(email__iexact=email).exists():
+            raise serializers.ValidationError({
+                'email': 'An account already uses this email address. Use a different email or leave it blank.'
+            })
+        return attrs
+
+
 class StudentProvisioningSerializer(serializers.Serializer):
     login_id = serializers.CharField(max_length=100, required=False, allow_blank=True, write_only=True)
     existing_user_id = serializers.PrimaryKeyRelatedField(
@@ -247,13 +287,14 @@ class StudentProvisioningSerializer(serializers.Serializer):
     administrative_notes = serializers.CharField(required=False, allow_blank=True)
 
     guardians = GuardianInputSerializer(many=True, required=False)
+    new_guardian = NewGuardianInputSerializer(required=False, write_only=True)
     enrollment = InitialEnrollmentInputSerializer(required=False, allow_null=True)
 
     def to_internal_value(self, data):
         parsed = None
         if hasattr(data, 'items'):
             parsed = dict(data.items())
-            for field in ('guardians', 'enrollment'):
+            for field in ('guardians', 'enrollment', 'new_guardian'):
                 raw = parsed.get(field)
                 if isinstance(raw, str):
                     try:
@@ -308,6 +349,15 @@ class StudentProvisioningSerializer(serializers.Serializer):
         if not attrs.get('last_name'):
             raise serializers.ValidationError({'last_name': 'Last name is required.'})
 
+        new_guardian = attrs.get('new_guardian')
+        if new_guardian:
+            student_email = (attrs.get('email') or '').strip().casefold()
+            parent_email = (new_guardian.get('email') or '').strip().casefold()
+            if student_email and parent_email and student_email == parent_email:
+                raise serializers.ValidationError({
+                    'new_guardian': {'email': 'The student and parent cannot share the same account email address.'}
+                })
+
         guardians = attrs.get('guardians', [])
         guardian_ids = [guardian['guardian'].pk for guardian in guardians]
         if len(guardian_ids) != len(set(guardian_ids)):
@@ -347,10 +397,11 @@ class StudentProvisioningSerializer(serializers.Serializer):
 
     def save(self, admin_user=None):
         try:
-            student, temp_password = provision_student_account(self.validated_data, admin_user)
+            student, temp_password, parent_credentials = provision_student_account(self.validated_data, admin_user)
         except DjangoValidationError as exc:
             detail = getattr(exc, 'message_dict', None) or exc.messages
             raise serializers.ValidationError(detail) from exc
+        self.parent_credentials = parent_credentials
         return student, temp_password
 
 

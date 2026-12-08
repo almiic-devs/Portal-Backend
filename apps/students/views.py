@@ -175,12 +175,14 @@ class StudentViewSet(viewsets.ModelViewSet):
         if serializer.is_valid():
             student, temp_password = serializer.save(admin_user=request.user)
             student_data = StudentSerializer(student, context={'request': request}).data
+            parent_credentials = getattr(serializer, 'parent_credentials', None)
             return Response({
                 "success": True,
                 "message": f"Student provisioned successfully with admission number {student.user.login_id}.",
                 "data": {
                     "student": student_data,
-                    "temporary_password": temp_password
+                    "temporary_password": temp_password,
+                    "parent_credentials": parent_credentials,
                 }
             }, status=status.HTTP_201_CREATED)
         return Response({
@@ -370,30 +372,55 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         racing the deletion check on PostgreSQL.
         """
         enrollment = self.get_object()
-        from apps.examinations.models import StudentScore, StudentResult, StudentTermSummary
+        from apps.examinations.models import (
+            StudentScore,
+            StudentResult,
+            StudentTermSummary,
+            ScoreCorrectionRequest,
+        )
 
         try:
             with transaction.atomic():
                 enrollment = StudentEnrollment.objects.select_for_update().get(pk=enrollment.pk)
+
+                # A computed subject result or term report card is official
+                # academic history and must never be silently destroyed.
                 protected_records = {
-                    'scores': StudentScore.objects.filter(student_enrollment=enrollment).count(),
-                    'subject_results': StudentResult.objects.filter(student_enrollment=enrollment).count(),
-                    'term_summaries': StudentTermSummary.objects.filter(student_enrollment=enrollment).count(),
+                    'subject_results': StudentResult.objects.filter(
+                        student_enrollment=enrollment
+                    ).count(),
+                    'term_summaries': StudentTermSummary.objects.filter(
+                        student_enrollment=enrollment
+                    ).count(),
+                    # Correction requests are a separate audit trail attached
+                    # to assessment scores. Preserve them rather than deleting
+                    # their underlying score records.
+                    'score_correction_requests': ScoreCorrectionRequest.objects.filter(
+                        student_score__student_enrollment=enrollment
+                    ).count(),
                 }
                 if any(protected_records.values()):
                     return Response(
                         {
                             'success': False,
-                            'code': 'ENROLLMENT_HAS_ACADEMIC_RECORDS',
+                            'code': 'ENROLLMENT_HAS_ACADEMIC_RESULTS',
                             'message': (
-                                'This enrollment cannot be deleted because assessment scores, '
-                                'subject results or term report cards are linked to it. '
-                                'Those academic records have been preserved.'
+                                'This enrollment cannot be deleted because computed subject '
+                                'results, term report cards or score-correction audit records '
+                                'are attached. These records have been preserved.'
                             ),
                             'protected_records': protected_records,
                         },
                         status=status.HTTP_409_CONFLICT,
                     )
+
+                # Raw assessment scores are not computed results. If no result
+                # or report card exists, remove those uncomputed score rows in
+                # the same transaction so their PROTECT FK does not block the
+                # enrollment deletion.
+                _deleted_score_count, _ = StudentScore.objects.filter(
+                    student_enrollment=enrollment
+                ).delete()
                 enrollment.delete()
         except StudentEnrollment.DoesNotExist:
             raise NotFound('The enrollment no longer exists.')
@@ -491,12 +518,10 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 academic_session=enrollment.academic_session,
                 class_obj=enrollment.class_obj,
             ).select_related('subject').order_by('display_order', 'subject__name')
-            # Return every subject offering configured for this class and
-            # session. Student/parent clients need the unavailable offerings as
-            # disabled explanations (e.g. "not available for Arts"), rather
-            # than silently hiding them. The save/submit service below remains
-            # authoritative and rejects a new selection outside the track.
-            links = list(links)
+            if not is_admin:
+                links = [link for link in links if link.is_available_for_track(enrollment.academic_track)]
+            else:
+                links = list(links)
             minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track, enrollment.academic_session)
             return Response({
                 'enrollment_id': str(enrollment.id),
@@ -513,18 +538,11 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                         'name': link.subject.name,
                         'code': link.subject.code,
                         'category': link.subject.category,
-                        'is_compulsory': (
-                            link.is_active
-                            and link.subject.is_active
-                            and link.is_available_for_track(enrollment.academic_track)
-                            and link.is_required_for_track(enrollment.academic_track)
-                        ),
+                        'is_compulsory': link.is_required_for_track(enrollment.academic_track),
                         'is_compulsory_for_all': link.is_compulsory,
                         'required_for_tracks': link.required_for_tracks or [],
                         'available_tracks': link.available_tracks or [],
                         'is_available_for_track': link.is_available_for_track(enrollment.academic_track),
-                        'is_class_subject_active': link.is_active,
-                        'is_subject_active': link.subject.is_active,
                         'choice_group': link.choice_group,
                         'choice_group_min_select': link.choice_group_min_select,
                         'choice_group_max_select': link.choice_group_max_select,
@@ -817,10 +835,3 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             'ineligible_count': sum(1 for row in rows if not row['eligible']),
             'results': rows,
         })
-
-    def destroy(self, request, *args, **kwargs):
-        self.get_object()
-        return Response(
-            {'detail': 'Enrollment history cannot be deleted. Update its status or create a new session enrollment.'},
-            status=status.HTTP_409_CONFLICT,
-        )

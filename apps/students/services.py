@@ -1,5 +1,5 @@
 import datetime
-from django.db import transaction
+from django.db import transaction, IntegrityError
 from django.contrib.auth import get_user_model
 from django.utils import timezone
 from apps.accounts.models import Role, IdentitySettings
@@ -30,6 +30,7 @@ def provision_student_account(validated_data, admin_user=None):
     """
     validated_data = dict(validated_data)
     guardians_data = validated_data.pop('guardians', [])
+    new_guardian_data = validated_data.pop('new_guardian', None)
     enrollment_data = validated_data.pop('enrollment', None)
     existing_user = validated_data.pop('existing_user', None)
     supplied_login_id = (validated_data.pop('login_id', None) or '').strip()
@@ -126,6 +127,49 @@ def provision_student_account(validated_data, admin_user=None):
         student.passport_photograph = validated_data['passport_photograph']
         student.save(update_fields=['passport_photograph', 'updated_at'])
 
+    parent_credentials = None
+    if new_guardian_data:
+        parent_role, _ = Role.objects.get_or_create(
+            name=Role.RoleChoices.PARENT,
+            defaults={'description': 'Parent or guardian with access to linked student records.'},
+        )
+        parent_phone = new_guardian_data['phone_number']
+        normalized_email = User.objects.normalize_email(new_guardian_data.get('email')) if new_guardian_data.get('email') else None
+        try:
+            # Keep the parent account and student admission in the same outer
+            # transaction. The savepoint turns a concurrent unique-phone/email
+            # collision into a validation error without leaving a partial student.
+            with transaction.atomic():
+                parent_user = User.objects.create_user(
+                    phone_number=parent_phone,
+                    email=normalized_email,
+                    password=parent_phone,
+                    first_name=new_guardian_data['first_name'].strip(),
+                    last_name=new_guardian_data['last_name'].strip(),
+                    is_active=True,
+                    is_verified=bool(normalized_email),
+                    must_change_password=True,
+                )
+        except IntegrityError as exc:
+            raise ValidationError({
+                'new_guardian': 'A school account already uses this parent phone number or email. Search for the existing account and select it instead.'
+            }) from exc
+        parent_user.roles.add(parent_role)
+        parent_temp_password = parent_phone
+        parent_credentials = {
+            'phone_number': parent_phone,
+            'temporary_password': parent_temp_password,
+            'parent_name': f"{parent_user.first_name} {parent_user.last_name}".strip(),
+        }
+        guardians_data.append({
+            'guardian': parent_user,
+            'relationship_type': new_guardian_data.get('relationship_type', StudentGuardian.RelationshipChoices.GUARDIAN),
+            'is_primary': new_guardian_data.get('is_primary', True),
+            'is_emergency_contact': new_guardian_data.get('is_emergency_contact', True),
+            'can_collect_student': True,
+            'receives_notifications': True,
+        })
+
     for guardian_info in guardians_data:
         guardian = guardian_info['guardian']
         if not hasattr(guardian, 'roles'):
@@ -196,7 +240,7 @@ def provision_student_account(validated_data, admin_user=None):
         enrollment.full_clean()
         enrollment.save()
 
-    return student, temp_password
+    return student, temp_password, parent_credentials
 
 
 @transaction.atomic

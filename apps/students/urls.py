@@ -1,6 +1,7 @@
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
 from .views import StudentViewSet, StudentDocumentViewSet, StudentGuardianViewSet, StudentEnrollmentViewSet
+from .export_views import StudentEnrolmentExportView, StudentRecordsExportView
 from .promotion_views import (
     StudentPromotionJobListCreateView, StudentPromotionJobStatusView,
     StudentPromotionJobProcessNextView,
@@ -22,6 +23,8 @@ router.register(r'', StudentViewSet, basename='student')
 app_name = 'students'
 
 urlpatterns = [
+    path("export/enrolments/", StudentEnrolmentExportView.as_view(), name="student-enrolment-export"),
+    path("export/student-records/", StudentRecordsExportView.as_view(), name="student-records-export"),
     path('promotion-jobs/', StudentPromotionJobListCreateView.as_view(), name='student-promotion-jobs'),
     path('promotion-jobs/<uuid:job_id>/', StudentPromotionJobStatusView.as_view(), name='student-promotion-job-status'),
     path('promotion-jobs/<uuid:job_id>/process-next/', StudentPromotionJobProcessNextView.as_view(), name='student-promotion-job-process-next'),

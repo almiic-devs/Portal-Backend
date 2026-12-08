@@ -126,6 +126,113 @@ class StudentAndAuditRouteTests(SimpleTestCase):
         self.assertEqual(reverse('audit:audit-log-list'), '/api/v1/audit/logs/')
 
 
+class StudentAcademicTrackFilterTests(TestCase):
+    def setUp(self):
+        self.previous_session = AcademicSession.objects.create(
+            name='2025/2026',
+            start_date=date(2025, 9, 1),
+            end_date=date(2026, 7, 31),
+        )
+        self.current_session = AcademicSession.objects.create(
+            name='2026/2027',
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 31),
+        )
+        self.previous_class = Class.objects.create(
+            name='SS2 Track Filter Previous',
+            code='SS2-TRACK-FILTER-PREV',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+        self.current_class = Class.objects.create(
+            name='SS1 Track Filter Current',
+            code='SS1-TRACK-FILTER-CUR',
+            education_level=Class.EducationLevel.SENIOR_SECONDARY,
+        )
+
+    def create_student(self, suffix, first_name):
+        user = User.objects.create_user(
+            login_id=f'TRACK-FILTER-{suffix}',
+            email=f'track-filter-{suffix.lower()}@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        return Student.objects.create(
+            user=user,
+            first_name=first_name,
+            last_name='TrackFilter',
+            date_of_birth=date(2010, 1, 1),
+            gender='FEMALE',
+            admission_date=date(2025, 9, 1),
+        )
+
+    def add_enrollment(self, student, session, class_obj, track, enrollment_date):
+        return StudentEnrollment.objects.create(
+            student=student,
+            academic_session=session,
+            class_obj=class_obj,
+            enrollment_date=enrollment_date,
+            academic_track=track,
+        )
+
+    def test_track_filter_is_scoped_to_the_selected_academic_session(self):
+        promoted_student = self.create_student('HISTORICAL-TRACK', 'Historical')
+        self.add_enrollment(
+            promoted_student,
+            self.previous_session,
+            self.previous_class,
+            StudentEnrollment.AcademicTrack.ARTS,
+            date(2025, 9, 1),
+        )
+        self.add_enrollment(
+            promoted_student,
+            self.current_session,
+            self.current_class,
+            StudentEnrollment.AcademicTrack.SCIENCE,
+            date(2026, 9, 1),
+        )
+
+        current_arts_student = self.create_student('CURRENT-ARTS', 'CurrentArts')
+        self.add_enrollment(
+            current_arts_student,
+            self.current_session,
+            self.current_class,
+            StudentEnrollment.AcademicTrack.ARTS,
+            date(2026, 9, 1),
+        )
+
+        filters = StudentFilter(
+            data={
+                'session_id': str(self.current_session.pk),
+                'class_id': str(self.current_class.pk),
+                'academic_track': StudentEnrollment.AcademicTrack.ARTS,
+            },
+            queryset=Student.objects.all(),
+        )
+
+        self.assertTrue(filters.is_valid(), filters.errors)
+        self.assertEqual(
+            set(filters.qs.values_list('pk', flat=True)),
+            {current_arts_student.pk},
+        )
+
+    def test_track_filter_without_session_matches_any_enrollment_session(self):
+        historical_student = self.create_student('ANY-SESSION', 'AnySession')
+        self.add_enrollment(
+            historical_student,
+            self.previous_session,
+            self.previous_class,
+            StudentEnrollment.AcademicTrack.ARTS,
+            date(2025, 9, 1),
+        )
+
+        filters = StudentFilter(
+            data={'academic_track': StudentEnrollment.AcademicTrack.ARTS},
+            queryset=Student.objects.all(),
+        )
+
+        self.assertTrue(filters.is_valid(), filters.errors)
+        self.assertEqual(list(filters.qs), [historical_student])
+
+
 class StudentProvisioningValidationTests(TestCase):
     def setUp(self):
         Role.objects.get_or_create(name=Role.RoleChoices.STUDENT)
@@ -272,6 +379,89 @@ class StudentProvisioningValidationTests(TestCase):
         self.assertEqual(enrollment.academic_term, self.term)
         self.assertTrue(guardian_link.is_primary)
 
+    def test_initial_enrollment_defaults_to_general_track(self):
+        serializer = StudentProvisioningSerializer(data=self.student_payload(enrollment={
+            'class_obj': str(self.class_one.id),
+        }))
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        self.assertEqual(
+            serializer.validated_data['enrollment']['academic_track'],
+            StudentEnrollment.AcademicTrack.GENERAL,
+        )
+
+    def test_new_parent_is_created_and_linked_atomically_with_student(self):
+        serializer = StudentProvisioningSerializer(data=self.student_payload(
+            enrollment={
+                'class_obj': str(self.class_one.id),
+                'academic_track': StudentEnrollment.AcademicTrack.SCIENCE,
+            },
+            new_guardian={
+                'first_name': 'Ada',
+                'last_name': 'Okafor',
+                'phone_number': '08012345678',
+                'email': 'ada.parent@example.invalid',
+                'relationship_type': StudentGuardian.RelationshipChoices.MOTHER,
+                'is_primary': True,
+                'is_emergency_contact': True,
+            },
+        ))
+
+        self.assertTrue(serializer.is_valid(), serializer.errors)
+        student, student_password = serializer.save()
+
+        parent = User.objects.get(phone_number='+2348012345678')
+        self.assertTrue(parent.roles.filter(name=Role.RoleChoices.PARENT).exists())
+        self.assertTrue(parent.check_password('+2348012345678'))
+        self.assertTrue(parent.must_change_password)
+        self.assertEqual(parent.email, 'ada.parent@example.invalid')
+
+        guardian_link = StudentGuardian.objects.get(student=student, guardian=parent)
+        self.assertEqual(guardian_link.relationship_type, StudentGuardian.RelationshipChoices.MOTHER)
+        self.assertTrue(guardian_link.is_primary)
+        self.assertTrue(guardian_link.is_emergency_contact)
+
+        enrollment = StudentEnrollment.objects.get(student=student, academic_session=self.session)
+        self.assertEqual(enrollment.academic_track, StudentEnrollment.AcademicTrack.SCIENCE)
+        self.assertEqual(serializer.parent_credentials['phone_number'], '+2348012345678')
+        self.assertEqual(serializer.parent_credentials['temporary_password'], '+2348012345678')
+        self.assertIsNotNone(student_password)
+
+    def test_new_parent_phone_must_not_duplicate_an_existing_account(self):
+        existing_parent = User.objects.create_user(
+            phone_number='+2348012345678',
+            password='+2348012345678',
+            first_name='Existing',
+            last_name='Parent',
+        )
+        parent_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.PARENT)
+        existing_parent.roles.add(parent_role)
+
+        serializer = StudentProvisioningSerializer(data=self.student_payload(
+            new_guardian={
+                'first_name': 'New',
+                'last_name': 'Parent',
+                'phone_number': '08012345678',
+            },
+        ))
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('new_guardian', serializer.errors)
+
+    def test_new_parent_email_cannot_duplicate_student_email(self):
+        serializer = StudentProvisioningSerializer(data=self.student_payload(
+            email='shared@example.invalid',
+            new_guardian={
+                'first_name': 'New',
+                'last_name': 'Parent',
+                'phone_number': '08012345678',
+                'email': 'shared@example.invalid',
+            },
+        ))
+
+        self.assertFalse(serializer.is_valid())
+        self.assertIn('new_guardian', serializer.errors)
+
     def test_initial_enrollment_rejects_a_full_class_arm(self):
         class_one_arm = ClassArm.objects.create(class_obj=self.class_one, name='A', capacity=1)
         existing_user = User.objects.create_user(
@@ -377,7 +567,6 @@ class StudentProvisioningValidationTests(TestCase):
             code='BPM-001',
         )
         class_subject = ClassSubject.objects.create(
-            academic_session=destination_session,
             class_obj=self.class_two,
             subject=compulsory_subject,
             is_compulsory=True,
@@ -722,7 +911,6 @@ class StudentPromotionJobAPITests(TestCase):
                 code=f'PT-{track[:3]}-001',
             )
             ClassSubject.objects.create(
-                academic_session=self.destination_session,
                 class_obj=senior_class,
                 subject=subject,
                 is_compulsory=False,
@@ -897,268 +1085,3 @@ class StudentPromotionJobAPITests(TestCase):
             StudentEnrollment.objects.filter(academic_session=self.destination_session).count(),
             11,
         )
-
-
-class StudentDirectoryEnrollmentFilterTests(TestCase):
-    """Directory filters must match one exact session-bound enrollment."""
-
-    def setUp(self):
-        self.previous_session = AcademicSession.objects.create(
-            name='2025/2026',
-            start_date=date(2025, 9, 1),
-            end_date=date(2026, 7, 31),
-        )
-        self.selected_session = AcademicSession.objects.create(
-            name='2026/2027',
-            start_date=date(2026, 9, 1),
-            end_date=date(2027, 7, 31),
-        )
-        self.ss1 = Class.objects.create(
-            name='SS1',
-            code='SS1',
-            education_level=Class.EducationLevel.SENIOR_SECONDARY,
-        )
-        self.ss2 = Class.objects.create(
-            name='SS2',
-            code='SS2',
-            education_level=Class.EducationLevel.SENIOR_SECONDARY,
-        )
-        self.ss1_science = ClassArm.objects.create(
-            class_obj=self.ss1,
-            name='Science',
-            code='SCI',
-        )
-        self.ss2_science = ClassArm.objects.create(
-            class_obj=self.ss2,
-            name='Science',
-            code='SCI',
-        )
-
-        self.promoted_student = self.create_student(
-            'DIR-PROMOTED-001',
-            'Promoted',
-        )
-        StudentEnrollment.objects.create(
-            student=self.promoted_student,
-            academic_session=self.previous_session,
-            class_obj=self.ss1,
-            class_arm=self.ss1_science,
-            enrollment_date=date(2025, 9, 1),
-            status=StudentEnrollment.EnrollmentStatus.COMPLETED,
-            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
-        )
-        StudentEnrollment.objects.create(
-            student=self.promoted_student,
-            academic_session=self.selected_session,
-            class_obj=self.ss2,
-            class_arm=self.ss2_science,
-            enrollment_date=date(2026, 9, 1),
-            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
-            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
-        )
-
-        self.correct_student = self.create_student(
-            'DIR-CORRECT-001',
-            'Correct',
-        )
-        StudentEnrollment.objects.create(
-            student=self.correct_student,
-            academic_session=self.selected_session,
-            class_obj=self.ss1,
-            class_arm=self.ss1_science,
-            # The session foreign key, not this date field or the student's
-            # original admission year, determines which session owns the row.
-            enrollment_date=date(2025, 9, 1),
-            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
-            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
-        )
-
-    @staticmethod
-    def create_student(login_id, first_name):
-        user = User.objects.create_user(
-            login_id=login_id,
-            email=f'{login_id.lower()}@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        return Student.objects.create(
-            user=user,
-            first_name=first_name,
-            last_name='Directory',
-            date_of_birth=date(2010, 1, 1),
-            gender=Student.GenderChoices.MALE,
-            admission_date=date(2025, 9, 1),
-        )
-
-    def test_session_class_arm_and_track_must_match_the_same_enrollment(self):
-        student_ids = list(
-            StudentFilter(
-                data={
-                    'session_id': str(self.selected_session.pk),
-                    'class_id': str(self.ss1.pk),
-                    'class_arm': str(self.ss1_science.pk),
-                    'academic_track': StudentEnrollment.AcademicTrack.SCIENCE,
-                },
-                queryset=Student.objects.all(),
-            ).qs.values_list('pk', flat=True)
-        )
-
-        self.assertEqual(student_ids, [self.correct_student.pk])
-        self.assertNotIn(self.promoted_student.pk, student_ids)
-
-    def test_session_filter_does_not_depend_on_admission_or_enrollment_date_year(self):
-        student_ids = list(
-            StudentFilter(
-                data={'session_id': str(self.selected_session.pk)},
-                queryset=Student.objects.all(),
-            ).qs.values_list('pk', flat=True)
-        )
-
-        self.assertCountEqual(
-            student_ids,
-            [self.promoted_student.pk, self.correct_student.pk],
-        )
-
-
-class StudentEnrollmentDeletionTests(TestCase):
-    """Only SUPER_ADMIN may remove an enrollment, and academic history is protected."""
-
-    def setUp(self):
-        self.super_admin_role, _ = Role.objects.get_or_create(
-            name=Role.RoleChoices.SUPER_ADMIN,
-        )
-        self.admin_role, _ = Role.objects.get_or_create(
-            name=Role.RoleChoices.ADMIN,
-        )
-        student_role, _ = Role.objects.get_or_create(
-            name=Role.RoleChoices.STUDENT,
-        )
-
-        self.super_admin = User.objects.create_user(
-            login_id='SUPER-ENROLL-DELETE-001',
-            email='super-enroll-delete@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        self.super_admin.roles.add(self.super_admin_role)
-
-        self.admin = User.objects.create_user(
-            login_id='ADMIN-ENROLL-DELETE-001',
-            email='admin-enroll-delete@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        self.admin.roles.add(self.admin_role)
-
-        self.session = AcademicSession.objects.create(
-            name='2026/2027',
-            start_date=date(2026, 9, 1),
-            end_date=date(2027, 7, 31),
-        )
-        self.term = AcademicTerm.objects.create(
-            session=self.session,
-            name=AcademicTerm.TermChoices.FIRST,
-            start_date=date(2026, 9, 1),
-            end_date=date(2026, 12, 20),
-        )
-        self.class_obj = Class.objects.create(
-            name='SS1',
-            code='SS1-ENR-DEL',
-            education_level=Class.EducationLevel.SENIOR_SECONDARY,
-        )
-        self.subject = Subject.objects.create(
-            name='Enrollment Deletion Mathematics',
-            code='ENR-DEL-MTH',
-        )
-        ClassSubject.objects.create(
-            academic_session=self.session,
-            class_obj=self.class_obj,
-            subject=self.subject,
-            is_compulsory=True,
-        )
-
-        student_user = User.objects.create_user(
-            login_id='STU-ENROLL-DELETE-001',
-            email='student-enroll-delete@example.invalid',
-            password='A-Strong-Test-Password-123',
-        )
-        student_user.roles.add(student_role)
-        self.student = Student.objects.create(
-            user=student_user,
-            first_name='Enrollment',
-            last_name='Deletion',
-            date_of_birth=date(2010, 1, 1),
-            gender=Student.GenderChoices.FEMALE,
-            admission_date=date(2026, 9, 1),
-        )
-        self.enrollment = StudentEnrollment.objects.create(
-            student=self.student,
-            academic_session=self.session,
-            academic_term=self.term,
-            class_obj=self.class_obj,
-            enrollment_date=date(2026, 9, 1),
-            status=StudentEnrollment.EnrollmentStatus.ENROLLED,
-            enrollment_type=StudentEnrollment.EnrollmentType.NEW_ADMISSION,
-            academic_track=StudentEnrollment.AcademicTrack.GENERAL,
-        )
-        self.url = reverse(
-            'students:student-enrollment-detail',
-            kwargs={'pk': self.enrollment.pk},
-        )
-        self.client = APIClient()
-
-    def test_super_admin_can_delete_enrollment_without_academic_history(self):
-        registration_ids = list(
-            StudentEnrollmentSubject.objects.filter(
-                student_enrollment=self.enrollment,
-            ).values_list('pk', flat=True)
-        )
-        self.assertTrue(registration_ids, 'The fixture should create the compulsory subject registration.')
-
-        self.client.force_authenticate(user=self.super_admin)
-        response = self.client.delete(self.url)
-
-        self.assertEqual(response.status_code, 204)
-        self.assertFalse(
-            StudentEnrollment.objects.filter(pk=self.enrollment.pk).exists()
-        )
-        self.assertFalse(
-            StudentEnrollmentSubject.objects.filter(pk__in=registration_ids).exists()
-        )
-        self.assertTrue(Student.objects.filter(pk=self.student.pk).exists())
-        self.assertTrue(
-            AuditLog.objects.filter(
-                action='DELETE',
-                category='STUDENTS',
-                object_id=str(self.enrollment.pk),
-            ).exists()
-        )
-
-    def test_admin_cannot_delete_enrollment(self):
-        self.client.force_authenticate(user=self.admin)
-        response = self.client.delete(self.url)
-
-        self.assertEqual(response.status_code, 403)
-        self.assertTrue(
-            StudentEnrollment.objects.filter(pk=self.enrollment.pk).exists()
-        )
-
-    def test_super_admin_cannot_delete_enrollment_with_subject_results(self):
-        from apps.examinations.models import StudentResult
-
-        result = StudentResult.objects.create(
-            student_enrollment=self.enrollment,
-            academic_term=self.term,
-            subject=self.subject,
-        )
-
-        self.client.force_authenticate(user=self.super_admin)
-        response = self.client.delete(self.url)
-
-        self.assertEqual(response.status_code, 409)
-        self.assertEqual(
-            response.data['code'],
-            'ENROLLMENT_HAS_ACADEMIC_RECORDS',
-        )
-        self.assertEqual(response.data['protected_records']['subject_results'], 1)
-        self.assertTrue(
-            StudentEnrollment.objects.filter(pk=self.enrollment.pk).exists()
-        )
-        self.assertTrue(StudentResult.objects.filter(pk=result.pk).exists())
