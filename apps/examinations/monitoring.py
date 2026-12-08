@@ -96,6 +96,7 @@ def build_score_submission_monitor(academic_term, class_obj, class_arm=None) -> 
 
     subject_links = list(
         class_obj.class_subjects.filter(
+            academic_session=academic_term.session,
             is_active=True,
             subject__is_active=True,
         ).select_related("subject").order_by("display_order", "subject__name")

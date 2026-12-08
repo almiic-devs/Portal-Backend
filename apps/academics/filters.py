@@ -54,6 +54,7 @@ class SubjectFilter(django_filters.FilterSet):
 
 
 class ClassSubjectFilter(django_filters.FilterSet):
+    academic_session = django_filters.UUIDFilter()
     class_obj = django_filters.UUIDFilter()
     subject = django_filters.UUIDFilter()
     is_compulsory = django_filters.BooleanFilter()
@@ -61,4 +62,4 @@ class ClassSubjectFilter(django_filters.FilterSet):
 
     class Meta:
         model = ClassSubject
-        fields = ['class_obj', 'subject', 'is_compulsory', 'is_active']
+        fields = ['academic_session', 'class_obj', 'subject', 'is_compulsory', 'is_active']

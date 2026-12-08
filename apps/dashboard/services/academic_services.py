@@ -154,10 +154,14 @@ def build_academic_overview_payload(user, session_id=None) -> dict:
 
     # 4. Fetch Class-Subject Relationships & Subjects
     class_subjects_qs = (
-        ClassSubject.objects.filter(is_active=True, subject__is_active=True)
+        ClassSubject.objects.filter(
+            academic_session=target_session,
+            is_active=True,
+            subject__is_active=True,
+        )
         .select_related('class_obj', 'subject')
         .order_by('class_obj__name', 'subject__name')
-    )
+    ) if target_session else ClassSubject.objects.none()
     if allowed_class_ids is not None:
         class_subjects_qs = class_subjects_qs.filter(class_obj_id__in=allowed_class_ids)
     if is_staff:

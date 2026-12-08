@@ -762,7 +762,7 @@ def record_bulk_student_scores(validated_data, user):
         })
 
     if not class_obj.class_subjects.filter(
-        subject=subject, is_active=True
+        academic_session=academic_session, subject=subject, is_active=True
     ).exists():
         raise ValidationError({
             "subject": f"Subject '{subject.name}' is not actively assigned to class '{class_obj.name}'."
@@ -977,7 +977,7 @@ def submit_subject_scores(academic_term_id, class_id, subject_id, user, class_ar
     )
 
     if not class_obj.class_subjects.filter(
-        subject=subject, is_active=True
+        academic_session=academic_session, subject=subject, is_active=True
     ).exists():
         raise ValidationError({"subject": "The selected subject is not active for this class."})
 
@@ -1205,6 +1205,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         )
 
     subject_links = class_obj.class_subjects.filter(
+        academic_session=academic_session,
         is_active=True,
         subject__is_active=True,
     ).select_related('subject').order_by('display_order', 'subject__name')
@@ -1653,6 +1654,7 @@ def transition_class_result_workflow(
             )
 
     active_subject_ids = list(class_obj.class_subjects.filter(
+        academic_session=academic_session,
         is_active=True, subject__is_active=True
     ).values_list('subject_id', flat=True))
     if not active_subject_ids:

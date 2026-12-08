@@ -377,6 +377,7 @@ class StudentProvisioningValidationTests(TestCase):
             code='BPM-001',
         )
         class_subject = ClassSubject.objects.create(
+            academic_session=destination_session,
             class_obj=self.class_two,
             subject=compulsory_subject,
             is_compulsory=True,
@@ -721,6 +722,7 @@ class StudentPromotionJobAPITests(TestCase):
                 code=f'PT-{track[:3]}-001',
             )
             ClassSubject.objects.create(
+                academic_session=self.destination_session,
                 class_obj=senior_class,
                 subject=subject,
                 is_compulsory=False,

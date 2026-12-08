@@ -230,11 +230,111 @@ class Class(TimeStampedUUIDModel):
         self.full_clean()
         super().save(*args, **kwargs)
 
-    def get_minimum_subject_count(self, track):
+    def get_or_create_session_curriculum(self, academic_session):
+        """Return the class curriculum settings for one academic session.
+
+        Legacy class-level minimums are used only as defaults when a session
+        curriculum is first created. Existing session settings are never
+        overwritten when the class defaults change.
+        """
+        session_id = getattr(academic_session, 'pk', academic_session)
+        if not session_id:
+            raise ValidationError('An academic session is required for session curriculum settings.')
+        curriculum, _created = ClassSessionCurriculum.objects.get_or_create(
+            class_obj=self,
+            academic_session_id=session_id,
+            defaults={
+                'minimum_subject_count': self.minimum_subject_count,
+                'minimum_subjects_by_track': self.minimum_subjects_by_track or {},
+            },
+        )
+        cache = getattr(self, '_session_curriculum_cache', None)
+        if cache is not None:
+            cache[session_id] = curriculum
+        return curriculum
+
+    def get_minimum_subject_count(self, track, academic_session=None):
+        if academic_session is not None:
+            session_id = getattr(academic_session, 'pk', academic_session)
+            cache = getattr(self, '_session_curriculum_cache', None)
+            if cache is None:
+                cache = {}
+                self._session_curriculum_cache = cache
+            if session_id not in cache:
+                cache[session_id] = self.session_curricula.filter(
+                    academic_session_id=session_id
+                ).only('minimum_subject_count', 'minimum_subjects_by_track').first()
+            curriculum = cache[session_id]
+            if curriculum:
+                return curriculum.get_minimum_subject_count(track)
         return (self.minimum_subjects_by_track or {}).get(track, self.minimum_subject_count)
 
     def __str__(self) -> str:
         return self.name
+
+
+class ClassSessionCurriculum(TimeStampedUUIDModel):
+    """Session-specific class-level subject registration requirements."""
+
+    academic_session = models.ForeignKey(
+        AcademicSession,
+        on_delete=models.PROTECT,
+        related_name='class_curricula',
+    )
+    class_obj = models.ForeignKey(
+        Class,
+        on_delete=models.CASCADE,
+        related_name='session_curricula',
+    )
+    minimum_subject_count = models.PositiveSmallIntegerField(default=1)
+    minimum_subjects_by_track = models.JSONField(
+        default=dict,
+        blank=True,
+        help_text='Session-specific minimum subject counts by academic track.',
+    )
+
+    class Meta:
+        verbose_name = 'Class Session Curriculum'
+        verbose_name_plural = 'Class Session Curricula'
+        constraints = [
+            models.UniqueConstraint(
+                fields=['academic_session', 'class_obj'],
+                name='uniq_sess_class_curric',
+            )
+        ]
+        ordering = ['academic_session__start_date', 'class_obj__display_order']
+
+    def clean(self):
+        super().clean()
+        if self.minimum_subject_count < 1:
+            raise ValidationError({
+                'minimum_subject_count': 'The minimum subject count must be at least one.'
+            })
+        allowed_tracks = {'SCIENCE', 'ARTS', 'COMMERCIAL', 'GENERAL'}
+        if not isinstance(self.minimum_subjects_by_track, dict):
+            raise ValidationError({
+                'minimum_subjects_by_track': 'Track minimums must be a JSON object.'
+            })
+        invalid_tracks = set(self.minimum_subjects_by_track) - allowed_tracks
+        if invalid_tracks:
+            raise ValidationError({
+                'minimum_subjects_by_track': f'Unknown academic track(s): {", ".join(sorted(invalid_tracks))}.'
+            })
+        for track, count in self.minimum_subjects_by_track.items():
+            if not isinstance(count, int) or isinstance(count, bool) or count < 1:
+                raise ValidationError({
+                    'minimum_subjects_by_track': f'The minimum for {track} must be a whole number of at least one.'
+                })
+
+    def get_minimum_subject_count(self, track):
+        return (self.minimum_subjects_by_track or {}).get(track, self.minimum_subject_count)
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f'{self.class_obj.name} curriculum ({self.academic_session.name})'
 
 
 class ClassArm(TimeStampedUUIDModel):
@@ -308,10 +408,31 @@ class Subject(TimeStampedUUIDModel):
 
 
 
+def get_default_academic_session_id():
+    """Resolve the configured current session for legacy ClassSubject creates."""
+    settings_obj = SchoolSettings.objects.only('current_session_id').first()
+    if settings_obj and settings_obj.current_session_id:
+        return settings_obj.current_session_id
+    current_id = AcademicSession.objects.filter(is_current=True).order_by(
+        '-start_date'
+    ).values_list('pk', flat=True).first()
+    if current_id:
+        return current_id
+    return AcademicSession.objects.order_by('-start_date').values_list(
+        'pk', flat=True
+    ).first()
+
+
 class ClassSubject(TimeStampedUUIDModel):
     """
     Through model defining which subjects are offered by which classes.
     """
+    academic_session = models.ForeignKey(
+        AcademicSession,
+        on_delete=models.PROTECT,
+        related_name='session_class_subjects',
+        default=get_default_academic_session_id,
+    )
     class_obj = models.ForeignKey(Class, on_delete=models.CASCADE, related_name='class_subjects')
     subject = models.ForeignKey(Subject, on_delete=models.CASCADE, related_name='subject_classes')
     is_compulsory = models.BooleanField(default=True)
@@ -341,11 +462,24 @@ class ClassSubject(TimeStampedUUIDModel):
     class Meta:
         verbose_name = 'Class Subject'
         verbose_name_plural = 'Class Subjects'
-        unique_together = ('class_obj', 'subject')
-        ordering = ['class_obj', 'display_order']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['academic_session', 'class_obj', 'subject'],
+                name='unique_session_class_subject',
+            )
+        ]
+        indexes = [
+            models.Index(
+                fields=['academic_session', 'class_obj', 'is_active'],
+                name='class_subj_sess_cls_idx',
+            )
+        ]
+        ordering = ['academic_session', 'class_obj', 'display_order']
 
     def clean(self):
         super().clean()
+        if not self.academic_session_id:
+            raise ValidationError({'academic_session': 'An academic session is required for a class subject.'})
         if self.choice_group and self.is_compulsory:
             raise ValidationError({
                 'is_compulsory': 'A subject in an elective choice group cannot be compulsory for every track.'

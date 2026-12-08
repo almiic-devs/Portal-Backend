@@ -386,7 +386,9 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 subjects_submitted_at=None,
             )
             from apps.academics.models import ClassSubject
+            updated.class_obj.get_or_create_session_curriculum(updated.academic_session)
             active_links = list(ClassSubject.objects.filter(
+                academic_session=updated.academic_session,
                 class_obj=updated.class_obj,
                 is_active=True,
                 subject__is_active=True,
@@ -400,7 +402,7 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 ],
                 ignore_conflicts=True,
             )
-            minimum_count = updated.class_obj.get_minimum_subject_count(updated.academic_track)
+            minimum_count = updated.class_obj.get_minimum_subject_count(updated.academic_track, updated.academic_session)
             optional_count = len([link for link in applicable_links if not link.is_required_for_track(updated.academic_track)])
             has_required_choice = any(link.choice_group and link.choice_group_min_select > 0 for link in applicable_links)
             needs_selection = optional_count > 0 or has_required_choice or len(required_links) < minimum_count
@@ -425,13 +427,14 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 )
             )
             links = ClassSubject.objects.filter(
-                class_obj=enrollment.class_obj
+                academic_session=enrollment.academic_session,
+                class_obj=enrollment.class_obj,
             ).select_related('subject').order_by('display_order', 'subject__name')
             if not is_admin:
                 links = [link for link in links if link.is_available_for_track(enrollment.academic_track)]
             else:
                 links = list(links)
-            minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track)
+            minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track, enrollment.academic_session)
             return Response({
                 'enrollment_id': str(enrollment.id),
                 'academic_track': enrollment.academic_track,

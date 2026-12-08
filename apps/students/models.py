@@ -208,10 +208,15 @@ class StudentEnrollment(TimeStampedUUIDModel):
             self.full_clean()
             super().save(*args, **kwargs)
             if created:
-                # Automatically register subjects that are compulsory for this
-                # student's academic track. Optional subjects remain self-service.
+                # Initialise the class rules for this session from legacy class
+                # defaults only when this session has no curriculum record yet.
+                self.class_obj.get_or_create_session_curriculum(self.academic_session)
+                # Automatically register only subjects offered to this class
+                # in this exact academic session.
                 class_subjects = list(self.class_obj.class_subjects.filter(
-                    is_active=True, subject__is_active=True
+                    academic_session=self.academic_session,
+                    is_active=True,
+                    subject__is_active=True,
                 ).select_related('subject'))
                 applicable_links = [
                     link for link in class_subjects
@@ -231,7 +236,7 @@ class StudentEnrollment(TimeStampedUUIDModel):
                     ],
                     ignore_conflicts=True,
                 )
-                minimum_count = self.class_obj.get_minimum_subject_count(self.academic_track)
+                minimum_count = self.class_obj.get_minimum_subject_count(self.academic_track, self.academic_session)
                 optional_count = len([link for link in applicable_links if not link.is_required_for_track(self.academic_track)])
                 has_required_choice = any(
                     link.choice_group and link.choice_group_min_select > 0
@@ -280,6 +285,10 @@ class StudentEnrollmentSubject(TimeStampedUUIDModel):
             if self.class_subject.class_obj_id != self.student_enrollment.class_obj_id:
                 raise ValidationError({
                     'class_subject': 'The selected subject is not assigned to the student’s enrolled class.'
+                })
+            if self.class_subject.academic_session_id != self.student_enrollment.academic_session_id:
+                raise ValidationError({
+                    'class_subject': 'The selected subject does not belong to the student’s academic session.'
                 })
             if not self.class_subject.is_active or not self.class_subject.subject.is_active:
                 raise ValidationError({'class_subject': 'Only active class subjects can be registered.'})

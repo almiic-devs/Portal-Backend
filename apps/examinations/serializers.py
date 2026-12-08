@@ -234,7 +234,11 @@ class StudentScoreSerializer(serializers.ModelSerializer):
                 'assessment_component': 'Assessment component is restricted to a different class.'
             })
 
-        if (not subject.is_active and self.instance is None) or not enrollment.class_obj.class_subjects.filter(subject=subject, is_active=True).exists():
+        if (not subject.is_active and self.instance is None) or not enrollment.class_obj.class_subjects.filter(
+            academic_session=enrollment.academic_session,
+            subject=subject,
+            is_active=True,
+        ).exists():
             raise serializers.ValidationError({
                 'subject': 'The selected subject is not active for the student\'s class.'
             })

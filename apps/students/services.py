@@ -412,8 +412,10 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
 
     # Reproduce StudentEnrollment.save()'s automatic compulsory-subject
     # registration and auto-confirmation rules using one class-subject query.
+    destination_class.get_or_create_session_curriculum(destination_session)
     class_subjects = list(
         ClassSubject.objects.filter(
+            academic_session=destination_session,
             class_obj=destination_class,
             is_active=True,
             subject__is_active=True,
@@ -431,7 +433,7 @@ def promote_students_service(validated_data, admin_user=None, promotion_log=None
         needs_student_selection = (
             optional_count > 0
             or has_required_choice
-            or len(required_links) < destination_class.get_minimum_subject_count(track)
+            or len(required_links) < destination_class.get_minimum_subject_count(track, destination_session)
         )
         track_plans[track] = (required_links, needs_student_selection)
 
@@ -589,6 +591,7 @@ def validate_enrollment_subject_selection(enrollment, requested_ids, for_submiss
     track = enrollment.academic_track
     active_links = list(
         ClassSubject.objects.filter(
+            academic_session=enrollment.academic_session,
             class_obj=enrollment.class_obj,
             is_active=True,
             subject__is_active=True,
@@ -660,7 +663,7 @@ def validate_enrollment_subject_selection(enrollment, requested_ids, for_submiss
                 'choice_group': f'Class configuration error: “{group_name}” requires more choices than are available to the {track.title()} track.'
             })
 
-    minimum_count = enrollment.class_obj.get_minimum_subject_count(track)
+    minimum_count = enrollment.class_obj.get_minimum_subject_count(track, enrollment.academic_session)
     if minimum_count > len(applicable_links):
         raise ValidationError({
             'subject_ids': (

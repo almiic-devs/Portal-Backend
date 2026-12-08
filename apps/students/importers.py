@@ -309,17 +309,20 @@ def validate_enrolments(content: bytes):
         if arm.code:
             arms_by_class_and_name.setdefault((arm.class_obj_id, arm.code.casefold()), arm)
 
-    class_subjects_by_class = {}
-    if class_ids:
+    class_subjects_by_class_session = {}
+    session_ids = [session.pk for session in sessions_by_name.values()]
+    if class_ids and session_ids:
         for link in ClassSubject.objects.filter(
             class_obj_id__in=class_ids,
+            academic_session_id__in=session_ids,
             is_active=True,
             subject__is_active=True,
-        ).select_related('subject').order_by('class_obj_id', 'display_order'):
-            class_subjects_by_class.setdefault(link.class_obj_id, []).append(link)
+        ).select_related('subject').order_by('class_obj_id', 'academic_session_id', 'display_order'):
+            class_subjects_by_class_session.setdefault(
+                (link.class_obj_id, link.academic_session_id), []
+            ).append(link)
 
     student_ids = [student.pk for student in students_by_login.values()]
-    session_ids = [session.pk for session in sessions_by_name.values()]
     existing_pairs = set()
     if student_ids and session_ids:
         existing_pairs = set(StudentEnrollment.objects.filter(
@@ -405,7 +408,7 @@ def validate_enrolments(content: bytes):
                 errors.append(f'Section {arm.name!r} exceeds its configured capacity of {arm.capacity} for {session.name}.')
 
         if class_obj and class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
-            if not class_subjects_by_class.get(class_obj.pk):
+            if not session or not class_subjects_by_class_session.get((class_obj.pk, session.pk)):
                 errors.append(f'No active subjects are assigned to {class_obj.name}. Configure its class subjects before importing enrolments.')
 
         validated.append({
@@ -731,9 +734,13 @@ def commit_enrolments(records, filename, fingerprint, uploaded_by):
             remarks='Imported from historical annual enrolment workbook.',
         )
 
+        class_obj.get_or_create_session_curriculum(session)
         if class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
             links = list(ClassSubject.objects.filter(
-                class_obj=class_obj, is_active=True, subject__is_active=True
+                academic_session=session,
+                class_obj=class_obj,
+                is_active=True,
+                subject__is_active=True,
             ).select_related('subject'))
             StudentEnrollmentSubject.objects.bulk_create(
                 [StudentEnrollmentSubject(student_enrollment=enrollment, class_subject=link) for link in links],
@@ -924,15 +931,30 @@ def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0
         key=lambda row: (row['session'].start_date, row['row_number']),
     )
 
-    class_subjects_by_class = {}
-    if class_ids:
+    class_subjects_by_class_session = {}
+    session_ids = sorted({row['session'].pk for row in ordered}, key=str)
+    if class_ids and session_ids:
         links = ClassSubject.objects.filter(
             class_obj_id__in=class_ids,
+            academic_session_id__in=session_ids,
             is_active=True,
             subject__is_active=True,
-        ).select_related('subject').order_by('class_obj_id', 'display_order')
+        ).select_related('subject').order_by(
+            'class_obj_id', 'academic_session_id', 'display_order'
+        )
         for link in links:
-            class_subjects_by_class.setdefault(link.class_obj_id, []).append(link)
+            class_subjects_by_class_session.setdefault(
+                (link.class_obj_id, link.academic_session_id), []
+            ).append(link)
+
+    # Bulk enrollment creation bypasses StudentEnrollment.save(), so initialise
+    # the session-specific class settings explicitly for every class/session pair.
+    curriculum_pairs = {
+        (row['class_obj'].pk, row['session'].pk): (row['class_obj'], row['session'])
+        for row in ordered
+    }
+    for class_obj, session in curriculum_pairs.values():
+        class_obj.get_or_create_session_curriculum(session)
 
     now = timezone.now()
     enrollment_objects = []
@@ -954,7 +976,7 @@ def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0
         history_dates.setdefault(student.pk, []).append(session.start_date)
 
         is_junior = class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY
-        active_links = class_subjects_by_class.get(class_obj.pk, [])
+        active_links = class_subjects_by_class_session.get((class_obj.pk, session.pk), [])
         if is_junior and not active_links:
             raise ValueError(
                 f'No active subjects are assigned to {class_obj.name}. Configure its class subjects before importing enrolments.'
@@ -976,7 +998,7 @@ def commit_enrolment_chunk(payload, filename, fingerprint, uploaded_by, offset=0
                 link for link in applicable_links
                 if link.is_required_for_track(track)
             ]
-            minimum_count = class_obj.get_minimum_subject_count(track)
+            minimum_count = class_obj.get_minimum_subject_count(track, session)
             optional_count = sum(
                 1 for link in applicable_links
                 if not link.is_required_for_track(track)

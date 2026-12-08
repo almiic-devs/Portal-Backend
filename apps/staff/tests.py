@@ -107,6 +107,37 @@ class TeacherAssignmentValidationTests(TestCase):
         payload.update(overrides)
         return payload
 
+    def test_subject_teacher_assignment_is_validated_against_its_own_session_curriculum(self):
+        next_session = AcademicSession.objects.create(
+            name='2027/2028',
+            start_date=date(2027, 9, 1),
+            end_date=date(2028, 7, 31),
+        )
+
+        with self.assertRaises(DjangoValidationError):
+            TeacherAssignment.objects.create(
+                staff=self.staff,
+                academic_session=next_session,
+                class_obj=self.class_one,
+                subject=self.subject,
+                assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+            )
+
+        ClassSubject.objects.create(
+            academic_session=next_session,
+            class_obj=self.class_one,
+            subject=self.subject,
+            is_active=True,
+        )
+        assignment = TeacherAssignment.objects.create(
+            staff=self.staff,
+            academic_session=next_session,
+            class_obj=self.class_one,
+            subject=self.subject,
+            assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+        )
+        self.assertEqual(assignment.academic_session_id, next_session.id)
+
     def test_class_teacher_endpoint_returns_only_scoped_active_class_teachers(self):
         admin = User.objects.create_user(
             login_id='ADMIN-CLASS-TEACHER-001',

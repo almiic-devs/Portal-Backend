@@ -7,7 +7,8 @@ from .models import (
     Class,
     ClassArm,
     Subject,
-    ClassSubject
+    ClassSubject,
+    ClassSessionCurriculum,
 )
 
 class AcademicTermInline(admin.TabularInline):
@@ -23,7 +24,7 @@ class ClassArmInline(admin.TabularInline):
 class ClassSubjectInline(admin.TabularInline):
     model = ClassSubject
     extra = 1
-    fields = ('subject', 'is_compulsory', 'required_for_tracks', 'available_tracks', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'display_order', 'is_active')
+    fields = ('academic_session', 'subject', 'is_compulsory', 'required_for_tracks', 'available_tracks', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'display_order', 'is_active')
     autocomplete_fields = ('subject',)
 
 
@@ -113,8 +114,18 @@ class SubjectAdmin(admin.ModelAdmin):
 
 @admin.register(ClassSubject)
 class ClassSubjectAdmin(admin.ModelAdmin):
-    list_display = ('class_obj', 'subject', 'is_compulsory', 'required_for_tracks', 'available_tracks', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'display_order', 'is_active')
-    list_filter = ('is_compulsory', 'is_active', 'class_obj', 'subject__category')
+    list_display = ('academic_session', 'class_obj', 'subject', 'is_compulsory', 'required_for_tracks', 'available_tracks', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'display_order', 'is_active')
+    list_filter = ('academic_session', 'is_compulsory', 'is_active', 'class_obj', 'subject__category')
     search_fields = ('class_obj__name', 'subject__name', 'subject__code')
     ordering = ('class_obj__display_order', 'display_order')
+    readonly_fields = ('id', 'created_at', 'updated_at')
+
+@admin.register(ClassSessionCurriculum)
+class ClassSessionCurriculumAdmin(admin.ModelAdmin):
+    list_display = (
+        'academic_session', 'class_obj', 'minimum_subject_count',
+        'minimum_subjects_by_track', 'updated_at',
+    )
+    list_filter = ('academic_session', 'class_obj')
+    search_fields = ('academic_session__name', 'class_obj__name')
     readonly_fields = ('id', 'created_at', 'updated_at')

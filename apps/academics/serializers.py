@@ -8,7 +8,8 @@ from .models import (
     Class,
     ClassArm,
     Subject,
-    ClassSubject
+    ClassSubject,
+    ClassSessionCurriculum,
 )
 
 class AcademicTermSerializer(serializers.ModelSerializer):
@@ -129,7 +130,10 @@ class ClassArmSerializer(serializers.ModelSerializer):
 
 
 class ClassSubjectSerializer(serializers.ModelSerializer):
+    academic_session = serializers.PrimaryKeyRelatedField(queryset=AcademicSession.objects.all(), required=False)
+    academic_session_name = serializers.ReadOnlyField(source='academic_session.name')
     class_obj = serializers.PrimaryKeyRelatedField(queryset=Class.objects.filter(is_active=True))
+    class_name = serializers.ReadOnlyField(source='class_obj.name')
     subject = serializers.PrimaryKeyRelatedField(queryset=Subject.objects.filter(is_active=True))
     subject_name = serializers.ReadOnlyField(source='subject.name')
     subject_code = serializers.ReadOnlyField(source='subject.code')
@@ -137,11 +141,52 @@ class ClassSubjectSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = ClassSubject
-        fields = ['id', 'class_obj', 'subject', 'subject_name', 'subject_code', 'subject_category', 'is_compulsory', 'choice_group', 'choice_group_min_select', 'choice_group_max_select', 'available_tracks', 'required_for_tracks', 'display_order', 'is_active', 'created_at', 'updated_at']
-        read_only_fields = ['id', 'created_at', 'updated_at']
+        fields = [
+            'id', 'academic_session', 'academic_session_name',
+            'class_obj', 'class_name', 'subject', 'subject_name',
+            'subject_code', 'subject_category', 'is_compulsory',
+            'choice_group', 'choice_group_min_select', 'choice_group_max_select',
+            'available_tracks', 'required_for_tracks', 'display_order',
+            'is_active', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['id', 'academic_session_name', 'class_name', 'created_at', 'updated_at']
 
     def validate(self, attrs):
+        if self.instance and 'academic_session' in attrs and (
+            attrs['academic_session'].pk != self.instance.academic_session_id
+        ):
+            raise serializers.ValidationError({
+                'academic_session': 'A session subject cannot be moved to another academic session. Create a separate session subject instead.'
+            })
         instance = self.instance or ClassSubject()
+        for field, value in attrs.items():
+            setattr(instance, field, value)
+        try:
+            instance.full_clean()
+        except DjangoValidationError as exc:
+            detail = getattr(exc, 'message_dict', None) or exc.messages
+            raise serializers.ValidationError(detail) from exc
+        return attrs
+
+
+class ClassSessionCurriculumSerializer(serializers.ModelSerializer):
+    academic_session_name = serializers.ReadOnlyField(source='academic_session.name')
+    class_name = serializers.ReadOnlyField(source='class_obj.name')
+
+    class Meta:
+        model = ClassSessionCurriculum
+        fields = [
+            'id', 'academic_session', 'academic_session_name',
+            'class_obj', 'class_name', 'minimum_subject_count',
+            'minimum_subjects_by_track', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'academic_session', 'academic_session_name',
+            'class_obj', 'class_name', 'created_at', 'updated_at',
+        ]
+
+    def validate(self, attrs):
+        instance = self.instance or ClassSessionCurriculum()
         for field, value in attrs.items():
             setattr(instance, field, value)
         try:
@@ -169,8 +214,23 @@ class ClassListSerializer(serializers.ModelSerializer):
 
 class ClassSerializer(serializers.ModelSerializer):
     arms = ClassArmSerializer(many=True, read_only=True)
-    class_subjects = ClassSubjectSerializer(many=True, read_only=True)
+    class_subjects = serializers.SerializerMethodField()
     education_level_display = serializers.CharField(source='get_education_level_display', read_only=True)
+
+    def get_class_subjects(self, obj):
+        rows = getattr(obj, '_session_class_subjects', None)
+        if rows is None:
+            request = self.context.get('request')
+            session_id = request.query_params.get('academic_session') if request else None
+            if not session_id:
+                settings_obj = SchoolSettings.objects.only('current_session_id').first()
+                session_id = settings_obj.current_session_id if settings_obj else None
+            rows = obj.class_subjects.select_related(
+                'academic_session', 'subject'
+            )
+            if session_id:
+                rows = rows.filter(academic_session_id=session_id)
+        return ClassSubjectSerializer(rows, many=True, context=self.context).data
 
     class Meta:
         model = Class

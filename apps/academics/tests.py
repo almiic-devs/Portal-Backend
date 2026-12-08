@@ -280,6 +280,11 @@ class AcademicDeletionProtectionTests(TestCase):
             ClassArmViewSet().perform_destroy(arm)
 
     def test_subject_with_class_link_cannot_be_deleted(self):
+        AcademicSession.objects.create(
+            name='2026/2027',
+            start_date=date(2026, 9, 1),
+            end_date=date(2027, 7, 31),
+        )
         class_obj = Class.objects.create(
             name='JSS 1', code='JSS1', education_level=Class.EducationLevel.JUNIOR_SECONDARY,
         )

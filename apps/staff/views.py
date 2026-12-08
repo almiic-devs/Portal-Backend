@@ -161,7 +161,6 @@ class StaffViewSet(viewsets.ModelViewSet):
             qs = qs.prefetch_related(
                 'user__roles', 'employment_records__department', 'employment_records__designation',
                 'teaching_assignments__academic_session__terms', 'teaching_assignments__class_obj__arms',
-                'teaching_assignments__class_obj__class_subjects__subject',
                 'teaching_assignments__class_arm', 'teaching_assignments__subject',
                 'qualifications', 'documents__uploaded_by'
             )

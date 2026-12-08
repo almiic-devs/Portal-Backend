@@ -242,7 +242,7 @@ class AssessmentComponentViewSet(viewsets.ModelViewSet):
         verify_teacher_subject_authority(
             request.user, academic_term.session, class_obj, subject, class_arm
         )
-        if not class_obj.class_subjects.filter(subject=subject, is_active=True, subject__is_active=True).exists():
+        if not class_obj.class_subjects.filter(academic_session=academic_term.session, subject=subject, is_active=True, subject__is_active=True).exists():
             raise ValidationError({'subject': 'The selected subject is not active for this class.'})
 
         components = get_applicable_components(
@@ -431,7 +431,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             academic_term.session, academic_term, class_obj
         ).filter(pk=component.pk).exists():
             raise ValidationError({"assessment_component": "Component is not active for this class and term."})
-        if not class_obj.class_subjects.filter(subject=subject, is_active=True, subject__is_active=True).exists():
+        if not class_obj.class_subjects.filter(academic_session=academic_term.session, subject=subject, is_active=True, subject__is_active=True).exists():
             raise ValidationError({"subject": "The selected subject is not active for this class."})
 
         verify_teacher_subject_authority(

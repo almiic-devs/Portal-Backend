@@ -219,8 +219,16 @@ class TeacherAssignment(TimeStampedUUIDModel):
 
         # If subject teacher, validate that subject is offered by the class
         if self.assignment_type == self.AssignmentType.SUBJECT_TEACHER and self.subject:
-            if not self.class_obj.class_subjects.filter(subject=self.subject, is_active=True).exists():
-                raise ValidationError(f"Subject '{self.subject.name}' is not assigned as active for class '{self.class_obj.name}'.")
+            if not self.class_obj.class_subjects.filter(
+                academic_session=self.academic_session,
+                subject=self.subject,
+                is_active=True,
+                subject__is_active=True,
+            ).exists():
+                raise ValidationError(
+                    f"Subject '{self.subject.name}' is not assigned as active for class "
+                    f"'{self.class_obj.name}' in academic session '{self.academic_session.name}'."
+                )
 
         if self.is_active and self.staff_id:
             employment_records = StaffEmployment.objects.filter(staff=self.staff)

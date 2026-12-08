@@ -131,7 +131,12 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
 
         # Fetch subjects offered by the student's class
         class_subjects = (
-            ClassSubject.objects.filter(class_obj=enr_class, is_active=True, subject__is_active=True)
+            ClassSubject.objects.filter(
+                academic_session=enr_session,
+                class_obj=enr_class,
+                is_active=True,
+                subject__is_active=True,
+            )
             .select_related('subject')
             .order_by('subject__name')
         )

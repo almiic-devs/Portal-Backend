@@ -7,9 +7,10 @@ from rest_framework.views import APIView
 from rest_framework.parsers import FormParser, JSONParser, MultiPartParser
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Prefetch
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.utils import timezone
+from django.shortcuts import get_object_or_404
 from rest_framework.filters import SearchFilter, OrderingFilter
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
@@ -20,7 +21,8 @@ from .models import (
     Class,
     ClassArm,
     Subject,
-    ClassSubject
+    ClassSubject,
+    ClassSessionCurriculum,
 )
 from .serializers import (
     SchoolSettingsSerializer,
@@ -30,7 +32,8 @@ from .serializers import (
     ClassListSerializer,
     ClassArmSerializer,
     SubjectSerializer,
-    ClassSubjectSerializer
+    ClassSubjectSerializer,
+    ClassSessionCurriculumSerializer,
 )
 from .filters import (
     AcademicSessionFilter,
@@ -44,6 +47,18 @@ from .filters import (
 
 def _has_related_records(related_managers):
     return any(manager.exists() for manager in related_managers)
+
+
+def _current_academic_session_id():
+    settings_obj = SchoolSettings.objects.only('current_session_id').first()
+    if settings_obj and settings_obj.current_session_id:
+        return settings_obj.current_session_id
+    return AcademicSession.objects.filter(is_current=True).order_by(
+        '-start_date'
+    ).values_list('pk', flat=True).first() or AcademicSession.objects.order_by(
+        '-start_date'
+    ).values_list('pk', flat=True).first()
+
 
 class IsAdminOrReadOnly(permissions.BasePermission):
     """
@@ -93,6 +108,8 @@ class AcademicSessionViewSet(viewsets.ModelViewSet):
             instance.terms,
             instance.session_enrollments,
             instance.session_teaching_assignments,
+            instance.session_class_subjects,
+            instance.class_curricula,
             instance.examinations,
             instance.assessment_components,
             instance.promotions_from,
@@ -144,60 +161,108 @@ class ClassViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         queryset = super().get_queryset()
+        session_id = self.request.query_params.get('academic_session') or _current_academic_session_id()
         if self.action == 'list' and self.request.query_params.get('compact', '').lower() in {'1', 'true', 'yes'}:
+            subject_count = Count(
+                'class_subjects',
+                filter=Q(class_subjects__academic_session_id=session_id),
+                distinct=True,
+            )
             return queryset.annotate(
                 arms_count=Count('arms', distinct=True),
-                class_subjects_count=Count('class_subjects', distinct=True),
+                class_subjects_count=subject_count,
             )
-        if self.action == 'retrieve':
+        if self.action in {'retrieve', 'list'}:
+            subject_rows = ClassSubject.objects.select_related(
+                'academic_session', 'subject'
+            )
+            if session_id:
+                subject_rows = subject_rows.filter(academic_session_id=session_id)
+            else:
+                subject_rows = subject_rows.none()
             return queryset.prefetch_related(
-                'arms', 'class_subjects__subject'
+                'arms',
+                Prefetch('class_subjects', queryset=subject_rows, to_attr='_session_class_subjects'),
             )
         return queryset
 
     @action(detail=False, methods=['get'], url_path='statistics')
     def statistics(self, request):
-        'Return class directory totals without downloading every class record.'
+        'Return class directory totals for the current academic session.'
+        session_id = _current_academic_session_id()
         totals = Class.objects.aggregate(
             total_classes=Count('id', distinct=True),
             active_classes=Count('id', distinct=True, filter=Q(is_active=True)),
             inactive_classes=Count('id', distinct=True, filter=Q(is_active=False)),
             total_arms=Count('arms', distinct=True),
-            total_assignments=Count('class_subjects', distinct=True),
+            total_assignments=Count(
+                'class_subjects',
+                distinct=True,
+                filter=Q(class_subjects__academic_session_id=session_id),
+            ),
         )
         return Response(totals)
 
+    @action(detail=True, methods=['get', 'put', 'patch'], url_path='session-curriculum')
     @transaction.atomic
-    def perform_update(self, serializer):
-        instance = self.get_object()
-        previous_minimum = instance.minimum_subject_count
-        previous_track_minimums = instance.minimum_subjects_by_track or {}
-        updated = serializer.save()
-        if (
-            previous_minimum != updated.minimum_subject_count
-            or previous_track_minimums != (updated.minimum_subjects_by_track or {})
+    def session_curriculum(self, request, pk=None):
+        class_obj = self.get_object()
+        session_id = (
+            request.query_params.get('academic_session')
+            or request.data.get('academic_session')
+            or _current_academic_session_id()
+        )
+        if not session_id:
+            raise ValidationError({'academic_session': 'Select an academic session.'})
+        session = get_object_or_404(AcademicSession, pk=session_id)
+        curriculum, _created = ClassSessionCurriculum.objects.get_or_create(
+            academic_session=session,
+            class_obj=class_obj,
+            defaults={
+                'minimum_subject_count': class_obj.minimum_subject_count,
+                'minimum_subjects_by_track': class_obj.minimum_subjects_by_track or {},
+            },
+        )
+        if request.method == 'GET':
+            return Response(ClassSessionCurriculumSerializer(
+                curriculum, context=self.get_serializer_context()
+            ).data)
+
+        serializer = ClassSessionCurriculumSerializer(
+            curriculum,
+            data=request.data,
+            partial=True,
+            context=self.get_serializer_context(),
+        )
+        serializer.is_valid(raise_exception=True)
+        curriculum = serializer.save()
+
+        from apps.students.models import StudentEnrollment
+        from apps.students.services import validate_enrollment_subject_selection
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        for enrollment in StudentEnrollment.objects.filter(
+            academic_session=session,
+            class_obj=class_obj,
+            status__in=active_statuses,
         ):
-            from apps.students.models import StudentEnrollment
-            from apps.students.services import validate_enrollment_subject_selection
-            active_statuses = [
-                StudentEnrollment.EnrollmentStatus.ENROLLED,
-                StudentEnrollment.EnrollmentStatus.REPEATING,
-            ]
-            for enrollment in StudentEnrollment.objects.filter(
-                class_obj=updated, status__in=active_statuses
-            ):
-                selected_ids = list(enrollment.subject_registrations.values_list(
-                    'class_subject__subject_id', flat=True
-                ))
-                try:
-                    validate_enrollment_subject_selection(
-                        enrollment, selected_ids, for_submission=True
-                    )
-                except (ValidationError, DjangoValidationError):
-                    StudentEnrollment.objects.filter(pk=enrollment.pk).update(
-                        subjects_confirmed=False,
-                        updated_at=timezone.now(),
-                    )
+            selected_ids = list(enrollment.subject_registrations.values_list(
+                'class_subject__subject_id', flat=True
+            ))
+            try:
+                validate_enrollment_subject_selection(
+                    enrollment, selected_ids, for_submission=True
+                )
+            except (ValidationError, DjangoValidationError):
+                StudentEnrollment.objects.filter(pk=enrollment.pk).update(
+                    subjects_confirmed=False,
+                    updated_at=timezone.now(),
+                )
+        return Response(ClassSessionCurriculumSerializer(
+            curriculum, context=self.get_serializer_context()
+        ).data)
 
     def perform_destroy(self, instance):
         from apps.students.models import StudentPromotionLog
@@ -205,6 +270,7 @@ class ClassViewSet(viewsets.ModelViewSet):
         if _has_related_records([
             instance.arms,
             instance.class_subjects,
+            instance.session_curricula,
             instance.class_enrollments,
             instance.assigned_teachers,
             instance.assessment_components,
@@ -257,7 +323,9 @@ class SubjectViewSet(viewsets.ModelViewSet):
 
 
 class ClassSubjectViewSet(viewsets.ModelViewSet):
-    queryset = ClassSubject.objects.select_related('class_obj', 'subject').all()
+    queryset = ClassSubject.objects.select_related(
+        'academic_session', 'class_obj', 'subject'
+    ).all()
     serializer_class = ClassSubjectSerializer
     permission_classes = [IsAdminOrReadOnly]
     filterset_class = ClassSubjectFilter
@@ -265,28 +333,43 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
     search_fields = ['class_obj__name', 'subject__name', 'subject__code']
     ordering_fields = ['class_obj__display_order', 'display_order']
 
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        requested_session_id = self.request.query_params.get('academic_session')
+        if requested_session_id:
+            return queryset.filter(academic_session_id=requested_session_id)
+        # Detail actions are addressed by a globally unique ClassSubject UUID.
+        # Do not break existing clients that update a historical row without
+        # sending the new session query parameter.
+        if self.action in {'retrieve', 'update', 'partial_update', 'destroy'}:
+            return queryset
+        session_id = _current_academic_session_id()
+        return queryset.filter(academic_session_id=session_id) if session_id else queryset.none()
+
     @staticmethod
-    def _has_class_subject_history(class_obj, subject):
+    def _has_class_subject_history(class_subject):
         from apps.examinations.models import StudentScore, StudentResult
         from apps.staff.models import TeacherAssignment
         from apps.students.models import StudentEnrollmentSubject
 
         return (
             StudentScore.objects.filter(
-                student_enrollment__class_obj=class_obj,
-                subject=subject,
+                student_enrollment__academic_session_id=class_subject.academic_session_id,
+                student_enrollment__class_obj_id=class_subject.class_obj_id,
+                subject_id=class_subject.subject_id,
             ).exists()
             or StudentResult.objects.filter(
-                student_enrollment__class_obj=class_obj,
-                subject=subject,
+                student_enrollment__academic_session_id=class_subject.academic_session_id,
+                student_enrollment__class_obj_id=class_subject.class_obj_id,
+                subject_id=class_subject.subject_id,
             ).exists()
             or StudentEnrollmentSubject.objects.filter(
-                student_enrollment__class_obj=class_obj,
-                class_subject__subject=subject,
+                class_subject=class_subject,
             ).exists()
             or TeacherAssignment.objects.filter(
-                class_obj=class_obj,
-                subject=subject,
+                academic_session_id=class_subject.academic_session_id,
+                class_obj_id=class_subject.class_obj_id,
+                subject_id=class_subject.subject_id,
             ).exists()
         )
 
@@ -300,8 +383,10 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
             StudentEnrollment.EnrollmentStatus.REPEATING,
         ]
         enrollments = StudentEnrollment.objects.filter(
-            class_obj=instance.class_obj, status__in=active_statuses
-        ).select_related('class_obj')
+            academic_session=instance.academic_session,
+            class_obj=instance.class_obj,
+            status__in=active_statuses,
+        ).select_related('class_obj', 'academic_session')
 
         for enrollment in enrollments:
             if instance.is_active and instance.subject.is_active and instance.is_available_for_track(enrollment.academic_track):
@@ -313,6 +398,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
 
             applicable_links = [
                 link for link in enrollment.class_obj.class_subjects.filter(
+                    academic_session=enrollment.academic_session,
                     is_active=True, subject__is_active=True
                 ).select_related('subject')
                 if link.is_available_for_track(enrollment.academic_track)
@@ -320,7 +406,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
             registered_ids = set(enrollment.subject_registrations.values_list(
                 'class_subject__subject_id', flat=True
             ))
-            minimum_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track)
+            minimum_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track, enrollment.academic_session)
             optional_count = sum(
                 1 for link in applicable_links
                 if not link.is_required_for_track(enrollment.academic_track)
@@ -351,6 +437,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
 
     def perform_create(self, serializer):
         instance = serializer.save()
+        instance.class_obj.get_or_create_session_curriculum(instance.academic_session)
         self._synchronise_enrollments(instance)
 
     def perform_update(self, serializer):
@@ -364,7 +451,12 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         next_choice_group_max = serializer.validated_data.get('choice_group_max_select', instance.choice_group_max_select)
         next_available_tracks = serializer.validated_data.get('available_tracks', instance.available_tracks)
         next_required_tracks = serializer.validated_data.get('required_for_tracks', instance.required_for_tracks)
-        relation_changed = next_class.pk != instance.class_obj_id or next_subject.pk != instance.subject_id
+        next_session = serializer.validated_data.get('academic_session', instance.academic_session)
+        relation_changed = (
+            next_class.pk != instance.class_obj_id
+            or next_subject.pk != instance.subject_id
+            or next_session.pk != instance.academic_session_id
+        )
         availability_changed = next_available_tracks != instance.available_tracks
         curriculum_changed = (
             next_is_active != instance.is_active
@@ -376,16 +468,14 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
             or next_required_tracks != instance.required_for_tracks
         )
 
-        if (relation_changed or (instance.is_active and not next_is_active) or availability_changed) and self._has_class_subject_history(
-            instance.class_obj,
-            instance.subject,
-        ):
+        if (relation_changed or (instance.is_active and not next_is_active) or availability_changed) and self._has_class_subject_history(instance):
             raise ValidationError('A class-subject link with student, teacher or examination history cannot be reassigned or deactivated. Keep it for historical result integrity.')
         updated = serializer.save()
+        updated.class_obj.get_or_create_session_curriculum(updated.academic_session)
         if curriculum_changed:
             self._synchronise_enrollments(updated)
 
     def perform_destroy(self, instance):
-        if self._has_class_subject_history(instance.class_obj, instance.subject):
+        if self._has_class_subject_history(instance):
             raise ValidationError('This class-subject link has student, teacher or examination history. Keep it for historical result integrity.')
         super().perform_destroy(instance)

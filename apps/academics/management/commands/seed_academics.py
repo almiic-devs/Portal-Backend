@@ -6,7 +6,8 @@ from apps.academics.models import (
     AcademicTerm,
     Class,
     ClassArm,
-    Subject
+    Subject,
+    ClassSessionCurriculum,
 )
 
 class Command(BaseCommand):
@@ -178,7 +179,7 @@ class Command(BaseCommand):
             {'name': 'Civic Education', 'code': 'CIV', 'category': Subject.Category.GENERAL},
             {'name': 'Economics', 'code': 'ECO', 'category': Subject.Category.COMMERCIAL},
             {'name': 'Financial Accounting', 'code': 'ACC', 'category': Subject.Category.COMMERCIAL},
-            {'name': 'Commerce', 'code': 'ACC', 'category': Subject.Category.COMMERCIAL},
+            {'name': 'Commerce', 'code': 'COM', 'category': Subject.Category.COMMERCIAL},
             {'name': 'Literature-in-English', 'code': 'LIT', 'category': Subject.Category.ARTS},
             {'name': 'Government', 'code': 'GOV', 'category': Subject.Category.ARTS},
         ]
@@ -194,5 +195,18 @@ class Command(BaseCommand):
             )
             if s_created:
                 self.stdout.write(self.style.SUCCESS(f"  * Created Subject: {subj.name} ({subj.code})"))
+
+        # Initialise session-specific class curriculum settings for every
+        # seeded class. The master Subject catalogue remains global; class
+        # offerings are configured through session-specific ClassSubject rows.
+        for cls_obj in Class.objects.all():
+            ClassSessionCurriculum.objects.get_or_create(
+                academic_session=session,
+                class_obj=cls_obj,
+                defaults={
+                    'minimum_subject_count': cls_obj.minimum_subject_count,
+                    'minimum_subjects_by_track': cls_obj.minimum_subjects_by_track or {},
+                },
+            )
 
         self.stdout.write(self.style.SUCCESS("\nAcademic data seeding completed successfully!"))
