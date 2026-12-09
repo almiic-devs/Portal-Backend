@@ -8,12 +8,17 @@ from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
 from django.db.models.deletion import ProtectedError
 from django.db.models import Q, Prefetch
+from decimal import Decimal, ROUND_HALF_UP
+from collections import defaultdict
 from django.core.exceptions import ValidationError as DjangoValidationError
+from django.utils import timezone
 from uuid import UUID
 from rest_framework.filters import SearchFilter, OrderingFilter
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
 from apps.accounts.profile_permissions import assert_can_edit_user_profile, is_super_admin_account
+from apps.audit.models import AuditAction, AuditCategory
+from apps.audit.services import log_audit_event
 from .models import Student, StudentGuardian, StudentEnrollment, StudentDocument
 from .serializers import (
     StudentSerializer,
@@ -440,6 +445,441 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             )
 
         return Response(status=status.HTTP_204_NO_CONTENT)
+
+
+    @action(detail=True, methods=['post'], url_path='correct-mistaken')
+    def correct_mistaken(self, request, pk=None):
+        """
+        SUPER_ADMIN-only correction path for an incorrectly created enrollment.
+
+        Computed results may be removed only while every affected result and
+        term summary is still UNDER_REVIEW. The action recalculates stored
+        class/arm statistics and rankings for the remaining cohort without
+        recomputing individual students' marks from raw scores.
+        """
+        if not is_super_admin_account(request.user):
+            raise PermissionDenied(
+                'Only SUPER_ADMIN can correct and delete a mistaken enrollment.'
+            )
+
+        reason = str(request.data.get('reason', '')).strip()
+        if not reason:
+            raise ValidationError({'reason': 'A correction reason is required.'})
+        if len(reason) > 2000:
+            raise ValidationError({'reason': 'The correction reason cannot exceed 2,000 characters.'})
+
+        from apps.examinations.models import (
+            ResultWorkflowAudit,
+            ResultWorkflowStatus,
+            StudentScore,
+            StudentResult,
+            StudentTermSummary,
+            ScoreCorrectionRequest,
+        )
+
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+
+        try:
+            with transaction.atomic():
+                enrollment = StudentEnrollment.objects.select_for_update().get(pk=pk)
+                student = enrollment.student
+                session = enrollment.academic_session
+                class_obj = enrollment.class_obj
+
+                result_rows = list(
+                    StudentResult.objects.select_for_update().filter(
+                        student_enrollment=enrollment
+                    ).order_by('academic_term_id', 'subject_id')
+                )
+                summary_rows = list(
+                    StudentTermSummary.objects.select_for_update().filter(
+                        student_enrollment=enrollment
+                    ).order_by('academic_term_id')
+                )
+                score_correction_count = ScoreCorrectionRequest.objects.filter(
+                    student_score__student_enrollment=enrollment
+                ).count()
+
+                if score_correction_count:
+                    return Response(
+                        {
+                            'success': False,
+                            'code': 'ENROLLMENT_HAS_SCORE_CORRECTION_AUDIT',
+                            'message': (
+                                'This enrollment has score-correction audit requests. '
+                                'Resolve or preserve those requests before correcting the enrollment.'
+                            ),
+                            'protected_records': {
+                                'score_correction_requests': score_correction_count,
+                            },
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                # A correction may remove a computed report only while it is
+                # explicitly in UNDER_REVIEW. Approved, published, locked,
+                # draft or mixed states are never silently discarded.
+                target_result_statuses = {row.status for row in result_rows}
+                target_summary_statuses = {row.status for row in summary_rows}
+                if (
+                    (target_result_statuses and target_result_statuses != {ResultWorkflowStatus.UNDER_REVIEW})
+                    or (target_summary_statuses and target_summary_statuses != {ResultWorkflowStatus.UNDER_REVIEW})
+                ):
+                    return Response(
+                        {
+                            'success': False,
+                            'code': 'ENROLLMENT_RESULTS_NOT_UNDER_REVIEW',
+                            'message': (
+                                'This correction is permitted only while all computed subject results '
+                                'and term summaries attached to this enrollment are UNDER_REVIEW. '
+                                'Approved, published, locked, draft or mixed result states must be '
+                                'handled through the result workflow first.'
+                            ),
+                            'protected_records': {
+                                'subject_results': len(result_rows),
+                                'term_summaries': len(summary_rows),
+                                'subject_result_statuses': sorted(target_result_statuses),
+                                'term_summary_statuses': sorted(target_summary_statuses),
+                            },
+                        },
+                        status=status.HTTP_409_CONFLICT,
+                    )
+
+                affected_term_ids = sorted(
+                    {row.academic_term_id for row in result_rows}
+                    | {row.academic_term_id for row in summary_rows},
+                    key=str,
+                )
+
+                # Determine the original computation scope for each term from
+                # the immutable workflow audit. A null class_arm means the
+                # entire class was computed; a populated class_arm means that
+                # only that arm was computed. Never guess if this audit is
+                # missing or predates the result rows.
+                scopes = []
+                for term_id in affected_term_ids:
+                    term_results = [
+                        row for row in result_rows if row.academic_term_id == term_id
+                    ]
+                    latest_computed_at = max(
+                        (row.computed_at for row in term_results if row.computed_at),
+                        default=None,
+                    )
+
+                    audit_qs = ResultWorkflowAudit.objects.filter(
+                        academic_session_id=enrollment.academic_session_id,
+                        academic_term_id=term_id,
+                        class_obj_id=enrollment.class_obj_id,
+                        previous_status=ResultWorkflowStatus.SCORES_SUBMITTED,
+                        new_status=ResultWorkflowStatus.UNDER_REVIEW,
+                    )
+                    if enrollment.class_arm_id:
+                        audit_qs = audit_qs.filter(
+                            Q(class_arm_id=enrollment.class_arm_id)
+                            | Q(class_arm__isnull=True)
+                        )
+                    else:
+                        audit_qs = audit_qs.filter(class_arm__isnull=True)
+                    if latest_computed_at:
+                        audit_qs = audit_qs.filter(created_at__gte=latest_computed_at)
+
+                    computation_audit = audit_qs.order_by('-created_at').first()
+                    if not computation_audit:
+                        return Response(
+                            {
+                                'success': False,
+                                'code': 'RESULT_COMPUTATION_SCOPE_UNAVAILABLE',
+                                'message': (
+                                    'The system cannot safely identify whether this term was computed '
+                                    'for the whole class or for one arm. No records were changed. '
+                                    'Please ask the administrator to review the result computation audit.'
+                                ),
+                                'academic_term_id': str(term_id),
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
+                    scope_arm_id = computation_audit.class_arm_id
+                    if scope_arm_id and scope_arm_id != enrollment.class_arm_id:
+                        return Response(
+                            {
+                                'success': False,
+                                'code': 'RESULT_COMPUTATION_SCOPE_MISMATCH',
+                                'message': 'The recorded result-computation scope does not match this enrollment. No records were changed.',
+                                'academic_term_id': str(term_id),
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
+                    # Lock the exact cohort whose aggregates will be updated.
+                    cohort_qs = StudentEnrollment.objects.select_for_update().filter(
+                        academic_session_id=enrollment.academic_session_id,
+                        class_obj_id=enrollment.class_obj_id,
+                        status__in=active_statuses,
+                    )
+                    if scope_arm_id:
+                        cohort_qs = cohort_qs.filter(class_arm_id=scope_arm_id)
+                    cohort_ids = list(cohort_qs.values_list('pk', flat=True))
+
+                    # Include the target while checking workflow consistency,
+                    # even if an administrator changed its enrollment status
+                    # after the original computation.
+                    check_ids = list(set(cohort_ids + [enrollment.pk]))
+                    cohort_results = list(
+                        StudentResult.objects.select_for_update().filter(
+                            student_enrollment_id__in=check_ids,
+                            academic_term_id=term_id,
+                        )
+                    )
+                    cohort_summaries = list(
+                        StudentTermSummary.objects.select_for_update().filter(
+                            student_enrollment_id__in=check_ids,
+                            academic_term_id=term_id,
+                        )
+                    )
+                    if any(row.status != ResultWorkflowStatus.UNDER_REVIEW for row in cohort_results) or any(
+                        row.status != ResultWorkflowStatus.UNDER_REVIEW for row in cohort_summaries
+                    ):
+                        return Response(
+                            {
+                                'success': False,
+                                'code': 'RESULT_COHORT_NOT_UNDER_REVIEW',
+                                'message': (
+                                    'Other students in the affected class/arm have results outside '
+                                    'UNDER_REVIEW. The system will not change cohort rankings or '
+                                    'statistics while any result is approved, published, locked or otherwise protected.'
+                                ),
+                                'academic_term_id': str(term_id),
+                                'scope': 'class' if scope_arm_id is None else 'class_arm',
+                            },
+                            status=status.HTTP_409_CONFLICT,
+                        )
+
+                    scopes.append({
+                        'academic_term_id': term_id,
+                        'scope_arm_id': scope_arm_id,
+                        'cohort_enrollment_ids': cohort_ids,
+                        'computation_audit_id': computation_audit.pk,
+                    })
+
+                # Capture an immutable central audit record before deleting
+                # the target row. It remains valid after the enrollment is gone.
+                result_count = len(result_rows)
+                summary_count = len(summary_rows)
+                raw_score_count = StudentScore.objects.filter(
+                    student_enrollment=enrollment
+                ).count()
+
+                log_audit_event(
+                    action=AuditAction.DELETE,
+                    category=AuditCategory.STUDENTS,
+                    description=(
+                        f'SUPER_ADMIN corrected a mistaken enrollment for '
+                        f'{student} in {class_obj.name} ({session.name}). '
+                        f'Removed {result_count} under-review subject result(s), '
+                        f'{summary_count} under-review term summary/ies and '
+                        f'{raw_score_count} raw score record(s).'
+                    ),
+                    actor=request.user,
+                    affected_object=enrollment,
+                    previous_values={
+                        'student_id': str(student.pk),
+                        'admission_number': student.user.login_id,
+                        'academic_session_id': str(session.pk),
+                        'academic_session': session.name,
+                        'class_id': str(class_obj.pk),
+                        'class_name': class_obj.name,
+                        'class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
+                        'class_arm': enrollment.class_arm.name if enrollment.class_arm_id else None,
+                        'academic_track': enrollment.academic_track,
+                        'enrollment_status': enrollment.status,
+                        'enrollment_type': enrollment.enrollment_type,
+                    },
+                    metadata={
+                        'correction_reason': reason,
+                        'correction_type': 'MISTAKEN_ENROLLMENT',
+                        'removed_subject_results': result_count,
+                        'removed_term_summaries': summary_count,
+                        'removed_raw_scores': raw_score_count,
+                        'affected_terms': [
+                            {
+                                'academic_term_id': str(scope['academic_term_id']),
+                                'scope': 'class' if scope['scope_arm_id'] is None else 'class_arm',
+                                'class_arm_id': str(scope['scope_arm_id']) if scope['scope_arm_id'] else None,
+                                'computation_audit_id': str(scope['computation_audit_id']),
+                            }
+                            for scope in scopes
+                        ],
+                        'student_profile_preserved': True,
+                        'other_session_enrollments_preserved': True,
+                    },
+                )
+
+                # Remove only the target enrollment's unapproved computed
+                # rows and raw scores. Subject registrations cascade with the
+                # enrollment; student, guardian, document and other-session
+                # records remain untouched.
+                StudentResult.objects.filter(student_enrollment=enrollment).delete()
+                StudentTermSummary.objects.filter(student_enrollment=enrollment).delete()
+                StudentScore.objects.filter(student_enrollment=enrollment).delete()
+
+                deleted_enrollment_id = enrollment.pk
+                enrollment.delete()
+
+                # Recalculate cohort-only statistics from the remaining stored
+                # UNDER_REVIEW results. This deliberately does NOT recompute
+                # individual marks from scores or alter anyone else's grades.
+                now = timezone.now()
+                recalculated_terms = []
+                for scope in scopes:
+                    term_id = scope['academic_term_id']
+                    cohort_ids = scope['cohort_enrollment_ids']
+                    # The target was included in cohort_ids before deletion.
+                    remaining_ids = [value for value in cohort_ids if value != deleted_enrollment_id]
+
+                    result_qs = StudentResult.objects.filter(
+                        student_enrollment_id__in=remaining_ids,
+                        academic_term_id=term_id,
+                    ).order_by('subject_id', 'student_enrollment_id')
+                    remaining_results = list(result_qs)
+                    by_subject = defaultdict(list)
+                    by_enrollment = defaultdict(list)
+                    for row in remaining_results:
+                        by_subject[row.subject_id].append(row)
+                        by_enrollment[row.student_enrollment_id].append(row)
+
+                    result_update_fields = [
+                        'class_highest', 'class_lowest', 'class_average',
+                        'subject_position', 'updated_at',
+                    ]
+                    for subject_rows in by_subject.values():
+                        complete_rows = [row for row in subject_rows if not row.is_incomplete]
+                        if complete_rows:
+                            scores = [row.total_score for row in complete_rows]
+                            highest = max(scores).quantize(Decimal('0.01'))
+                            lowest = min(scores).quantize(Decimal('0.01'))
+                            average = (
+                                sum(scores, Decimal('0.00')) / Decimal(len(scores))
+                            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+                            ordered = sorted(
+                                complete_rows,
+                                key=lambda row: row.total_score,
+                                reverse=True,
+                            )
+                            current_rank = 0
+                            previous_score = None
+                            for index, row in enumerate(ordered, start=1):
+                                if row.total_score != previous_score:
+                                    current_rank = index
+                                    previous_score = row.total_score
+                                row.subject_position = current_rank
+                        else:
+                            highest = lowest = average = Decimal('0.00')
+
+                        for row in subject_rows:
+                            row.class_highest = highest
+                            row.class_lowest = lowest
+                            row.class_average = average
+                            row.updated_at = now
+                            if row.is_incomplete:
+                                row.subject_position = None
+
+                    if remaining_results:
+                        StudentResult.objects.bulk_update(
+                            remaining_results,
+                            result_update_fields,
+                            batch_size=500,
+                        )
+
+                    remaining_summaries = list(
+                        StudentTermSummary.objects.filter(
+                            student_enrollment_id__in=remaining_ids,
+                            academic_term_id=term_id,
+                        ).order_by('student_enrollment_id')
+                    )
+                    summary_update_fields = [
+                        'total_students_in_class', 'class_position', 'arm_position', 'updated_at',
+                    ]
+                    complete_summaries = []
+                    for summary in remaining_summaries:
+                        summary.total_students_in_class = len(remaining_ids)
+                        summary.class_position = None
+                        summary.arm_position = None
+                        student_results = by_enrollment.get(summary.student_enrollment_id, [])
+                        complete_count = sum(1 for row in student_results if not row.is_incomplete)
+                        if (
+                            summary.subjects_offered > 0
+                            and complete_count == summary.subjects_offered
+                        ):
+                            complete_summaries.append(summary)
+                        summary.updated_at = now
+
+                    rank_field = 'class_position' if scope['scope_arm_id'] is None else 'arm_position'
+                    ordered_summaries = sorted(
+                        complete_summaries,
+                        key=lambda row: row.average_score,
+                        reverse=True,
+                    )
+                    current_rank = 0
+                    previous_average = None
+                    for index, summary in enumerate(ordered_summaries, start=1):
+                        if summary.average_score != previous_average:
+                            current_rank = index
+                            previous_average = summary.average_score
+                        setattr(summary, rank_field, current_rank)
+
+                    if remaining_summaries:
+                        StudentTermSummary.objects.bulk_update(
+                            remaining_summaries,
+                            summary_update_fields,
+                            batch_size=500,
+                        )
+
+                    recalculated_terms.append({
+                        'academic_term_id': str(term_id),
+                        'scope': 'class' if scope['scope_arm_id'] is None else 'class_arm',
+                        'remaining_students': len(remaining_ids),
+                        'subject_result_records_updated': len(remaining_results),
+                        'term_summaries_updated': len(remaining_summaries),
+                    })
+
+        except StudentEnrollment.DoesNotExist:
+            raise NotFound('The enrollment no longer exists.')
+        except ProtectedError:
+            return Response(
+                {
+                    'success': False,
+                    'code': 'ENROLLMENT_HAS_PROTECTED_RECORDS',
+                    'message': (
+                        'Another protected record is attached to this enrollment. '
+                        'The correction was rolled back and no records were removed.'
+                    ),
+                },
+                status=status.HTTP_409_CONFLICT,
+            )
+
+        return Response(
+            {
+                'success': True,
+                'message': (
+                    'The mistaken enrollment was removed. Its under-review results and raw scores '
+                    'were deleted, and the remaining class/arm result statistics and rankings were updated.'
+                ),
+                'deleted_enrollment_id': str(deleted_enrollment_id),
+                'removed_records': {
+                    'subject_results': result_count,
+                    'term_summaries': summary_count,
+                    'raw_scores': raw_score_count,
+                },
+                'recalculated_terms': recalculated_terms,
+                'student_profile_preserved': True,
+            },
+            status=status.HTTP_200_OK,
+        )
 
     @transaction.atomic
     def perform_update(self, serializer):

@@ -13,6 +13,7 @@ class StudentFilter(django_filters.FilterSet):
         choices=StudentEnrollment.AcademicTrack.choices,
         method='filter_by_academic_track',
     )
+    class_arm_id = django_filters.UUIDFilter(method='filter_by_class_arm')
 
     class Meta:
         model = Student
@@ -50,4 +51,12 @@ class StudentFilter(django_filters.FilterSet):
         # rows and ensures the selected track belongs to the selected session.
         return queryset.filter(Exists(
             self._matching_enrollments(academic_track=value)
+        ))
+
+    def filter_by_class_arm(self, queryset, name, value):
+        # Class arms are enrollment-level values. Keep this predicate inside
+        # EXISTS so class, arm and session filters must match the same
+        # enrollment record and cannot mix a student's historical placements.
+        return queryset.filter(Exists(
+            self._matching_enrollments(class_arm_id=value)
         ))
