@@ -3,6 +3,7 @@ from django.db import transaction
 from django.db.models import Q
 from django.utils import timezone
 from apps.accounts.role_utils import has_role
+from apps.accounts.profile_permissions import is_super_admin_account
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
@@ -31,6 +32,433 @@ def is_admin_user(user) -> bool:
     if user.is_superuser:
         return True
     return user.roles.filter(name__in=['SUPER_ADMIN', 'ADMIN']).exists()
+
+
+def _component_scope_query(academic_session, academic_term, class_obj=None):
+    query = {
+        'academic_term_id': academic_term.id,
+        'student_enrollment__academic_session_id': academic_session.id,
+    }
+    if class_obj is not None:
+        query['student_enrollment__class_obj_id'] = class_obj.id
+    return query
+
+
+def _ensure_component_configuration_scope_is_safe(academic_session, academic_term, class_obj=None):
+    """Prevent assessment changes after score entry or after protected results exist."""
+    score_query = _component_scope_query(academic_session, academic_term, class_obj)
+    if StudentScore.objects.filter(**score_query).exists():
+        raise ValidationError(
+            'Assessment components cannot be added, changed or moved after score entry '
+            'has begun for the affected class, session and term.'
+        )
+
+    result_query = _component_scope_query(academic_session, academic_term, class_obj)
+    if StudentTermSummary.objects.filter(
+        **result_query, status__in=LOCKED_RESULT_STATES
+    ).exists() or StudentResult.objects.filter(
+        **result_query, status__in=LOCKED_RESULT_STATES
+    ).exists():
+        raise ValidationError(
+            'Assessment configuration cannot be changed while affected results are '
+            'approved, published or locked.'
+        )
+
+
+def _invalidate_unapproved_results_for_component_scope(
+    academic_session, academic_term, class_obj, user, reason
+):
+    """Invalidate editable computed results after an assessment configuration change."""
+    query = _component_scope_query(academic_session, academic_term, class_obj)
+    stale_states = [ResultWorkflowStatus.SCORES_SUBMITTED, ResultWorkflowStatus.UNDER_REVIEW]
+
+    summary_groups = list(StudentTermSummary.objects.filter(
+        **query, status__in=stale_states
+    ).values_list(
+        'student_enrollment__class_obj_id',
+        'student_enrollment__class_arm_id',
+        'status',
+        'academic_term_id',
+    ).distinct())
+    result_groups = list(StudentResult.objects.filter(
+        **query, status__in=stale_states
+    ).values_list(
+        'student_enrollment__class_obj_id',
+        'student_enrollment__class_arm_id',
+        'status',
+        'academic_term_id',
+    ).distinct())
+
+    result_count = StudentResult.objects.filter(
+        **query, status__in=stale_states
+    ).update(status=ResultWorkflowStatus.DRAFT)
+    summary_count = StudentTermSummary.objects.filter(
+        **query, status__in=stale_states
+    ).update(
+        status=ResultWorkflowStatus.DRAFT,
+        approved_by=None,
+        approved_at=None,
+        published_by=None,
+        published_at=None,
+    )
+
+    for class_id, arm_id, previous_status, term_id in set(summary_groups + result_groups):
+        ResultWorkflowAudit.objects.create(
+            academic_session=academic_session,
+            academic_term_id=term_id,
+            class_obj_id=class_id,
+            class_arm_id=arm_id,
+            previous_status=previous_status,
+            new_status=ResultWorkflowStatus.DRAFT,
+            performed_by=user,
+            reason=reason,
+        )
+
+    if result_count or summary_count:
+        log_audit_event(
+            action=AuditAction.UPDATE,
+            category=AuditCategory.EXAMINATIONS,
+            description=(
+                f'Invalidated {result_count} subject result(s) and {summary_count} '
+                'term summary record(s) after assessment-component configuration changed.'
+            ),
+            actor=user,
+            metadata={
+                'academic_session_id': str(academic_session.id),
+                'academic_term_id': str(academic_term.id),
+                'class_id': str(class_obj.id) if class_obj else None,
+                'invalidated_subject_results': result_count,
+                'invalidated_term_summaries': summary_count,
+                'recompute_required': True,
+            },
+        )
+    return result_count, summary_count
+
+
+@transaction.atomic
+def save_assessment_component_configuration(serializer, user, instance=None):
+    """Save assessment configuration only before affected score entry has begun."""
+    values = serializer.validated_data
+    academic_session = values.get(
+        'academic_session', instance.academic_session if instance else None
+    )
+    academic_term = values.get(
+        'academic_term', instance.academic_term if instance else None
+    )
+    class_obj = values.get(
+        'class_obj', instance.class_obj if instance else None
+    )
+    old_scope = (
+        (instance.academic_session, instance.academic_term, instance.class_obj)
+        if instance else None
+    )
+    new_scope = (academic_session, academic_term, class_obj)
+    if instance is None:
+        changed = True
+    else:
+        changed = any(
+            getattr(instance, field) != value
+            for field, value in (
+                ('academic_session', academic_session),
+                ('academic_term', academic_term),
+                ('class_obj', class_obj),
+                ('category', values.get('category', instance.category)),
+                ('name', values.get('name', instance.name)),
+                ('code', values.get('code', instance.code)),
+                ('maximum_score', values.get('maximum_score', instance.maximum_score)),
+                ('weight_percentage', values.get('weight_percentage', instance.weight_percentage)),
+                ('display_order', values.get('display_order', instance.display_order)),
+                ('is_active', values.get('is_active', instance.is_active)),
+            )
+        )
+
+    if not changed:
+        return instance
+
+    scopes = [new_scope]
+    if old_scope and old_scope != new_scope:
+        scopes.append(old_scope)
+    # Check all affected scopes before writing so the operation is atomic.
+    seen = set()
+    for scope_session, scope_term, scope_class in scopes:
+        key = (scope_session.pk, scope_term.pk, scope_class.pk if scope_class else None)
+        if key in seen:
+            continue
+        seen.add(key)
+        _ensure_component_configuration_scope_is_safe(
+            scope_session, scope_term, scope_class
+        )
+
+    previous_values = (
+        {
+            'name': instance.name,
+            'code': instance.code,
+            'maximum_score': str(instance.maximum_score),
+            'weight_percentage': str(instance.weight_percentage),
+            'is_active': instance.is_active,
+        } if instance else {}
+    )
+    saved = serializer.save()
+    for scope_session, scope_term, scope_class in scopes:
+        _invalidate_unapproved_results_for_component_scope(
+            scope_session,
+            scope_term,
+            scope_class,
+            user,
+            'Assessment-component configuration changed. Results must be recomputed.',
+        )
+
+    log_audit_event(
+        action=AuditAction.UPDATE if instance else AuditAction.CREATE,
+        category=AuditCategory.EXAMINATIONS,
+        description=(
+            f'Updated assessment component {saved.name}.' if instance
+            else f'Created assessment component {saved.name}.'
+        ),
+        actor=user,
+        affected_object=saved,
+        previous_values=previous_values,
+        new_values={
+            'name': saved.name,
+            'code': saved.code,
+            'maximum_score': str(saved.maximum_score),
+            'weight_percentage': str(saved.weight_percentage),
+            'is_active': saved.is_active,
+        },
+        metadata={
+            'academic_session_id': str(saved.academic_session_id),
+            'academic_term_id': str(saved.academic_term_id),
+            'class_id': str(saved.class_obj_id) if saved.class_obj_id else None,
+        },
+    )
+    return saved
+
+
+@transaction.atomic
+def delete_assessment_component_configuration(instance, user):
+    """Delete an assessment component only while no affected score entry exists."""
+    academic_session = instance.academic_session
+    academic_term = instance.academic_term
+    class_obj = instance.class_obj
+    _ensure_component_configuration_scope_is_safe(
+        academic_session, academic_term, class_obj
+    )
+    component_id = instance.pk
+    component_name = instance.name
+    instance.delete()
+    _invalidate_unapproved_results_for_component_scope(
+        academic_session,
+        academic_term,
+        class_obj,
+        user,
+        'An assessment component was deleted. Results must be recomputed.',
+    )
+    log_audit_event(
+        action=AuditAction.DELETE,
+        category=AuditCategory.EXAMINATIONS,
+        description=f'Deleted assessment component {component_name}.',
+        actor=user,
+        metadata={
+            'assessment_component_id': str(component_id),
+            'academic_session_id': str(academic_session.id),
+            'academic_term_id': str(academic_term.id),
+            'class_id': str(class_obj.id) if class_obj else None,
+        },
+    )
+
+
+def _grading_scope_query(academic_session, education_level):
+    query = {}
+    if academic_session is not None:
+        query['student_enrollment__academic_session_id'] = academic_session.id
+    if education_level:
+        query['student_enrollment__class_obj__education_level'] = education_level
+    return query
+
+
+def _ensure_grading_scale_scope_is_safe(academic_session, education_level):
+    query = _grading_scope_query(academic_session, education_level)
+    if StudentTermSummary.objects.filter(
+        **query, status__in=LOCKED_RESULT_STATES
+    ).exists() or StudentResult.objects.filter(
+        **query, status__in=LOCKED_RESULT_STATES
+    ).exists():
+        raise ValidationError(
+            'Grading policy cannot be changed while affected results are approved, published or locked.'
+        )
+
+
+def _invalidate_unapproved_results_for_grading_scope(
+    academic_session, education_level, user, reason
+):
+    query = _grading_scope_query(academic_session, education_level)
+    stale_states = [ResultWorkflowStatus.SCORES_SUBMITTED, ResultWorkflowStatus.UNDER_REVIEW]
+    summary_groups = list(StudentTermSummary.objects.filter(
+        **query, status__in=stale_states
+    ).values_list(
+        'student_enrollment__class_obj_id',
+        'student_enrollment__class_arm_id',
+        'status',
+        'academic_term_id',
+        'student_enrollment__academic_session_id',
+    ).distinct())
+    result_groups = list(StudentResult.objects.filter(
+        **query, status__in=stale_states
+    ).values_list(
+        'student_enrollment__class_obj_id',
+        'student_enrollment__class_arm_id',
+        'status',
+        'academic_term_id',
+        'student_enrollment__academic_session_id',
+    ).distinct())
+
+    result_count = StudentResult.objects.filter(
+        **query, status__in=stale_states
+    ).update(status=ResultWorkflowStatus.DRAFT)
+    summary_count = StudentTermSummary.objects.filter(
+        **query, status__in=stale_states
+    ).update(
+        status=ResultWorkflowStatus.DRAFT,
+        approved_by=None,
+        approved_at=None,
+        published_by=None,
+        published_at=None,
+    )
+    for class_id, arm_id, previous_status, term_id, session_id in set(summary_groups + result_groups):
+        ResultWorkflowAudit.objects.create(
+            academic_session_id=session_id,
+            academic_term_id=term_id,
+            class_obj_id=class_id,
+            class_arm_id=arm_id,
+            previous_status=previous_status,
+            new_status=ResultWorkflowStatus.DRAFT,
+            performed_by=user,
+            reason=reason,
+        )
+    if result_count or summary_count:
+        log_audit_event(
+            action=AuditAction.UPDATE,
+            category=AuditCategory.EXAMINATIONS,
+            description=(
+                f'Invalidated {result_count} subject result(s) and {summary_count} '
+                'term summary record(s) after grading-scale configuration changed.'
+            ),
+            actor=user,
+            metadata={
+                'academic_session_id': str(academic_session.id) if academic_session else None,
+                'education_level': education_level,
+                'invalidated_subject_results': result_count,
+                'invalidated_term_summaries': summary_count,
+                'recompute_required': True,
+            },
+        )
+    return result_count, summary_count
+
+
+@transaction.atomic
+def save_grading_scale_configuration(serializer, user, instance=None):
+    """Save grading policy and invalidate editable computed results in affected scopes."""
+    values = serializer.validated_data
+    new_session = values.get(
+        'academic_session', instance.academic_session if instance else None
+    )
+    new_level = values.get(
+        'education_level', instance.education_level if instance else None
+    )
+    old_scope = (instance.academic_session, instance.education_level) if instance else None
+    new_scope = (new_session, new_level)
+    if instance is None:
+        changed = True
+    else:
+        changed = old_scope != new_scope or any(
+            getattr(instance, field) != values.get(field, getattr(instance, field))
+            for field in ('grade_letter', 'min_score', 'max_score', 'grade_point', 'remark', 'is_active')
+        )
+    if not changed:
+        return instance
+
+    scopes = [new_scope]
+    if old_scope and old_scope != new_scope:
+        scopes.append(old_scope)
+    seen = set()
+    for scope_session, scope_level in scopes:
+        key = (scope_session.pk if scope_session else None, scope_level)
+        if key in seen:
+            continue
+        seen.add(key)
+        _ensure_grading_scale_scope_is_safe(scope_session, scope_level)
+
+    previous_values = (
+        {
+            'grade_letter': instance.grade_letter,
+            'min_score': str(instance.min_score),
+            'max_score': str(instance.max_score),
+            'grade_point': str(instance.grade_point),
+            'remark': instance.remark,
+            'is_active': instance.is_active,
+        } if instance else {}
+    )
+    saved = serializer.save()
+    for scope_session, scope_level in scopes:
+        _invalidate_unapproved_results_for_grading_scope(
+            scope_session,
+            scope_level,
+            user,
+            'Grading-scale configuration changed. Results must be recomputed.',
+        )
+    log_audit_event(
+        action=AuditAction.UPDATE if instance else AuditAction.CREATE,
+        category=AuditCategory.EXAMINATIONS,
+        description=(
+            f'Updated grading scale {saved.grade_letter} ({saved.min_score}-{saved.max_score}).'
+            if instance else
+            f'Created grading scale {saved.grade_letter} ({saved.min_score}-{saved.max_score}).'
+        ),
+        actor=user,
+        affected_object=saved,
+        previous_values=previous_values,
+        new_values={
+            'grade_letter': saved.grade_letter,
+            'min_score': str(saved.min_score),
+            'max_score': str(saved.max_score),
+            'grade_point': str(saved.grade_point),
+            'remark': saved.remark,
+            'is_active': saved.is_active,
+        },
+        metadata={
+            'academic_session_id': str(saved.academic_session_id) if saved.academic_session_id else None,
+            'education_level': saved.education_level,
+        },
+    )
+    return saved
+
+
+@transaction.atomic
+def delete_grading_scale_configuration(instance, user):
+    """Delete a grading scale only when affected results are not approved or published."""
+    academic_session = instance.academic_session
+    education_level = instance.education_level
+    _ensure_grading_scale_scope_is_safe(academic_session, education_level)
+    scale_id = instance.pk
+    grade_letter = instance.grade_letter
+    instance.delete()
+    _invalidate_unapproved_results_for_grading_scope(
+        academic_session,
+        education_level,
+        user,
+        'A grading-scale entry was deleted. Results must be recomputed.',
+    )
+    log_audit_event(
+        action=AuditAction.DELETE,
+        category=AuditCategory.EXAMINATIONS,
+        description=f'Deleted grading scale {grade_letter}.',
+        actor=user,
+        metadata={
+            'grading_scale_id': str(scale_id),
+            'academic_session_id': str(academic_session.id) if academic_session else None,
+            'education_level': education_level,
+        },
+    )
 
 
 def verify_teacher_subject_authority(user, academic_session, class_obj, subject, class_arm=None):
@@ -1276,8 +1704,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     if unconfirmed_enrollments:
         sample_names = ', '.join(str(enrollment.student) for enrollment in unconfirmed_enrollments[:5])
         raise ValidationError(
-            f'Cannot compute class results until every active student has submitted and received '
-            f'administrator confirmation of subject registration. {len(unconfirmed_enrollments)} '
+            f'Cannot compute class results because {len(unconfirmed_enrollments)} active student(s) '
+            f'have not had their subject registration confirmed by an administrator. '
             f'enrollment(s) are still pending: {sample_names}.'
         )
 
@@ -1462,6 +1890,23 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
                 )
                 if not is_incomplete else None
             )
+            if not is_incomplete and grade_scale is None:
+                raise ValidationError({
+                    'grading_scale': (
+                        f'No active grading-scale range covers {final_total:.2f}% for '
+                        f'{enrollment.student} in {subject.name}.'
+                    )
+                })
+            if not is_incomplete and (
+                not (grade_scale.grade_letter or '').strip()
+                or not (grade_scale.remark or '').strip()
+            ):
+                raise ValidationError({
+                    'grading_scale': (
+                        f'The grading-scale entry for {final_total:.2f}% must include '
+                        'both a grade letter and a grading remark.'
+                    )
+                })
 
             key = (enrollment.id, subject.id)
             result = existing_results_by_key.get(key)
@@ -1616,6 +2061,23 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         _assign_standard_rankings(
             complete_summaries, 'average_score', 'class_position', persist=False
         )
+        # A whole-class computation produces both the class-wide position and
+        # each student's position within their own arm. Group using the already
+        # loaded enrollment map to avoid one database query per summary.
+        summaries_by_arm = {}
+        for summary in complete_summaries:
+            arm_id = enrollment_by_id[summary.student_enrollment_id].class_arm_id
+            summaries_by_arm.setdefault(arm_id, []).append(summary)
+        for arm_summaries in summaries_by_arm.values():
+            _assign_standard_rankings(
+                arm_summaries, 'average_score', 'arm_position', persist=False
+            )
+
+    # The denominator shown on the report card reflects students with a
+    # complete, rankable result in the selected computation scope.
+    rankable_student_count = len(complete_summaries)
+    for summary in summaries:
+        summary.total_students_in_class = rankable_student_count
 
     # Persist in batches. StudentResult and StudentTermSummary do not implement
     # custom save hooks; all computed fields are assigned explicitly above.
@@ -1682,6 +2144,146 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
 
 
 @transaction.atomic
+def reset_class_term_result_computation(*, academic_term_id, class_id, user, reason):
+    """Reset unpublished computed results for an entire class/term; preserve source data."""
+    if not user or not getattr(user, 'is_authenticated', False) or not is_super_admin_account(user):
+        raise PermissionDenied('Only a SUPER_ADMIN can reset result computation.')
+    if not reason or len(str(reason).strip()) < 10:
+        raise ValidationError({'reason': 'Provide a detailed reset reason of at least 10 characters.'})
+
+    academic_term = AcademicTerm.objects.select_related('session').filter(pk=academic_term_id).first()
+    if academic_term is None:
+        raise NotFound('The selected academic term does not exist.')
+    class_obj = Class.objects.filter(pk=class_id).first()
+    if class_obj is None:
+        raise NotFound('The selected class does not exist.')
+
+    summaries = list(StudentTermSummary.objects.select_for_update().filter(
+        academic_term=academic_term,
+        student_enrollment__academic_session=academic_term.session,
+        student_enrollment__class_obj=class_obj,
+    ).select_related('student_enrollment__student'))
+    results = list(StudentResult.objects.select_for_update().filter(
+        academic_term=academic_term,
+        student_enrollment__academic_session=academic_term.session,
+        student_enrollment__class_obj=class_obj,
+    ))
+
+    protected_states = {ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED}
+    published_summary = any(
+        summary.status in protected_states or summary.published_at is not None or summary.published_by_id is not None
+        for summary in summaries
+    )
+    published_result = any(result.status in protected_states for result in results)
+    was_previously_published = ResultWorkflowAudit.objects.filter(
+        academic_session=academic_term.session,
+        academic_term=academic_term,
+        class_obj=class_obj,
+        new_status__in=[ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED],
+    ).exists()
+    if published_summary or published_result or was_previously_published:
+        raise ValidationError(
+            'Computation cannot be reset because at least one result in this class/term '
+            'has already been published or locked. Results that have ever been published '
+            'must use the controlled reopening and correction workflow.'
+        )
+
+    if not summaries and not results:
+        raise ValidationError('There are no computed result records to reset for this class and term.')
+
+    previous_states = {
+        row.status for row in summaries
+    } | {
+        row.status for row in results
+    }
+    if not previous_states:
+        previous_states = {ResultWorkflowStatus.DRAFT}
+
+    deleted_subject_results = StudentResult.objects.filter(
+        academic_term=academic_term,
+        student_enrollment__academic_session=academic_term.session,
+        student_enrollment__class_obj=class_obj,
+    ).delete()[0]
+
+    # Preserve non-computed report-card information (remarks, attendance,
+    # affective/psychomotor ratings and examination link) for the next run.
+    reset_summary_count = StudentTermSummary.objects.filter(
+        academic_term=academic_term,
+        student_enrollment__academic_session=academic_term.session,
+        student_enrollment__class_obj=class_obj,
+    ).update(
+        subjects_offered=0,
+        subjects_passed=0,
+        total_score=Decimal('0.00'),
+        average_score=Decimal('0.00'),
+        gpa=Decimal('0.00'),
+        class_position=None,
+        arm_position=None,
+        total_students_in_class=0,
+        status=ResultWorkflowStatus.DRAFT,
+        approved_by=None,
+        approved_at=None,
+        published_by=None,
+        published_at=None,
+        updated_at=timezone.now(),
+    )
+
+    clean_reason = str(reason).strip()
+    for previous_state in previous_states:
+        ResultWorkflowAudit.objects.create(
+            academic_session=academic_term.session,
+            academic_term=academic_term,
+            class_obj=class_obj,
+            class_arm=None,
+            previous_status=previous_state,
+            new_status=ResultWorkflowStatus.DRAFT,
+            performed_by=user,
+            reason=f'COMPUTATION RESET: {clean_reason}',
+        )
+
+    log_audit_event(
+        action=AuditAction.DELETE,
+        category=AuditCategory.EXAMINATIONS,
+        description=(
+            f'SUPER_ADMIN reset unpublished result computation for {class_obj.name} '
+            f'({academic_term.session.name}, {academic_term.get_name_display()}). '
+            f'{deleted_subject_results} computed subject result(s) were deleted and '
+            f'{reset_summary_count} term summary record(s) were returned to DRAFT.'
+        ),
+        actor=user,
+        affected_object=class_obj,
+        previous_values={
+            'workflow_statuses': sorted(previous_states),
+            'subject_result_count': deleted_subject_results,
+            'term_summary_count': reset_summary_count,
+        },
+        new_values={
+            'subject_results': 'deleted',
+            'term_summaries': 'DRAFT',
+            'source_scores': 'preserved',
+            'subject_registrations': 'preserved',
+            'report_card_supplementary_data': 'preserved',
+        },
+        metadata={
+            'academic_session_id': str(academic_term.session_id),
+            'academic_term_id': str(academic_term.id),
+            'class_id': str(class_obj.id),
+            'scope': 'ALL_CLASS_ARMS',
+            'deleted_subject_results': deleted_subject_results,
+            'reset_term_summaries': reset_summary_count,
+            'source_scores_preserved': True,
+            'reason': clean_reason,
+        },
+    )
+    return {
+        'deleted_subject_results': deleted_subject_results,
+        'reset_term_summaries': reset_summary_count,
+        'preserved_source_scores': True,
+        'preserved_subject_registrations': True,
+    }
+
+
+@transaction.atomic
 def transition_class_result_workflow(
     academic_term_id, class_id, target_status, user, class_arm_id=None, reason=""
 ):
@@ -1689,7 +2291,8 @@ def transition_class_result_workflow(
     Enforce class/arm-wide result workflow transitions.
 
     Approval/publication is blocked until every active enrollment has a
-    computed result for every active class subject and all results are complete.
+    computed result for each confirmed, track-eligible registered subject and all
+    results and term summaries reconcile with their source assessment records.
     Mixed workflow states cannot be transitioned as one batch.
     """
     if not is_admin_user(user):
@@ -1741,50 +2344,23 @@ def transition_class_result_workflow(
         results_qs = results_qs.filter(student_enrollment__class_arm=class_arm)
         scores_qs = scores_qs.filter(student_enrollment__class_arm=class_arm)
 
-    if target_status in [
-        ResultWorkflowStatus.APPROVED,
-        ResultWorkflowStatus.PUBLISHED,
-        ResultWorkflowStatus.LOCKED,
-    ]:
-        pending_corrections = ScoreCorrectionRequest.objects.filter(
-            student_score__academic_term=academic_term,
-            student_score__student_enrollment__academic_session=academic_session,
-            student_score__student_enrollment__class_obj=class_obj,
-            status=ScoreCorrectionRequest.Status.PENDING,
-        )
-        # Result rankings and correction invalidation are class-wide. Resolve
-        # pending requests in every arm before approving any arm of this class.
-        if pending_corrections.exists():
-            raise ValidationError(
-                'Resolve all pending score correction requests across every arm of this class before approving, publishing or locking results.'
-            )
-
-    active_subject_ids = list(class_obj.class_subjects.filter(
-        academic_session=academic_session,
-        is_active=True, subject__is_active=True
-    ).values_list('subject_id', flat=True))
-    if not active_subject_ids:
-        raise ValidationError("No active subjects are configured for the selected class.")
-    results_qs = results_qs.filter(subject_id__in=active_subject_ids)
-    scores_qs = scores_qs.filter(subject_id__in=active_subject_ids)
-
     if not summaries_qs.exists():
         raise ValidationError(
-            "No computed term summaries were found for this class and term. Run result computation first."
+            'No computed term summaries were found for this class and term. Run result computation first.'
         )
 
     statuses = set(summaries_qs.values_list('status', flat=True))
     if len(statuses) != 1:
         raise ValidationError(
-            "The selected class/arm contains mixed result workflow statuses. "
-            "Reconcile the individual records before applying a class-wide transition."
+            'The selected class/arm contains mixed result workflow statuses. '
+            'Reconcile the individual records before applying a class-wide transition.'
         )
     current_status = next(iter(statuses))
     result_statuses = set(results_qs.values_list('status', flat=True))
     if result_statuses and result_statuses != {current_status}:
         raise ValidationError(
-            "Subject result records and student term summaries have inconsistent workflow statuses. "
-            "Recompute or reconcile the affected records before continuing."
+            'Subject result records and student term summaries have inconsistent workflow statuses. '
+            'Recompute or reconcile the affected records before continuing.'
         )
 
     valid_transitions = {
@@ -1808,62 +2384,330 @@ def transition_class_result_workflow(
         ResultWorkflowStatus.APPROVED,
         ResultWorkflowStatus.PUBLISHED,
         ResultWorkflowStatus.LOCKED,
+    ] and not (reason and reason.strip()):
+        raise ValidationError({
+            'reason': 'A detailed audit reason is required when reopening approved or published results.'
+        })
+
+    if target_status in [
+        ResultWorkflowStatus.APPROVED,
+        ResultWorkflowStatus.PUBLISHED,
+        ResultWorkflowStatus.LOCKED,
     ]:
-        if not reason or not reason.strip():
-            raise ValidationError({
-                "reason": "A detailed audit reason is required when reopening approved or published results."
-            })
+        pending_corrections = ScoreCorrectionRequest.objects.filter(
+            student_score__academic_term=academic_term,
+            student_score__student_enrollment__academic_session=academic_session,
+            student_score__student_enrollment__class_obj=class_obj,
+            status=ScoreCorrectionRequest.Status.PENDING,
+        )
+        # Result rankings and correction invalidation are class-wide. Resolve
+        # pending requests in every arm before approving any arm of this class.
+        if pending_corrections.exists():
+            raise ValidationError(
+                'Resolve all pending score correction requests across every arm of this class before approving, publishing or locking results.'
+            )
+
+    active_enrollments = list(enrollments_qs.select_related('student', 'class_arm'))
+    if not active_enrollments:
+        raise ValidationError('No active student enrollments exist in the selected class/arm.')
 
     if target_status in [
         ResultWorkflowStatus.APPROVED,
         ResultWorkflowStatus.PUBLISHED,
     ]:
-        enrollments = list(enrollments_qs)
-        subject_ids = active_subject_ids
+        unconfirmed = [
+            enrollment for enrollment in active_enrollments
+            if not enrollment.subjects_submitted or not enrollment.subjects_confirmed
+        ]
+        if unconfirmed:
+            sample = ', '.join(str(item.student) for item in unconfirmed[:5])
+            raise ValidationError(
+                f'Cannot approve or publish results: {len(unconfirmed)} active student(s) '
+                f'have not had their subject registration confirmed. {sample}.'
+            )
 
-        expected_summaries = len(enrollments)
+        enrollment_ids = [item.id for item in active_enrollments]
+        enrollment_by_id = {item.id: item for item in active_enrollments}
+        registered_rows = list(StudentEnrollmentSubject.objects.filter(
+            student_enrollment_id__in=enrollment_ids,
+            class_subject__academic_session=academic_session,
+            class_subject__class_obj=class_obj,
+            class_subject__is_active=True,
+            class_subject__subject__is_active=True,
+        ).select_related('class_subject__subject'))
+
+        expected_pairs = set()
+        subjects_by_enrollment = {item.id: set() for item in active_enrollments}
+        for registration in registered_rows:
+            enrollment = enrollment_by_id[registration.student_enrollment_id]
+            class_subject = registration.class_subject
+            if not class_subject.is_available_for_track(enrollment.academic_track):
+                continue
+            pair = (enrollment.id, class_subject.subject_id)
+            expected_pairs.add(pair)
+            subjects_by_enrollment[enrollment.id].add(class_subject.subject_id)
+
+        empty_registrations = [
+            item for item in active_enrollments if not subjects_by_enrollment[item.id]
+        ]
+        if empty_registrations:
+            sample = ', '.join(str(item.student) for item in empty_registrations[:5])
+            raise ValidationError(
+                f'Cannot approve or publish results: {len(empty_registrations)} active student(s) '
+                f'have no eligible confirmed subject registrations. {sample}.'
+            )
+
+        if not summaries_qs.exists():
+            raise ValidationError(
+                'No computed term summaries were found for this class and term. Run result computation first.'
+            )
+
+        expected_summaries = len(active_enrollments)
         actual_summaries = summaries_qs.count()
         if actual_summaries != expected_summaries:
             raise ValidationError({
-                "results": (
-                    f"Cannot approve or publish: {actual_summaries} of "
-                    f"{expected_summaries} expected student summaries exist."
+                'results': (
+                    f'Cannot approve or publish: {actual_summaries} of '
+                    f'{expected_summaries} expected student summaries exist.'
                 )
             })
 
-        expected_results = expected_summaries * len(subject_ids)
-        actual_results = results_qs.filter(subject_id__in=subject_ids).count()
-        if actual_results != expected_results:
+        result_rows = list(results_qs.select_related('subject'))
+        actual_pairs = {
+            (row.student_enrollment_id, row.subject_id) for row in result_rows
+        }
+        missing_pairs = expected_pairs - actual_pairs
+        unexpected_pairs = actual_pairs - expected_pairs
+        if missing_pairs or unexpected_pairs:
             raise ValidationError({
-                "results": (
-                    f"Cannot approve or publish: {actual_results} of "
-                    f"{expected_results} expected subject results exist. "
-                    "Recompute the class results after completing all score sheets."
-                )
+                'results': (
+                    'Computed subject results do not match confirmed student subject registrations: '
+                    f'{len(missing_pairs)} expected student-subject result(s) are missing and '
+                    f'{len(unexpected_pairs)} unexpected student-subject result(s) exist. '
+                    'Recompute results after reconciling the confirmed subject combinations.'
+                ),
+                'missing_count': len(missing_pairs),
+                'unexpected_count': len(unexpected_pairs),
             })
 
-        incomplete_count = results_qs.filter(
-            subject_id__in=subject_ids, is_incomplete=True
-        ).count()
+        result_by_pair = {
+            (row.student_enrollment_id, row.subject_id): row for row in result_rows
+        }
+        incomplete_count = sum(1 for row in result_rows if row.is_incomplete)
         if incomplete_count:
             raise ValidationError({
-                "results": (
-                    f"Cannot approve or publish while {incomplete_count} subject result(s) "
-                    "are incomplete. Complete and submit the missing assessment entries, "
-                    "then recompute results."
+                'results': (
+                    f'Cannot approve or publish while {incomplete_count} subject result(s) '
+                    'are incomplete. Complete and submit the missing assessment entries, '
+                    'then recompute results.'
                 ),
-                "incomplete_count": incomplete_count,
+                'incomplete_count': incomplete_count,
             })
 
-        draft_count = scores_qs.filter(
-            status=StudentScore.ScoreSubmissionStatus.DRAFT
-        ).count()
-        if draft_count:
+        components = list(get_applicable_components(
+            academic_session, academic_term, class_obj
+        ))
+        if not components:
+            raise ValidationError('No active assessment components are configured for this class and term.')
+        component_ids = [component.id for component in components]
+        score_rows = list(scores_qs.select_related('assessment_component'))
+        scores_by_pair = {}
+        for score_row in score_rows:
+            scores_by_pair.setdefault(
+                (score_row.student_enrollment_id, score_row.subject_id), {}
+            )[score_row.assessment_component_id] = score_row
+
+        unexpected_score_pairs = {
+            (row.student_enrollment_id, row.subject_id) for row in score_rows
+        } - expected_pairs
+        unexpected_component_scores = [
+            row for row in score_rows if row.assessment_component_id not in component_ids
+        ]
+        if unexpected_component_scores:
             raise ValidationError({
-                "scores": (
-                    f"Cannot approve or publish while {draft_count} draft score record(s) remain."
+                'scores': (
+                    f'{len(unexpected_component_scores)} score record(s) reference inactive or '
+                    'non-applicable assessment components. Reconcile these records before approval.'
                 )
             })
+        if unexpected_score_pairs:
+            raise ValidationError({
+                'scores': (
+                    f'{len(unexpected_score_pairs)} score record student-subject combination(s) '
+                    'do not match the confirmed subject registrations. Reconcile these records before approval.'
+                )
+            })
+
+        draft_count = sum(
+            1 for score_row in score_rows
+            if score_row.status == StudentScore.ScoreSubmissionStatus.DRAFT
+        )
+        if draft_count:
+            raise ValidationError({
+                'scores': f'Cannot approve or publish while {draft_count} draft score record(s) remain.'
+            })
+
+        grading_scales = _load_grading_scales_for_scope(
+            academic_session, class_obj.education_level
+        )
+        pass_mark = get_pass_mark_for_scope(academic_session, class_obj.education_level)
+        summaries_by_enrollment = {
+            summary.student_enrollment_id: summary for summary in summaries_qs
+        }
+
+        for enrollment in active_enrollments:
+            student_pairs = [
+                pair for pair in expected_pairs if pair[0] == enrollment.id
+            ]
+            student_results = [result_by_pair[pair] for pair in student_pairs]
+            expected_subject_count = len(student_pairs)
+            summary = summaries_by_enrollment.get(enrollment.id)
+            if summary is None:
+                raise ValidationError({
+                    'results': f'Missing term summary for {enrollment.student}.'
+                })
+            if summary.subjects_offered != expected_subject_count:
+                raise ValidationError({
+                    'results': (
+                        f'Term summary subject count does not reconcile for {enrollment.student}: '
+                        f'expected {expected_subject_count}, found {summary.subjects_offered}.'
+                    )
+                })
+
+            for result in student_results:
+                if not (result.grade or '').strip() or not (result.remark or '').strip():
+                    raise ValidationError({
+                        'grading_scale': (
+                            f'{enrollment.student} has a complete {result.subject.name} result '
+                            'without a grade letter or grading remark.'
+                        )
+                    })
+                grade_scale = _resolve_grade_from_scales(
+                    result.total_score, grading_scales, academic_session,
+                    class_obj.education_level,
+                )
+                if grade_scale is None:
+                    raise ValidationError({
+                        'grading_scale': (
+                            f'No active grading-scale range covers {result.total_score:.2f}% '
+                            f'for {enrollment.student} in {result.subject.name}.'
+                        )
+                    })
+                if (
+                    result.grade != grade_scale.grade_letter
+                    or result.grade_point != grade_scale.grade_point
+                    or result.remark != grade_scale.remark
+                ):
+                    raise ValidationError({
+                        'grading_scale': (
+                            f'Grade details do not reconcile with the active grading policy for '
+                            f'{enrollment.student} in {result.subject.name}. Recompute results.'
+                        )
+                    })
+
+                pair_scores = scores_by_pair.get(
+                    (enrollment.id, result.subject_id), {}
+                )
+                ca_total = Decimal('0.00')
+                exam_total = Decimal('0.00')
+                exempted_weight = Decimal('0.00')
+                snapshot_weight_total = Decimal('0.00')
+                missing_component = None
+                for component in components:
+                    score_record = pair_scores.get(component.id)
+                    if score_record is None or score_record.status != StudentScore.ScoreSubmissionStatus.SUBMITTED:
+                        missing_component = component.name
+                        break
+                    snapshot_weight_total += score_record.weight_snapshot
+                    if score_record.is_absent and score_record.is_exempted:
+                        raise ValidationError({
+                            'scores': (
+                                f'{enrollment.student} is marked both absent and exempted for '
+                                f'{result.subject.name} / {component.name}.'
+                            )
+                        })
+                    if score_record.is_absent:
+                        continue
+                    if score_record.is_exempted:
+                        exempted_weight += score_record.weight_snapshot
+                        continue
+                    if score_record.score is None:
+                        missing_component = component.name
+                        break
+                    if component.category == AssessmentCategory.EXAMINATION:
+                        exam_total += score_record.weighted_score
+                    else:
+                        ca_total += score_record.weighted_score
+
+                if missing_component:
+                    raise ValidationError({
+                        'scores': (
+                            f'{enrollment.student} has no submitted score record for '
+                            f'{result.subject.name} / {missing_component}.'
+                        )
+                    })
+                if snapshot_weight_total != Decimal('100.00'):
+                    raise ValidationError({
+                        'scores': (
+                            f'Assessment weight snapshots for {enrollment.student} in '
+                            f'{result.subject.name} total {snapshot_weight_total}%, not 100%. '
+                            'Reconcile the assessment configuration and score snapshots.'
+                        )
+                    })
+
+                raw_total = ca_total + exam_total
+                remaining_weight = Decimal('100.00') - exempted_weight
+                if remaining_weight <= Decimal('0.00'):
+                    raise ValidationError({
+                        'scores': f'{enrollment.student} has no non-exempted assessment weight for {result.subject.name}.'
+                    })
+                expected_total = (
+                    (raw_total / remaining_weight) * Decimal('100.00')
+                    if exempted_weight > Decimal('0.00') else raw_total
+                ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                expected_ca = ca_total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                expected_exam = exam_total.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                if (
+                    result.ca_total != expected_ca
+                    or result.exam_score != expected_exam
+                    or result.total_score != expected_total
+                ):
+                    raise ValidationError({
+                        'results': (
+                            f'Computed result totals do not reconcile with submitted assessment scores for '
+                            f'{enrollment.student} in {result.subject.name}. Expected CA {expected_ca}, '
+                            f'examination {expected_exam}, total {expected_total}; found CA '
+                            f'{result.ca_total}, examination {result.exam_score}, total {result.total_score}. '
+                            'Recompute results.'
+                        )
+                    })
+
+            expected_total_score = sum(
+                (result.total_score for result in student_results), Decimal('0.00')
+            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            expected_average = (
+                expected_total_score / Decimal(expected_subject_count)
+            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            expected_gpa = (
+                sum((result.grade_point for result in student_results), Decimal('0.00'))
+                / Decimal(expected_subject_count)
+            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+            expected_passed = sum(
+                1 for result in student_results if result.total_score >= pass_mark
+            )
+            if (
+                summary.total_score != expected_total_score
+                or summary.average_score != expected_average
+                or summary.gpa != expected_gpa
+                or summary.subjects_passed != expected_passed
+                or summary.total_students_in_class != len(active_enrollments)
+            ):
+                raise ValidationError({
+                    'results': (
+                        f'Term summary totals do not reconcile with registered subject results for '
+                        f'{enrollment.student}. Recompute the class results.'
+                    )
+                })
 
     now = timezone.now()
     update_kwargs = {"status": target_status}

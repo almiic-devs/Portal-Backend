@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 420" role="img" aria-label="Chairman approved examination committee stamp">
+  <g transform="rotate(2 300 210)" fill="none" stroke="#08785f" stroke-linejoin="round">
+    <rect x="28" y="28" width="544" height="364" rx="42" stroke-width="15"/>
+    <rect x="49" y="49" width="502" height="322" rx="29" stroke-width="8"/>
+    <path d="M105 176 H495" stroke-width="8"/>
+    <path d="M105 286 H495" stroke-width="8"/>
+  </g>
+  <g transform="rotate(2 300 210)" fill="#08785f" text-anchor="middle">
+    <text x="300" y="145" font-family="Arial, Helvetica, sans-serif" font-size="30" font-weight="800" letter-spacing="4">CHAIRMAN</text>
+    <text x="300" y="258" font-family="Georgia, 'Times New Roman', serif" font-size="58" font-weight="700" letter-spacing="1">APPROVED</text>
+    <text x="300" y="340" font-family="Arial, Helvetica, sans-serif" font-size="25" font-weight="800" letter-spacing="1.2">EXAMINATION COMMITTEE</text>
+  </g>
+</svg>

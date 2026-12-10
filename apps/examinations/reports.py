@@ -51,6 +51,36 @@ def _principal_stamp_png_bytes():
         return None
 
 
+@lru_cache(maxsize=1)
+def _chairman_approval_stamp_assets():
+    """Return the bundled chairman approval stamp assets for previews and PDFs."""
+    assets_dir = (
+        Path(__file__).resolve().parents[1]
+        / "academics"
+        / "static"
+        / "academics"
+    )
+    svg_path = assets_dir / "almiic-chairman-approved-stamp.svg"
+    png_path = assets_dir / "almiic-chairman-approved-stamp.png"
+    svg_bytes = None
+    try:
+        svg_bytes = svg_path.read_bytes()
+    except OSError:
+        logger.warning("The bundled chairman approval stamp SVG could not be read.", exc_info=True)
+    return svg_path, png_path, svg_bytes
+
+
+@lru_cache(maxsize=1)
+def _chairman_approval_stamp_png_bytes():
+    """Cache the PDF-ready chairman approval stamp raster for single and bulk exports."""
+    _svg_path, png_path, _svg_bytes = _chairman_approval_stamp_assets()
+    try:
+        return png_path.read_bytes()
+    except OSError:
+        logger.warning("The bundled chairman approval stamp PNG could not be read.", exc_info=True)
+        return None
+
+
 def _field_url(field):
     try:
         return field.url if field and field.name else None
@@ -420,6 +450,12 @@ def build_report_card_payload(
         if stamp_svg_bytes else None
     )
 
+    _chairman_stamp_svg_path, _chairman_stamp_png_path, chairman_stamp_svg_bytes = _chairman_approval_stamp_assets()
+    chairman_stamp_data_url = (
+        "data:image/svg+xml;base64," + base64.b64encode(chairman_stamp_svg_bytes).decode("ascii")
+        if chairman_stamp_svg_bytes else None
+    )
+
     return {
         "school_info": {
             "school_name": settings_obj.school_name,
@@ -433,6 +469,7 @@ def build_report_card_payload(
             "chairman_name": settings_obj.examination_committee_chairman_name or "",
             "chairman_signature_url": _field_url(settings_obj.examination_committee_chairman_signature),
             "principal_stamp_url": stamp_data_url,
+            "chairman_approval_stamp_url": chairman_stamp_data_url,
         },
         "student_info": {
             "student_id": str(student.id),
@@ -501,6 +538,7 @@ def build_report_card_payload(
             "principal_signature": _field_source(settings_obj.principal_signature),
             "chairman_signature": _field_source(settings_obj.examination_committee_chairman_signature),
             "principal_stamp": _principal_stamp_png_bytes(),
+            "chairman_approval_stamp": _chairman_approval_stamp_png_bytes(),
         },
     }
 
@@ -605,10 +643,10 @@ def _report_paragraph(value, style, fallback="—"):
 def generate_report_card_pdf_response(
     report_data: dict, *, target_canvas=None, color_mode: str = "colour"
 ) -> HttpResponse | None:
-    """Generate a single-page A4 portrait report card.
+    """Render the Al-MIIC one-page A4 academic report template.
 
-    When `target_canvas` is supplied, draw this report card as one page on a
-    shared ReportLab canvas. This is used by the class-wide PDF export.
+    The report payload, calculation rules, media sources and export contract are
+    unchanged. This function controls presentation only.
     """
     import re
 
@@ -618,9 +656,7 @@ def generate_report_card_pdf_response(
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
         from reportlab.lib.units import mm
         from reportlab.lib.utils import ImageReader
-        from reportlab.platypus import (
-            Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
-        )
+        from reportlab.platypus import Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
     except ImportError as exc:
         raise RuntimeError(
             "ReportLab is required for report-card PDF generation. Install backend requirements."
@@ -633,703 +669,500 @@ def generate_report_card_pdf_response(
     attendance = report_data.get("attendance", {})
     remarks = report_data["remarks_and_approval"]
     media_files = report_data.get("_media_files", {})
-    subjects = report_data.get("subjects", [])
+    subjects = report_data.get("subjects", []) or []
+    affective_items = report_data.get("affective_assessment", []) or []
+    psychomotor_items = report_data.get("psychomotor_assessment", []) or []
 
     is_black_white = str(color_mode or "colour").strip().lower().replace("-", "_") in {
         "black_white", "bw", "monochrome", "grayscale", "greyscale",
     }
 
-    # Keep the established cream, royal-purple and antique-gold design by
-    # default. The monochrome variant reuses the same geometry and typography,
-    # changing only the palette (including embedded photographs/signatures).
+    navy = colors.HexColor("#102B50")
+    green = colors.HexColor("#08785F")
+    gold = colors.HexColor("#C7A34A")
+    ink = colors.HexColor("#17263A")
+    muted = colors.HexColor("#657286")
+    line = colors.HexColor("#D7DEE7")
+    pale = colors.HexColor("#F3F6F9")
+    pale_green = colors.HexColor("#EDF5F2")
+    white = colors.white
     if is_black_white:
-        paper = colors.white
-        paper_light = colors.white
-        purple = colors.HexColor("#111111")
-        deep_purple = colors.HexColor("#292929")
-        gold = colors.HexColor("#111111")
-        ink = colors.HexColor("#111111")
-        muted = colors.HexColor("#3F3F3F")
-        border = colors.HexColor("#777777")
-        white = colors.white
-        alt_row = colors.HexColor("#F0F0F0")
-        pale_green = colors.HexColor("#E6E6E6")
-        pale_blue = colors.HexColor("#EEEEEE")
-        pale_gold = colors.HexColor("#E1E1E1")
-        pale_rose = colors.HexColor("#F5F5F5")
-        header_text = colors.white
-        light_accent = colors.HexColor("#EAEAEA")
-    else:
-        paper = colors.HexColor("#FFF4D8")
-        paper_light = colors.HexColor("#FFFAEA")
-        purple = colors.HexColor("#4B1F63")
-        deep_purple = colors.HexColor("#351447")
-        gold = colors.HexColor("#C6A34A")
-        ink = colors.HexColor("#2C2031")
-        muted = colors.HexColor("#6C5A70")
-        border = colors.HexColor("#CDBB8B")
-        white = colors.HexColor("#FFFDF5")
-        alt_row = colors.HexColor("#FFF8E8")
-        pale_green = colors.HexColor("#DDEED6")
-        pale_blue = colors.HexColor("#E7E0F0")
-        pale_gold = colors.HexColor("#F4E7B9")
-        pale_rose = colors.HexColor("#F2DFDC")
-        header_text = gold
-        light_accent = colors.HexColor("#F1E5C4")
+        navy = green = gold = ink = colors.black
+        muted = colors.HexColor("#444444")
+        line = colors.HexColor("#888888")
+        pale = pale_green = colors.HexColor("#EEEEEE")
 
     page_width, page_height = A4
-    margin = 6 * mm
-    usable_width = page_width - (2 * margin)
-
+    margin = 5.5 * mm
+    usable_width = page_width - 2 * margin
     styles = getSampleStyleSheet()
-    school_style = ParagraphStyle(
-        "MIICSchoolNameCream", parent=styles["Title"], fontName="Times-Bold",
-        fontSize=16, leading=17, alignment=1, textColor=purple, spaceAfter=1,
-    )
-    contact_style = ParagraphStyle(
-        "MIICContactCream", parent=styles["Normal"], fontName="Times-Roman",
-        fontSize=6.6, leading=7.5, alignment=1, textColor=muted,
-    )
-    title_style = ParagraphStyle(
-        "MIICExamTitleCream", parent=styles["Title"], fontName="Times-Bold",
-        fontSize=13.5, leading=15, alignment=1, textColor=header_text,
-    )
-    title_meta_style = ParagraphStyle(
-        "MIICExamMetaCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=6.4, leading=7.2, alignment=1, textColor=white,
-    )
-    section_style = ParagraphStyle(
-        "MIICSectionCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=6.7, leading=7.2, textColor=header_text,
-    )
-    label_style = ParagraphStyle(
-        "MIICLabelCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=5.4, leading=6.2, textColor=purple,
-    )
-    value_style = ParagraphStyle(
-        "MIICValueCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=7, leading=8, textColor=ink,
-    )
-    table_style = ParagraphStyle(
-        "MIICTableCream", parent=styles["Normal"], fontName="Times-Roman",
-        fontSize=6.5, leading=7.1, textColor=ink,
-    )
-    table_header_style = ParagraphStyle(
-        "MIICTableHeaderCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=6.1, leading=6.7, alignment=1, textColor=header_text,
-    )
-    summary_label_style = ParagraphStyle(
-        "MIICSummaryLabelCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=5.3, leading=6, alignment=1, textColor=muted,
-    )
-    summary_value_style = ParagraphStyle(
-        "MIICSummaryValueCream", parent=styles["Normal"], fontName="Times-Bold",
-        fontSize=10.2, leading=11, alignment=1, textColor=purple,
-    )
-    trait_style = ParagraphStyle(
-        "MIICTraitCream", parent=styles["Normal"], fontName="Times-Roman",
-        fontSize=6.2, leading=6.8, textColor=ink,
-    )
-    comment_style = ParagraphStyle(
-        "MIICCommentCream", parent=styles["Normal"], fontName="Times-Italic",
-        fontSize=7, leading=8.5, textColor=ink,
-    )
-    signature_name_style = ParagraphStyle(
-        "MIICSignatureNameCream", parent=styles["Normal"], fontName="Times-Bold",
-        fontSize=6.8, leading=7.4, alignment=1, textColor=ink,
-    )
-    signature_role_style = ParagraphStyle(
-        "MIICSignatureRoleCream", parent=styles["Normal"], fontName="Helvetica-Bold",
-        fontSize=5.7, leading=6.3, alignment=1, textColor=purple,
-    )
-    tiny_style = ParagraphStyle(
-        "MIICTinyCream", parent=styles["Normal"], fontName="Helvetica",
-        fontSize=5.4, leading=6, textColor=muted,
-    )
-    warning_style = ParagraphStyle(
-        "MIICReportWarning", parent=tiny_style,
-        textColor=ink if is_black_white else colors.HexColor("#8A1C1C"),
-        backColor=paper_light if is_black_white else colors.HexColor("#FFF1F1"),
-        borderPadding=2,
-    )
 
-    def P(value, style=table_style, fallback="—"):
+    def style(name, parent="Normal", **kwargs):
+        return ParagraphStyle(name, parent=styles[parent], **kwargs)
+
+    school_name_style = style("MIICNewSchool", "Title", fontName="Times-Bold", fontSize=14.2, leading=15.2, textColor=navy, alignment=0, spaceAfter=0)
+    motto_style = style("MIICNewMotto", fontName="Helvetica-Bold", fontSize=5.1, leading=5.8, textColor=green, tracking=1.0)
+    contact_style = style("MIICNewContact", fontName="Helvetica", fontSize=5.5, leading=6.2, textColor=muted)
+    meta_label_style = style("MIICNewMetaLabel", fontName="Helvetica-Bold", fontSize=5.4, leading=6, textColor=green, alignment=2)
+    meta_value_style = style("MIICNewMetaValue", fontName="Times-Bold", fontSize=10, leading=11, textColor=navy, alignment=2)
+    meta_term_style = style("MIICNewMetaTerm", fontName="Helvetica", fontSize=5.8, leading=6.4, textColor=muted, alignment=2)
+    banner_kicker_style = style("MIICNewBannerKick", fontName="Helvetica-Bold", fontSize=5.2, leading=5.8, textColor=colors.HexColor("#D6E2EF"), tracking=1.0)
+    banner_title_style = style("MIICNewBannerTitle", fontName="Times-Bold", fontSize=12.5, leading=13.4, textColor=white)
+    banner_term_style = style("MIICNewBannerTerm", fontName="Helvetica-Bold", fontSize=7.1, leading=8, textColor=white, alignment=2)
+    section_style = style("MIICNewSection", fontName="Helvetica-Bold", fontSize=6.8, leading=7.4, textColor=navy)
+    label_style = style("MIICNewLabel", fontName="Helvetica-Bold", fontSize=4.8, leading=5.2, textColor=muted)
+    value_style = style("MIICNewValue", fontName="Helvetica-Bold", fontSize=6.3, leading=7.1, textColor=ink)
+    small_style = style("MIICNewSmall", fontName="Helvetica", fontSize=5.2, leading=5.8, textColor=muted)
+    summary_label_style = style("MIICNewSummaryLabel", fontName="Helvetica-Bold", fontSize=4.5, leading=5.1, textColor=muted, alignment=1)
+    summary_value_style = style("MIICNewSummaryValue", fontName="Times-Bold", fontSize=9.0, leading=9.6, textColor=navy, alignment=1)
+    table_header_style = style("MIICNewTableHeader", fontName="Helvetica-Bold", fontSize=4.8, leading=5.2, textColor=white, alignment=1)
+    trait_style = style("MIICNewTrait", fontName="Helvetica", fontSize=5.3, leading=5.8, textColor=ink)
+    trait_header_style = style("MIICNewTraitHead", fontName="Helvetica-Bold", fontSize=4.8, leading=5.2, textColor=white)
+    comment_style = style("MIICNewComment", fontName="Helvetica", fontSize=5.8, leading=6.8, textColor=ink)
+    signature_name_style = style("MIICNewSignName", fontName="Helvetica-Bold", fontSize=5.8, leading=6.2, textColor=ink)
+    signature_role_style = style("MIICNewSignRole", fontName="Helvetica-Bold", fontSize=4.8, leading=5.2, textColor=muted)
+    warning_style = style("MIICNewWarning", fontName="Helvetica-Bold", fontSize=4.8, leading=5.4, textColor=colors.HexColor("#8A1C1C"), backColor=colors.HexColor("#FFF0F0"), borderPadding=2)
+
+    def P(value, para_style=value_style, fallback="—"):
         text = value if value not in (None, "") else fallback
-        return Paragraph(escape(str(text)), style)
+        return Paragraph(escape(str(text)), para_style)
 
-    def image_or_placeholder(source, width, height, label, style=tiny_style):
+    def ordinal(value):
+        if not value:
+            return "—"
+        value = int(value)
+        suffix = "th" if 11 <= value % 100 <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(value % 10, "th")
+        return f"{value}{suffix}"
+
+    def display_date(value):
+        if not value:
+            return "—"
+        try:
+            from datetime import datetime
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+            return parsed.strftime("%d %b %Y")
+        except (TypeError, ValueError):
+            return str(value)
+
+    def image_or_placeholder(source, width, height, label, monochrome=False):
         image_bytes = _read_media_bytes(source)
         if image_bytes:
             try:
-                if is_black_white:
+                if monochrome:
                     try:
                         from PIL import Image as PILImage
-                        image_buffer = io.BytesIO()
-                        with PILImage.open(io.BytesIO(image_bytes)) as source_image:
-                            source_image.convert("L").convert("RGB").save(image_buffer, format="PNG")
-                        image_buffer.seek(0)
+                        converted = io.BytesIO()
+                        with PILImage.open(io.BytesIO(image_bytes)) as opened:
+                            rgba = opened.convert("RGBA")
+                            alpha = rgba.getchannel("A")
+                            gray = rgba.convert("L").convert("RGBA")
+                            gray.putalpha(alpha)
+                            gray.save(converted, format="PNG")
+                        converted.seek(0)
+                        image_buffer = converted
                     except Exception:
                         image_buffer = io.BytesIO(image_bytes)
                 else:
                     image_buffer = io.BytesIO(image_bytes)
-                image = RLImage(image_buffer, width=width, height=height, kind="proportional")
-                # Keep the in-memory image alive until ReportLab finishes rendering.
-                image._report_card_image_buffer = image_buffer
-                image.hAlign = "CENTER"
-                return image
+                img = RLImage(image_buffer, width=width, height=height, kind="proportional")
+                img._miic_buffer = image_buffer
+                img.hAlign = "CENTER"
+                return img
             except Exception:
-                logger.warning('A report-card image could not be decoded; using a placeholder.', exc_info=True)
-        placeholder = Table(
-            [[Paragraph(escape(label).replace("\n", "<br/>"), style)]],
-            colWidths=[width],
-            rowHeights=[height],
-        )
+                logger.warning("A report-card image could not be decoded; using a placeholder.", exc_info=True)
+        placeholder = Table([[Paragraph(escape(label).replace("\n", "<br/>"), small_style)]], colWidths=[width], rowHeights=[height])
         placeholder.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), paper_light),
-            ("BOX", (0, 0), (-1, -1), 0.6, gold),
-            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("BOX", (0, 0), (-1, -1), .45, line), ("BACKGROUND", (0, 0), (-1, -1), pale),
+            ("ALIGN", (0, 0), (-1, -1), "CENTER"), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
         ]))
         return placeholder
 
-    def section_bar(label):
-        bar = Table([[Paragraph(escape(label.upper()), section_style)]], colWidths=[usable_width])
+    def section_bar(number, label):
+        bar = Table([[Paragraph(f"<b>{escape(str(number))}</b>", style(f"MIICCircle{number}", fontName="Helvetica-Bold", fontSize=5.2, leading=6, textColor=white, alignment=1)), Paragraph(escape(label.upper()), section_style)]], colWidths=[7 * mm, usable_width - 7 * mm])
         bar.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), purple),
-            ("LINEBELOW", (0, 0), (-1, -1), 1, gold),
-            ("LEFTPADDING", (0, 0), (-1, -1), 5),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-            ("TOPPADDING", (0, 0), (-1, -1), 2.2),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2),
+            ("BACKGROUND", (0, 0), (0, 0), green), ("BACKGROUND", (1, 0), (1, 0), white),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 1),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), 1.2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2), ("LINEBELOW", (0, 0), (-1, -1), .35, line),
         ]))
         return bar
 
-    # Prepare the official stamp once per report-card PDF. The bundled raster
-    # bytes are cached at module level so class-wide exports do not reread the
-    # same asset from disk for every student.
-    stamp_bytes = _read_media_bytes(media_files.get("principal_stamp"))
-    stamp_reader = None
-    if stamp_bytes:
-        if is_black_white:
-            try:
-                from PIL import Image as PILImage
-                stamp_buffer = io.BytesIO()
-                with PILImage.open(io.BytesIO(stamp_bytes)) as stamp_image:
-                    rgba = stamp_image.convert("RGBA")
-                    alpha = rgba.getchannel("A")
-                    grayscale = rgba.convert("L").convert("RGBA")
-                    grayscale.putalpha(alpha)
-                    grayscale.save(stamp_buffer, format="PNG")
-                stamp_buffer.seek(0)
-                stamp_bytes = stamp_buffer.getvalue()
-            except Exception:
-                logger.warning("Unable to convert the report-card stamp to monochrome.", exc_info=True)
-        try:
-            stamp_reader = ImageReader(io.BytesIO(stamp_bytes))
-        except Exception:
-            logger.warning("The report-card principal stamp could not be prepared.", exc_info=True)
-
     def draw_page(canvas, doc):
         canvas.saveState()
-        canvas.setFillColor(paper)
+        canvas.setFillColor(white)
         canvas.rect(0, 0, page_width, page_height, fill=1, stroke=0)
-        canvas.setStrokeColor(gold)
-        canvas.setLineWidth(1.1)
-        canvas.rect(4 * mm, 4 * mm, page_width - 8 * mm, page_height - 8 * mm, fill=0, stroke=1)
-        canvas.setStrokeColor(purple)
-        canvas.setLineWidth(2.5)
-        # Small corner accents echo the supplied reference without intruding
-        # into the printable content area.
-        path = canvas.beginPath()
-        path.moveTo(4 * mm, page_height - 4 * mm)
-        path.lineTo(23 * mm, page_height - 4 * mm)
-        path.lineTo(4 * mm, page_height - 23 * mm)
-        path.close()
-        canvas.setFillColor(purple)
-        canvas.drawPath(path, fill=1, stroke=0)
-        path = canvas.beginPath()
-        path.moveTo(page_width - 4 * mm, 4 * mm)
-        path.lineTo(page_width - 12 * mm, 4 * mm)
-        path.lineTo(page_width - 4 * mm, 12 * mm)
-        path.close()
-        canvas.drawPath(path, fill=1, stroke=0)
-        canvas.setFont("Times-Roman", 5.5)
+        canvas.setFillColor(navy)
+        canvas.rect(0, page_height - 2.1 * mm, page_width * .62, 2.1 * mm, fill=1, stroke=0)
+        canvas.setFillColor(green)
+        canvas.rect(page_width * .62, page_height - 2.1 * mm, page_width * .24, 2.1 * mm, fill=1, stroke=0)
+        canvas.setFillColor(gold)
+        canvas.rect(page_width * .86, page_height - 2.1 * mm, page_width * .14, 2.1 * mm, fill=1, stroke=0)
+        canvas.setStrokeColor(line)
+        canvas.setLineWidth(.35)
+        canvas.line(margin, 4 * mm, page_width - margin, 4 * mm)
+        canvas.setFont("Helvetica", 4.7)
         canvas.setFillColor(muted)
-        footer_name = str(school.get("school_name") or "SCHOOL")
-        stamp_size = 22 * mm
-        footer_left_limit = (page_width / 2) - (stamp_size / 2) - (10 * mm)
-        while footer_name and canvas.stringWidth(footer_name, "Times-Roman", 5.5) > footer_left_limit:
-            footer_name = footer_name[:-4].rstrip() + "..."
-        canvas.drawString(8 * mm, 7 * mm, footer_name)
-        canvas.drawRightString(page_width - 8 * mm, 7 * mm, "OFFICIAL ACADEMIC RECORD")
-
-        if stamp_reader:
-            try:
-                canvas.drawImage(
-                    stamp_reader,
-                    (page_width - stamp_size) / 2,
-                    4.5 * mm,
-                    width=stamp_size,
-                    height=stamp_size,
-                    preserveAspectRatio=True,
-                    anchor="c",
-                    mask="auto",
-                )
-            except Exception:
-                logger.warning("The report-card principal stamp could not be drawn.", exc_info=True)
+        canvas.drawString(margin, 2.2 * mm, str(school.get("school_name") or ""))
+        canvas.drawCentredString(page_width / 2, 2.2 * mm, f"Next Term Resumption: {display_date(academic.get('next_term_resumption_date'))}")
+        canvas.drawRightString(page_width - margin, 2.2 * mm, "OFFICIAL ACADEMIC REPORT")
         canvas.restoreState()
 
-    # School identity: crest/logo on the left, institutional name and contacts.
-    logo = image_or_placeholder(media_files.get("school_logo"), 25 * mm, 25 * mm, "SCHOOL\nCREST")
-    identity_text = Table([
-        [Paragraph(escape((school.get("school_name") or "SCHOOL NAME").upper()), school_style)],
-        [Paragraph(
-            "<br/>".join(
-                escape(str(value)) for value in (
-                    school.get("school_address") or "",
-                    "  |  ".join(value for value in (
-                        f"Tel: {school.get('school_phone')}" if school.get("school_phone") else "",
-                        f"Email: {school.get('school_email')}" if school.get("school_email") else "",
-                    ) if value),
-                ) if value
-            ),
-            contact_style,
-        )],
-    ], colWidths=[usable_width - 31 * mm])
-    header = Table([[logo, identity_text]], colWidths=[31 * mm, usable_width - 31 * mm])
+    # 1. School identity and official session meta.
+    logo = image_or_placeholder(media_files.get("school_logo"), 18 * mm, 18 * mm, "SCHOOL\nLOGO", is_black_white)
+    contacts = [school.get("school_address") or ""]
+    if school.get("school_phone"):
+        contacts.append(f"Tel: {school.get('school_phone')}")
+    if school.get("school_email"):
+        contacts.append(f"Email: {school.get('school_email')}")
+    identity = Table([
+        [Paragraph("KNOWLEDGE · CHARACTER · SERVICE", motto_style)],
+        [Paragraph(escape(str(school.get("school_name") or "AL-MAWRID ISLAMIC INTERNATIONAL COLLEGE").upper()), school_name_style)],
+        [Paragraph(escape("  •  ".join(value for value in contacts if value)), contact_style)],
+    ], colWidths=[usable_width - 18 * mm - 35 * mm])
+    identity.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), .5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), .5),
+    ]))
+    meta = Table([
+        [Paragraph("OFFICIAL REPORT", meta_label_style)],
+        [Paragraph(escape(str(academic.get("session") or "—")), meta_value_style)],
+        [Paragraph(escape(str(academic.get("term") or "—")), meta_term_style)],
+    ], colWidths=[35 * mm])
+    header = Table([[logo, identity, meta]], colWidths=[18 * mm, usable_width - 18 * mm - 35 * mm, 35 * mm])
     header.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), paper),
-        ("BOX", (0, 0), (-1, -1), 0.8, gold),
-        ("LINEBELOW", (0, 0), (-1, -1), 1.2, purple),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (0, 0), (0, 0), "CENTER"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 3),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-        ("TOPPADDING", (0, 0), (-1, -1), 2.5),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2.5),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 0), (-1, -1), .7, line),
+        ("LINEBEFORE", (2, 0), (2, 0), .5, line), ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), 1.5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
     ]))
 
-    exam_title = academic.get("exam_title") or (
-        f"{academic.get('session', '')} {academic.get('term', '')} EXAMINATION"
-    ).strip().upper()
-    title = Table([
-        [Paragraph(escape(exam_title), title_style)],
-        [Paragraph(
-            f"RESULT DATE: {escape(str(academic.get('report_date') or '—'))}",
-            title_meta_style,
-        )],
-    ], colWidths=[usable_width])
-    title.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, -1), purple),
-        ("BOX", (0, 0), (-1, -1), 0.8, gold),
-        ("LINEBELOW", (0, -1), (-1, -1), 1.4, gold),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 2),
+    exam_title = academic.get("exam_title") or f"{academic.get('session', '')} {academic.get('term', '')} EXAMINATION"
+    banner = Table([[
+        [Paragraph("STUDENT ASSESSMENT RECORD", banner_kicker_style), Paragraph("STUDENT ACADEMIC REPORT", banner_title_style)],
+        [Paragraph("TERM", meta_term_style), Paragraph(escape(str(academic.get("term") or "—")), banner_term_style)],
+    ]], colWidths=[usable_width - 31 * mm, 31 * mm])
+    banner.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), navy), ("LINEBEFORE", (0, 0), (0, 0), 3, green),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (1, 0), (1, 0), "RIGHT"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6), ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+        ("TOPPADDING", (0, 0), (-1, -1), 2.1), ("BOTTOMPADDING", (0, 0), (-1, -1), 2.1),
     ]))
 
-    # Student identity and photograph.
-    photo = image_or_placeholder(media_files.get("student_photo"), 21 * mm, 25 * mm, "PASSPORT\nPHOTO")
-    info_rows = [
-        [P("STUDENT NAME", label_style), P(student.get("full_name"), value_style),
-         P("ADMISSION NO.", label_style), P(student.get("admission_number"), value_style), photo],
-        [P("CLASS", label_style), P(academic.get("class"), value_style),
-         P("CLASS ARM", label_style), P(academic.get("class_arm"), value_style), ""],
-        [P("GENDER", label_style), P(student.get("gender"), value_style),
-         P("AGE", label_style), P(student.get("age"), value_style), ""],
-        [P("CLASS TEACHER", label_style), P(academic.get("class_teacher"), value_style),
-         P("DATE OF BIRTH", label_style), P(student.get("date_of_birth"), value_style), ""],
-        [
-            P("ATTENDANCE", label_style),
-            P(
-                f'{attendance.get("days_present")} / {attendance.get("total_school_days")} days present'
-                if attendance.get("days_present") is not None and attendance.get("total_school_days") is not None
-                else "Not recorded",
-                value_style,
-            ),
-            P("DAYS ABSENT", label_style),
-            P(attendance.get("days_absent"), value_style),
-            "",
-        ],
+    # 2. Student profile, attendance and passport area.
+    photo = image_or_placeholder(media_files.get("student_photo"), 20 * mm, 24 * mm, "PASSPORT\nPHOTO", is_black_white)
+    info_label = style("MIICInfoLabel", fontName="Helvetica-Bold", fontSize=4.45, leading=4.9, textColor=muted)
+    info_value = style("MIICInfoValue", fontName="Helvetica-Bold", fontSize=5.8, leading=6.4, textColor=ink)
+    def field(label, value):
+        return [Paragraph(escape(label.upper()), info_label), Paragraph(escape(str(value if value not in (None, "") else "—")), info_value)]
+    data_rows = [
+        [field("Student's full name", student.get("full_name")), field("Admission number", student.get("admission_number"))],
+        [field("Class", academic.get("class")), field("Class arm", academic.get("class_arm"))],
+        [field("Gender", student.get("gender")), field("Date of birth", student.get("date_of_birth"))],
+        [field("Academic session", academic.get("session")), field("Class teacher", academic.get("class_teacher"))],
     ]
-    info_table = Table(
-        info_rows,
-        colWidths=[20 * mm, 55 * mm, 21 * mm, usable_width - 20 * mm - 55 * mm - 21 * mm - 24 * mm, 24 * mm],
-        rowHeights=[5.8 * mm] * 4 + [5.2 * mm],
-    )
-    info_table.setStyle(TableStyle([
-        ("SPAN", (4, 0), (4, 4)),
-        ("BACKGROUND", (0, 0), (0, -1), light_accent),
-        ("BACKGROUND", (2, 0), (2, -1), light_accent),
-        ("BACKGROUND", (4, 0), (4, -1), paper_light),
-        ("BOX", (0, 0), (-1, -1), 0.6, gold),
-        ("INNERGRID", (0, 0), (3, -1), 0.35, border),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (4, 0), (4, 3), "CENTER"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 3),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-        ("TOPPADDING", (0, 0), (-1, -1), 1.2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2),
+    info_cells = []
+    for row in data_rows:
+        info_cells.append([row[0][0], row[0][1], row[1][0], row[1][1]])
+    info = Table(info_cells, colWidths=[24 * mm, 54 * mm, 22 * mm, 52 * mm], rowHeights=[5.7 * mm] * 4)
+    info.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (0, -1), pale), ("BACKGROUND", (2, 0), (2, -1), pale),
+        ("BOX", (0, 0), (-1, -1), .4, line), ("INNERGRID", (0, 0), (-1, -1), .25, line),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 2.2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2.2), ("TOPPADDING", (0, 0), (-1, -1), .6),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), .6),
     ]))
-
-    # Compact overall performance strip, retaining the useful summary from
-    # the reference while omitting the grade key and duplicate comment panel.
-    position = performance.get("rank_display") or (
-        f"{performance.get('class_position')}/{performance.get('total_students_in_class')}"
-        if performance.get("class_position") else (
-            f"Arm {performance.get('arm_position')}/{performance.get('total_students_in_arm') or performance.get('total_students_in_class')}"
-            if performance.get("arm_position") else "—"
-        )
-    )
-    summary_specs = [
-        ("TOTAL MARKS OBTAINED", performance.get("total_score"), purple),
-        ("OVERALL AVERAGE", f"{performance.get('average_score', '—')}%", gold),
-        ("OVERALL RANK", position, purple),
-        ("SUBJECTS OFFERED", performance.get("subjects_offered"), gold),
-    ]
-    summary_cells = []
-    for label, value, accent in summary_specs:
-        cell = Table([
-            [P(label, summary_label_style)],
-            [P(value, summary_value_style)],
-        ], colWidths=[usable_width / 4])
-        cell.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), paper_light),
-            ("LINEABOVE", (0, 0), (-1, 0), 1.5, accent),
-            ("BOX", (0, 0), (-1, -1), 0.5, border),
-            ("TOPPADDING", (0, 0), (-1, -1), 1.8),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 1.8),
-        ]))
-        summary_cells.append(cell)
-    summary_table = Table([summary_cells], colWidths=[usable_width / 4] * 4)
-    summary_table.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 1),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 1),
-        ("TOPPADDING", (0, 0), (-1, -1), 0),
+    attendance_rows = []
+    for label, value in [
+        ("School Days", attendance.get("total_school_days")),
+        ("Days Present", attendance.get("days_present")),
+        ("Days Absent", attendance.get("days_absent")),
+    ]:
+        attendance_rows.append([P(label, label_style), P(value, value_style)])
+    attendance_table = Table(attendance_rows, colWidths=[18 * mm, 9 * mm], rowHeights=[7.6 * mm] * 3)
+    attendance_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), pale), ("BOX", (0, 0), (-1, -1), .4, line),
+        ("INNERGRID", (0, 0), (-1, -1), .25, line), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (1, 0), (1, -1), "RIGHT"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), .5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), .5),
+    ]))
+    student_panel = Table([[info, attendance_table, photo]], colWidths=[152 * mm, 27 * mm, 20 * mm])
+    student_panel.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), 0),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
     ]))
 
-    # Subject rows are data-driven: every registered/computed subject is shown,
-    # with no fixed 15-row cap or artificial blank rows. For larger subject
-    # loads, row height and typography scale down together to preserve the
-    # established one-page A4 portrait design for normal school subject counts.
+    # 3. Subject table: all ten columns are retained, including subject position.
     subject_count = len(subjects)
-    rendered_subject_count = max(1, subject_count)
-    target_subject_body_height_mm = 54.0
-    row_height_mm = min(6.0, max(1.0, target_subject_body_height_mm / rendered_subject_count))
+    rendered_count = max(subject_count, 1)
+    row_height_mm = min(4.1, max(2.2, 62.0 / rendered_count))
     row_height = row_height_mm * mm
-    row_height_points = row_height_mm * mm
-    cell_vertical_padding = min(1.1, max(0.08, (row_height_points - 3.0) / 2))
-    dynamic_font_size = min(6.3, max(2.4, row_height_points - (2 * cell_vertical_padding) - 0.9))
-    dynamic_leading = min(7.0, dynamic_font_size * 1.05)
-    dynamic_style = ParagraphStyle(
-        "MIICSubjectCellDynamic", parent=table_style,
-        fontSize=dynamic_font_size,
-        leading=dynamic_leading,
-    )
-    headers = [
-        "No.", "Subject", "C.A", "Exam", "Mark<br/>Obtained",
-        "Min Score<br/>Obtained", "Max Score<br/>Obtained", "Grade", "Remarks",
-    ]
-    subject_rows = [[Paragraph(header, table_header_style) for header in headers]]
-    remark_fills = []
-    subject_rows_source = subjects or [{}]
-    for index, subject in enumerate(subject_rows_source):
-        remark = subject.get("teacher_remark") or subject.get("remark") or ""
-        subject_label = subject.get("subject_name") or ""
-        if subject.get("exemption_adjusted"):
-            subject_label = f"{subject_label} *"
-        subject_rows.append([
-            P(index + 1 if subject_count else "—", dynamic_style),
-            P(subject_label if subject_count else "No subject results are available.", dynamic_style, fallback=" "),
-            P(subject.get("ca_score"), dynamic_style, fallback=" "),
-            P(subject.get("exam_score"), dynamic_style, fallback=" "),
-            P(subject.get("total_score"), dynamic_style, fallback=" "),
-            P(subject.get("min_score"), dynamic_style, fallback=" "),
-            P(subject.get("max_score"), dynamic_style, fallback=" "),
-            P(subject.get("grade"), dynamic_style, fallback=" "),
-            P(remark, dynamic_style, fallback=" "),
+    row_font = min(5.8, max(4.0, row_height_mm * 1.35))
+    row_style = style("MIICSubjectRow", fontName="Helvetica", fontSize=row_font, leading=row_font + .45, textColor=ink)
+    row_bold = style("MIICSubjectBold", fontName="Helvetica-Bold", fontSize=row_font, leading=row_font + .45, textColor=navy)
+    subject_headers = ["S/N", "SUBJECT", "CA", "EXAM", "MARK<br/>OBTAINED", "MIN<br/>MARK", "MAX<br/>MARK", "POSITION", "GRADE", "REMARK"]
+    rows = [[Paragraph(item, table_header_style) for item in subject_headers]]
+    source_rows = subjects or [{}]
+    for index, subject_row in enumerate(source_rows):
+        rows.append([
+            P(index + 1 if subject_count else "—", row_style),
+            P((subject_row.get("subject_name") or "No subject results available") + (" *" if subject_row.get("exemption_adjusted") else ""), row_style),
+            P(subject_row.get("ca_score"), row_style), P(subject_row.get("exam_score"), row_style),
+            P(subject_row.get("total_score"), row_bold), P(subject_row.get("min_score"), row_style),
+            P(subject_row.get("max_score"), row_style), P(ordinal(subject_row.get("subject_position")), row_style),
+            P(subject_row.get("grade"), row_bold), P(subject_row.get("teacher_remark") or subject_row.get("remark"), row_style),
         ])
-        normalized = str(remark).strip().lower()
-        if is_black_white:
-            fill = pale_green if "excellent" in normalized else (
-                pale_blue if "very good" in normalized else (
-                    pale_gold if normalized in {"good", "good performance", "fair"}
-                    else pale_rose if "improvement" in normalized or "poor" in normalized
-                    else (paper_light if (index + 1) % 2 else alt_row)
-                )
-            )
-        elif "excellent" in normalized:
-            fill = pale_green
-        elif "very good" in normalized:
-            fill = pale_blue
-        elif normalized in {"good", "good performance", "fair"}:
-            fill = pale_gold
-        elif "improvement" in normalized or "poor" in normalized:
-            fill = pale_rose
-        else:
-            fill = paper_light if (index + 1) % 2 else alt_row
-        remark_fills.append(fill)
+    widths_mm = [6, 43, 9, 9, 13, 13, 13, 11, 9, 72]
+    subject_table = Table(rows, colWidths=[value * mm for value in widths_mm], rowHeights=[6.5 * mm] + [row_height] * rendered_count, repeatRows=1, splitByRow=0)
+    subject_table.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), navy), ("LINEBELOW", (0, 0), (-1, 0), .8, green),
+        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [white, pale]), ("BOX", (0, 0), (-1, -1), .4, line),
+        ("INNERGRID", (0, 0), (-1, -1), .25, line), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"), ("ALIGN", (2, 1), (8, -1), "CENTER"),
+        ("ALIGN", (9, 1), (9, -1), "LEFT"), ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.5), ("TOPPADDING", (0, 0), (-1, -1), .25),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), .25),
+    ]))
 
-    # The extra Mark Obtained column displays the subject's computed total.
-    # The subject and remarks columns retain most of the available width.
-    fixed_widths_mm = [7, 34, 11, 11, 16, 21, 21, 12]
-    column_widths = [width * mm for width in fixed_widths_mm]
-    column_widths.append(usable_width - sum(column_widths))
-    subject_table = Table(
-        subject_rows,
-        colWidths=column_widths,
-        rowHeights=[9.5 * mm] + [row_height] * rendered_subject_count,
-        repeatRows=1,
-        splitByRow=0,
+    # Summary strip uses only existing payload values and the configured 100-point subject total.
+    total_possible = subject_count * 100
+    class_position = ordinal(performance.get("class_position"))
+    total_class = performance.get("total_students_in_class")
+    position_text = f"{class_position} of {total_class}" if performance.get("class_position") and total_class else (
+        f"Arm {ordinal(performance.get('arm_position'))}" if performance.get("arm_position") else "—"
     )
-    subject_style_commands = [
-        ("BACKGROUND", (0, 0), (-1, 0), purple),
-        ("LINEBELOW", (0, 0), (-1, 0), 1, gold),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [white, alt_row]),
-        ("BOX", (0, 0), (-1, -1), 0.65, gold),
-        ("INNERGRID", (0, 0), (-1, -1), 0.35, border),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (0, 0), (0, -1), "CENTER"),
-        ("ALIGN", (2, 1), (7, -1), "CENTER"),
-        ("ALIGN", (8, 1), (8, -1), "CENTER"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 2.2),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 2.2),
-        ("TOPPADDING", (0, 0), (-1, -1), cell_vertical_padding),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), cell_vertical_padding),
+    summary_items = [
+        ("TOTAL MARKS OBTAINED", performance.get("total_score")),
+        ("MAXIMUM POSSIBLE TOTAL", f"{total_possible:,}"),
+        ("OVERALL AVERAGE", f"{performance.get('average_score', '—')}%"),
+        ("OVERALL GRADE", performance.get("overall_grade") or "—"),
+        ("OVERALL CLASS POSITION", position_text),
+        ("SUBJECTS OFFERED", performance.get("subjects_offered")),
     ]
-    for row_index, fill in enumerate(remark_fills, 1):
-        subject_style_commands.append(("BACKGROUND", (8, row_index), (8, row_index), fill))
-    subject_table.setStyle(TableStyle(subject_style_commands))
+    summary_cells = []
+    summary_width = usable_width / len(summary_items)
+    for index, (label, value) in enumerate(summary_items):
+        cell = Table([[P(label, summary_label_style)], [P(value, summary_value_style)]], colWidths=[summary_width])
+        cell.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), green if index == 2 else pale),
+            ("BOX", (0, 0), (-1, -1), .35, line), ("LINEABOVE", (0, 0), (-1, 0), 1.3, green if index == 2 else navy),
+            ("TEXTCOLOR", (0, 0), (-1, -1), white if index == 2 else ink),
+            ("TOPPADDING", (0, 0), (-1, -1), 1.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2),
+            ("LEFTPADDING", (0, 0), (-1, -1), 1), ("RIGHTPADDING", (0, 0), (-1, -1), 1),
+        ]))
+        summary_cells.append(cell)
+    summary_table = Table([summary_cells], colWidths=[summary_width] * len(summary_cells))
+    summary_table.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), .5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), .5), ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+    ]))
 
-    # Two balanced assessment panels. Psychomotor has six traits; the remaining
-    # two rows are intentionally left blank to align with the eight-row panel.
-    def trait_table(title_text, traits, width, fill):
-        rows = [
-            [Paragraph(escape(title_text.upper()), table_header_style), Paragraph("RATING", table_header_style)],
-            [Paragraph("Trait", table_header_style), Paragraph("Rating", table_header_style)],
-        ]
-        trait_values = list(traits or [])
-        for index in range(8):
-            if index < len(trait_values):
-                item = trait_values[index]
-                rows.append([P(item.get("trait"), trait_style), P(item.get("rating"), trait_style, fallback=" ")])
-            else:
-                rows.append([P(" ", trait_style, fallback=" "), P(" ", trait_style, fallback=" ")])
-        table = Table(
-            rows,
-            colWidths=[width - 17 * mm, 17 * mm],
-            rowHeights=[4.8 * mm, 4.0 * mm] + [3.35 * mm] * 8,
-        )
+    def trait_table(title_text, items, width):
+        rows = [[Paragraph("S/N", trait_header_style), Paragraph(escape(title_text.upper()), trait_header_style), Paragraph("RATING", trait_header_style)]]
+        for index, item in enumerate(items):
+            rows.append([P(index + 1, trait_style), P(item.get("trait"), trait_style), P(item.get("rating"), trait_style)])
+        table = Table(rows, colWidths=[7 * mm, width - 22 * mm, 15 * mm], rowHeights=[4.8 * mm] + [3.0 * mm] * len(items))
         table.setStyle(TableStyle([
-            ("SPAN", (0, 0), (1, 0)),
-            ("BACKGROUND", (0, 0), (-1, 0), fill),
-            ("BACKGROUND", (0, 1), (-1, 1), deep_purple),
-            ("ROWBACKGROUNDS", (0, 2), (-1, -1), [white, alt_row]),
-            ("BOX", (0, 0), (-1, -1), 0.5, gold),
-            ("INNERGRID", (0, 1), (-1, -1), 0.3, border),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("ALIGN", (1, 1), (1, -1), "CENTER"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-            ("TOPPADDING", (0, 0), (-1, -1), 0.4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 0.4),
+            ("BACKGROUND", (0, 0), (-1, 0), navy), ("ROWBACKGROUNDS", (0, 1), (-1, -1), [white, pale]),
+            ("BOX", (0, 0), (-1, -1), .35, line), ("INNERGRID", (0, 0), (-1, -1), .25, line),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (0, 0), (0, -1), "CENTER"),
+            ("ALIGN", (2, 0), (2, -1), "CENTER"), ("LEFTPADDING", (0, 0), (-1, -1), 1.8),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 1.8), ("TOPPADDING", (0, 0), (-1, -1), .2),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), .2),
         ]))
         return table
 
-    half_width = usable_width / 2
-    affective = trait_table("Affective Assessment", report_data.get("affective_assessment"), half_width - 1.5 * mm, purple)
-    psychomotor = trait_table("Psychomotor Assessment", report_data.get("psychomotor_assessment"), half_width - 1.5 * mm, purple)
-    assessments = Table([[affective, psychomotor]], colWidths=[half_width, half_width])
+    half = usable_width / 2
+    affective = trait_table("Behavioural Trait", affective_items, half - 1.2 * mm)
+    psychomotor = trait_table("Behavioural Trait", psychomotor_items, half - 1.2 * mm)
+    affective_panel = Table([[Paragraph("03  AFFECTIVE ASSESSMENT", section_style)], [Paragraph("Personal conduct and social development", small_style)], [affective]], colWidths=[half - 1.2 * mm])
+    psychomotor_panel = Table([[Paragraph("04  PSYCHOMOTOR ASSESSMENT", section_style)], [Paragraph("Practical, creative and physical development", small_style)], [psychomotor], [Paragraph("<b>RATING SCALE</b> &nbsp; 1 Poor &nbsp;  2 Fair &nbsp;  3 Good &nbsp;  4 Very Good &nbsp;  5 Excellent", style("MIICRatingLegend", fontName="Helvetica", fontSize=4.3, leading=4.8, textColor=green, backColor=pale_green, alignment=1))]], colWidths=[half - 1.2 * mm])
+    assessments = Table([[affective_panel, psychomotor_panel]], colWidths=[half, half])
     assessments.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0.7),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 0.7),
-        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), .7),
+        ("RIGHTPADDING", (0, 0), (-1, -1), .7), ("TOPPADDING", (0, 0), (-1, -1), 0),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
     ]))
 
-    teacher_remark = remarks.get("teacher_remarks") or ""
-    if teacher_remark:
-        comment_content = Paragraph(escape(teacher_remark), comment_style)
-    else:
-        comment_content = Paragraph(
-            "____________________________________________________________________________________________",
-            tiny_style,
-        )
-    teacher_comment = Table([
-        [Paragraph("CLASS TEACHER'S REMARK", section_style)],
-        [comment_content],
-    ], colWidths=[usable_width], rowHeights=[5 * mm, 15 * mm])
-    teacher_comment.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), purple),
-        ("BOX", (0, 0), (-1, -1), 0.6, gold),
-        ("LINEBELOW", (0, 0), (-1, 0), 1, gold),
-        ("BACKGROUND", (0, 1), (-1, 1), paper_light),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 5),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
-        ("TOPPADDING", (0, 0), (-1, -1), 1.2),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2),
+    teacher_remarks = remarks.get("teacher_remarks") or ""
+    teacher_remark_box = Table([
+        [Paragraph("CLASS TEACHER'S REMARK", style("MIICRemarkTitle", fontName="Helvetica-Bold", fontSize=5.7, leading=6.2, textColor=white))],
+        [Paragraph(escape(teacher_remarks) if teacher_remarks else " ", comment_style)],
+    ], colWidths=[usable_width], rowHeights=[4.8 * mm, 10 * mm])
+    teacher_remark_box.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, 0), navy), ("BACKGROUND", (0, 1), (-1, 1), pale),
+        ("BOX", (0, 0), (-1, -1), .4, line), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 3), ("RIGHTPADDING", (0, 0), (-1, -1), 3),
+        ("TOPPADDING", (0, 0), (-1, -1), .7), ("BOTTOMPADDING", (0, 0), (-1, -1), .7),
+    ]))
+    teacher_meta = Table([[
+        P("CLASS TEACHER'S NAME", label_style), P(academic.get("class_teacher"), value_style),
+        P("SIGNATURE", label_style), P("________________________________", small_style),
+        P("DATE", label_style), P(display_date(academic.get("report_date")), value_style),
+    ]], colWidths=[23 * mm, 42 * mm, 15 * mm, 45 * mm, 10 * mm, usable_width - 135 * mm])
+    teacher_meta.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), white), ("BOX", (0, 0), (-1, -1), .35, line),
+        ("INNERGRID", (0, 0), (-1, -1), .25, line), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 0), (-1, -1), 1.1), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.1),
     ]))
 
-    # Signature panels retain a clear signing area whether or not images exist.
-    def signature_block(role, name, source, width):
-        if source:
-            signature_content = image_or_placeholder(source, 34 * mm, 8 * mm, "SIGNATURE")
-        else:
-            signature_content = Table([[""]], colWidths=[34 * mm], rowHeights=[8 * mm])
-            signature_content.setStyle(TableStyle([
-                ("LINEBELOW", (0, 0), (-1, -1), 0.6, muted),
-            ]))
-        block = Table([
-            [Paragraph(escape(role.upper()), table_header_style)],
-            [signature_content],
-            [P(name, signature_name_style, fallback="________________________________")],
+    # Official approval panels. Both approval seals are bundled template assets
+    # recreated from the school's supplied report-card reference.
+    approval_width = usable_width / 2 - 1 * mm
+    signature_style = style("MIICApprovalName", fontName="Helvetica-Bold", fontSize=5.6, leading=6, textColor=ink)
+    principal_stamp_size = 11 * mm
+    chairman_stamp_size = 22 * mm
+
+    def approval_signature(
+        role, name, source, width, stamp_source=None, stamp_label="APPROVAL STAMP",
+        stamp_size=22 * mm,
+    ):
+        signature_image = image_or_placeholder(source, 35 * mm, 8 * mm, "SIGNATURE", is_black_white) if source else Table([[""]], colWidths=[35 * mm], rowHeights=[8 * mm])
+        if not source:
+            signature_image.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), .5, muted)]))
+        text_width = width - stamp_size - 2 * mm if stamp_source else width
+        sign_text = Table([
+            [signature_image], [P(name, signature_style, fallback=" ")],
             [P(role.upper(), signature_role_style)],
-        ], colWidths=[width], rowHeights=[4.8 * mm, 9.5 * mm, 4.8 * mm, 3.6 * mm])
-        block.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, 0), purple),
-            ("BOX", (0, 0), (-1, -1), 0.6, gold),
-            ("LINEABOVE", (0, 2), (-1, 2), 0.5, muted),
-            ("BACKGROUND", (0, 1), (-1, -1), paper_light),
-            ("ALIGN", (0, 0), (-1, -1), "CENTER"),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-            ("LEFTPADDING", (0, 0), (-1, -1), 3),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 3),
-            ("TOPPADDING", (0, 0), (-1, -1), 0.4),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), 0.4),
+        ], colWidths=[text_width])
+        sign_text.setStyle(TableStyle([
+            ("ALIGN", (0, 0), (-1, -1), "LEFT"), ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ("TOPPADDING", (0, 0), (-1, -1), .5), ("BOTTOMPADDING", (0, 0), (-1, -1), .5),
         ]))
-        return block
+        if stamp_source:
+            seal = image_or_placeholder(stamp_source, stamp_size, stamp_size, stamp_label, is_black_white)
+            inner = Table([[sign_text, seal]], colWidths=[text_width, stamp_size])
+            inner.setStyle(TableStyle([
+                ("VALIGN", (0, 0), (-1, -1), "BOTTOM"), ("LEFTPADDING", (0, 0), (-1, -1), 0),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 0), ("TOPPADDING", (0, 0), (-1, -1), 0),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
+            ]))
+            return inner
+        return sign_text
 
-    signature_width = half_width - 1.5 * mm
-    signatures = Table([[
-        signature_block("PRINCIPAL", school.get("principal_name"), media_files.get("principal_signature"), signature_width),
-        signature_block(
-            "EXAMINATION COMMITTEE CHAIRMAN",
-            school.get("chairman_name"),
-            media_files.get("chairman_signature"),
-            signature_width,
-        ),
-    ]], colWidths=[half_width, half_width])
-    signatures.setStyle(TableStyle([
-        ("VALIGN", (0, 0), (-1, -1), "TOP"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 0.7),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 0.7),
-        ("TOPPADDING", (0, 0), (-1, -1), 0),
+    principal_inner = approval_signature(
+        "PRINCIPAL", school.get("principal_name"), media_files.get("principal_signature"),
+        approval_width - 4 * mm, stamp_source=media_files.get("principal_stamp"),
+        stamp_label="OFFICIAL PRINCIPAL SEAL", stamp_size=principal_stamp_size,
+    )
+    chairman_inner = approval_signature(
+        "CHAIRMAN, EXAMINATION COMMITTEE", school.get("chairman_name"),
+        media_files.get("chairman_signature"), approval_width - 4 * mm,
+        stamp_source=media_files.get("chairman_approval_stamp"),
+        stamp_label="CHAIRMAN APPROVED EXAMINATION COMMITTEE",
+        stamp_size=chairman_stamp_size,
+    )
+    def approval_card(kicker, number, inner, accent):
+        heading = Table([[P(kicker, style(f"MIICApprovalKicker{number}", fontName="Helvetica-Bold", fontSize=4.9, leading=5.4, textColor=white)), Paragraph(number, style(f"MIICApprovalNum{number}", fontName="Times-Bold", fontSize=11, leading=11, textColor=colors.HexColor("#DCE8F2"), alignment=2))]], colWidths=[approval_width - 8 * mm, 8 * mm])
+        heading.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), accent), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+            ("TOPPADDING", (0, 0), (-1, -1), 1.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2),
+        ]))
+        card = Table([[heading], [inner]], colWidths=[approval_width], rowHeights=[5.5 * mm, 45.5 * mm])
+        card.setStyle(TableStyle([
+            ("BOX", (0, 0), (-1, -1), .4, line), ("BACKGROUND", (0, 1), (-1, -1), white),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), .5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), .5),
+        ]))
+        return card
+    principal_card = approval_card("REVIEWED & ENDORSED BY · PRINCIPAL", "01", principal_inner, navy)
+    chairman_card = approval_card("CERTIFIED & APPROVED BY · EXAMINATION COMMITTEE", "02", chairman_inner, green)
+    approval_cards = Table([[principal_card, chairman_card]], colWidths=[approval_width, approval_width])
+    approval_cards.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"), ("LEFTPADDING", (0, 0), (-1, -1), .5),
+        ("RIGHTPADDING", (0, 0), (-1, -1), .5), ("TOPPADDING", (0, 0), (-1, -1), 0),
         ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
     ]))
 
-    resumption = Table([[
-        P("NEXT TERM RESUMPTION", label_style),
-        P(academic.get("next_term_resumption_date"), value_style),
-    ]], colWidths=[40 * mm, usable_width - 40 * mm])
-    resumption.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (0, 0), light_accent),
-        ("BACKGROUND", (1, 0), (1, 0), paper_light),
-        ("BOX", (0, 0), (-1, -1), 0.5, gold),
-        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("LEFTPADDING", (0, 0), (-1, -1), 4),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 4),
-        ("TOPPADDING", (0, 0), (-1, -1), 1.6),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 1.6),
+    issued = display_date(remarks.get("published_at") or academic.get("report_date"))
+    verification_meta = Table([
+        [P("DATE ISSUED", label_style), P(issued, value_style)],
+        [P("STATUS", label_style), P(remarks.get("status") or "—", value_style)],
+    ], colWidths=[14 * mm, 18 * mm])
+    verification = Table([[
+        Paragraph("<b>✓</b>", style("MIICVerifyIcon", fontName="Helvetica-Bold", fontSize=10, leading=10, textColor=white, alignment=1)),
+        [P("ACADEMIC RECORD VERIFICATION", style("MIICVerifyTitle", fontName="Helvetica-Bold", fontSize=5.1, leading=5.7, textColor=navy)), P("This report is valid only when duly signed and stamped by the authorised school officials above.", small_style)],
+        verification_meta,
+    ]], colWidths=[8 * mm, usable_width - 40 * mm, 32 * mm])
+    verification.setStyle(TableStyle([
+        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FBF7E9") if not is_black_white else pale),
+        ("BACKGROUND", (0, 0), (0, 0), gold), ("BOX", (0, 0), (-1, -1), .4, gold),
+        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("ALIGN", (0, 0), (0, 0), "CENTER"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
+        ("TOPPADDING", (0, 0), (-1, -1), 1.5), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.5),
     ]))
 
-    exemption_adjusted_subjects = [
-        item for item in subjects if item.get("exemption_adjusted")
-    ]
-    reconciliation_warning = None
+    warning = None
     if report_data.get("has_reconciliation_warning"):
-        reconciliation_warning = Paragraph(
-            escape(
-                "RESULT RECONCILIATION WARNING: One or more subject breakdowns do not reconcile with the saved result totals. Do not publish until the results are reviewed and recomputed."
-            ),
-            warning_style,
-        )
+        warning = Paragraph("RESULT RECONCILIATION WARNING: One or more subject breakdowns do not reconcile with saved result totals.", warning_style)
     exemption_note = None
-    if exemption_adjusted_subjects:
-        exemption_note = Paragraph(
-            escape(
-                "EXEMPTION ADJUSTMENT: An asterisk (*) marks a subject whose CA and examination "
-                "contributions were proportionally adjusted after an assessment exemption."
-            ),
-            tiny_style,
-        )
+    if report_data.get("has_exemption_adjustment"):
+        exemption_note = Paragraph("* Approved assessment exemption; the remaining assessment contributions were proportionally adjusted.", small_style)
 
     blocks = [
-        header, Spacer(1, 1.2 * mm),
-        title, Spacer(1, 1.3 * mm),
-        section_bar("Student Information"), info_table,
-        section_bar("Overall Performance"), summary_table,
-        section_bar("Academic Results"), subject_table,
-        *([reconciliation_warning] if reconciliation_warning else []),
-        *([exemption_note] if exemption_note else []),
-        section_bar("Affective and Psychomotor Assessment"), assessments,
-        teacher_comment,
-        resumption,
-        signatures,
+        header, Spacer(1, 1.4 * mm), banner, Spacer(1, .8 * mm),
+        section_bar("01", "Student Information"), student_panel,
+        Spacer(1, 1.2 * mm), section_bar("02", "Academic Performance"),
+        *([warning] if warning else []), *([exemption_note] if exemption_note else []),
+        subject_table, summary_table,
+        Spacer(1, 1.1 * mm), assessments,
+        Spacer(1, 1.1 * mm), section_bar("05", "Class Teacher's Remark"),
+        teacher_remark_box, teacher_meta,
+        Spacer(1, 1.1 * mm), section_bar("06", "Official Approval"), approval_cards,
+        Spacer(1, 1.2 * mm), verification,
     ]
-    frame_table = Table([[block] for block in blocks], colWidths=[usable_width], splitByRow=0)
-    frame_table.setStyle(TableStyle([
-        ("LEFTPADDING", (0, 0), (-1, -1), 0),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
-        ("TOPPADDING", (0, 0), (-1, -1), 0.7),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 0.7),
+    page_table = Table([[block] for block in blocks], colWidths=[usable_width], splitByRow=0)
+    page_table.setStyle(TableStyle([
+        ("LEFTPADDING", (0, 0), (-1, -1), 0), ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), .45), ("BOTTOMPADDING", (0, 0), (-1, -1), .45),
         ("VALIGN", (0, 0), (-1, -1), "TOP"),
     ]))
 
     admission_no = re.sub(r"[^A-Za-z0-9_-]", "_", str(student.get("admission_number") or "student"))
-    exam_label = re.sub(
-        r"[^A-Za-z0-9_-]", "_",
-        str(exam_title).replace(" ", "_")[:70],
-    )
-    footer_reserved_height = 27 * mm
-    top_content_margin = margin + 1 * mm
+    exam_label = re.sub(r"[^A-Za-z0-9_-]", "_", str(exam_title).replace(" ", "_")[:70])
+    top_margin = 3.5 * mm
+    bottom_margin = 7 * mm
     if target_canvas is not None:
         try:
-            available_height = page_height - top_content_margin - footer_reserved_height
-            _, content_height = frame_table.wrapOn(
-                target_canvas, usable_width, available_height
-            )
+            available_height = page_height - top_margin - bottom_margin
+            _, content_height = page_table.wrapOn(target_canvas, usable_width, available_height)
             if content_height > available_height:
-                raise ValueError("The report-card content exceeds the available A4 page height.")
+                raise ValueError(f"Report card requires {content_height / mm:.1f}mm but only {available_height / mm:.1f}mm is available.")
             draw_page(target_canvas, None)
-            frame_table.drawOn(target_canvas, margin, footer_reserved_height)
+            page_table.drawOn(target_canvas, margin, bottom_margin)
             target_canvas.showPage()
             return None
         except Exception as exc:
             raise RuntimeError(
-                "The examination report card could not fit on one A4 portrait page. "
-                "All subjects are included; shorten unusually long remarks or subject names and try again."
+                "The redesigned academic report could not fit on one A4 portrait page. "
+                "All registered subjects are retained; shorten unusually long remarks or subject names and try again."
             ) from exc
 
     buffer = io.BytesIO()
     doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        rightMargin=margin,
-        leftMargin=margin,
-        topMargin=top_content_margin,
-        bottomMargin=footer_reserved_height,
+        buffer, pagesize=A4, rightMargin=margin, leftMargin=margin,
+        topMargin=top_margin, bottomMargin=bottom_margin,
         title=f"{exam_title} - {student.get('full_name', admission_no)}",
-        author=school.get("school_name") or "School",
+        author=school.get("school_name") or "Al-Mawrid Islamic International College",
     )
     try:
-        doc.build([frame_table], onFirstPage=draw_page, onLaterPages=draw_page)
+        doc.build([page_table], onFirstPage=draw_page, onLaterPages=draw_page)
     except Exception as exc:
         raise RuntimeError(
-            "The examination report card could not fit on one A4 portrait page. "
-            "All subjects are included; shorten unusually long remarks or subject names and try again."
+            "The redesigned academic report could not fit on one A4 portrait page. "
+            "All registered subjects are retained; shorten unusually long remarks or subject names and try again."
         ) from exc
-
     response = HttpResponse(buffer.getvalue(), content_type="application/pdf")
     response["Content-Disposition"] = f'attachment; filename="{admission_no}_{exam_label}_report_card.pdf"'
     response["X-Report-Card-Color-Mode"] = "black_white" if is_black_white else "colour"
     return response
-
-
 def generate_bulk_report_cards_pdf_response(report_data_list, *, color_mode: str = "colour") -> HttpResponse:
     """Generate one PDF containing one A4 report-card page per student."""
     try:

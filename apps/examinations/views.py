@@ -51,6 +51,7 @@ from .serializers import (
     SubjectScoreSubmitSerializer,
     ClassResultComputeSerializer,
     ClassResultWorkflowSerializer,
+    ClassResultComputationResetSerializer,
     StudentResultSerializer,
     StudentTermSummarySerializer,
     ResultWorkflowAuditSerializer,
@@ -83,6 +84,7 @@ from .permissions import (
     IsAssignedScoreEntryTeacher,
     CanAccessResultRecord,
     CanManageClassTeacherReportCard,
+    IsSuperAdminOnly,
     IsTeachingStaff,
 )
 from .services import (
@@ -90,6 +92,11 @@ from .services import (
     submit_subject_scores,
     compute_class_term_results,
     transition_class_result_workflow,
+    reset_class_term_result_computation,
+    save_assessment_component_configuration,
+    delete_assessment_component_configuration,
+    save_grading_scale_configuration,
+    delete_grading_scale_configuration,
     verify_teacher_subject_authority,
     get_applicable_components,
     invalidate_results_after_score_change,
@@ -106,6 +113,29 @@ from .reports import (
     generate_report_card_pdf_response,
     generate_bulk_report_cards_pdf_response,
 )
+
+
+def _public_report_card_json_value(value):
+    """
+    Recursively make a report-card payload safe for JSON responses.
+
+    PDF/HTML rendering consumes private FieldFile/PNG sources before this
+    helper is called. Browser previews use public media URLs/data URLs.
+    Raw bytes are therefore never valid public JSON values.
+    """
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return None
+    if isinstance(value, dict):
+        return {
+            key: _public_report_card_json_value(item)
+            for key, item in value.items()
+            if key not in {"_media_files", "_media_paths", "_media_bytes"}
+        }
+    if isinstance(value, list):
+        return [_public_report_card_json_value(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_public_report_card_json_value(item) for item in value)
+    return value
 
 
 class ExaminationPageNumberPagination(PageNumberPagination):
@@ -217,6 +247,17 @@ class AssessmentComponentViewSet(viewsets.ModelViewSet):
     search_fields = ['name', 'code']
     ordering_fields = ['display_order', 'weight_percentage']
 
+    def perform_create(self, serializer):
+        save_assessment_component_configuration(serializer, self.request.user)
+
+    def perform_update(self, serializer):
+        save_assessment_component_configuration(
+            serializer, self.request.user, instance=serializer.instance
+        )
+
+    def perform_destroy(self, instance):
+        delete_assessment_component_configuration(instance, self.request.user)
+
     @action(
         detail=False,
         methods=['get'],
@@ -290,6 +331,17 @@ class GradingScaleViewSet(viewsets.ModelViewSet):
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
     search_fields = ['grade_letter', 'remark']
     ordering_fields = ['min_score', 'grade_point']
+
+    def perform_create(self, serializer):
+        save_grading_scale_configuration(serializer, self.request.user)
+
+    def perform_update(self, serializer):
+        save_grading_scale_configuration(
+            serializer, self.request.user, instance=serializer.instance
+        )
+
+    def perform_destroy(self, instance):
+        delete_grading_scale_configuration(instance, self.request.user)
 
 
 @extend_schema_view(
@@ -1357,6 +1409,47 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
         }, status=status.HTTP_200_OK)
 
     @extend_schema(
+        tags=['Examinations - Computation & Workflow'],
+        summary='Reset unpublished class result computation (SUPER_ADMIN only)',
+        description=(
+            'Deletes computed subject-result rows and resets term-summary calculation fields to DRAFT for the entire class and term. '
+            'All class arms are included. Raw student scores, confirmed subject registrations, remarks, attendance, ratings and examination links are preserved. '
+            'The operation is rejected if any affected result is currently or was previously published/locked and requires a detailed audit reason.'
+        ),
+        request=ClassResultComputationResetSerializer,
+        responses={
+            200: OpenApiResponse(description='Unpublished computation reset successfully.'),
+            400: OpenApiResponse(description='Published results exist or no computation is available to reset.'),
+            403: OpenApiResponse(description='Only SUPER_ADMIN can reset result computation.'),
+        },
+    )
+    @action(
+        detail=False,
+        methods=['post'],
+        url_path='reset-computation',
+        permission_classes=[permissions.IsAuthenticated, IsSuperAdminOnly],
+    )
+    def reset_computation(self, request):
+        serializer = ClassResultComputationResetSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        reset_data = reset_class_term_result_computation(
+            academic_term_id=data['academic_term'],
+            class_id=data['class_obj'],
+            user=request.user,
+            reason=data['reason'],
+        )
+        return Response({
+            'success': True,
+            'message': (
+                f"Reset computation successfully: {reset_data['deleted_subject_results']} subject result(s) deleted and "
+                f"{reset_data['reset_term_summaries']} student summary record(s) returned to DRAFT. "
+                'Original scores and report-card details were preserved.'
+            ),
+            'data': reset_data,
+        }, status=status.HTTP_200_OK)
+
+    @extend_schema(
         tags=['Examinations - Results & Report Cards'],
         summary='Download all report cards currently under review for a class',
         description=(
@@ -1542,10 +1635,10 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             )
             return HttpResponse(html, content_type='text/html; charset=utf-8')
 
-        # The public JSON preview keeps the SVG data URL, but must not expose
-        # private FieldFile objects or raw PNG bytes used only by PDF rendering.
-        payload.pop('_media_files', None)
-        payload.pop('_media_paths', None)  # Backward compatibility with older payloads.
+        # Keep private binary media available to PDF/HTML rendering above,
+        # but never expose it in JSON. The sanitizer also catches unexpected
+        # nested bytes, preventing DRF's encoder from trying UTF-8 decoding.
+        payload = _public_report_card_json_value(payload)
         return Response({
             "success": True,
             "data": payload,

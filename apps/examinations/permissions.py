@@ -2,6 +2,7 @@ from apps.accounts.role_utils import has_role, has_any_role
 from rest_framework import permissions
 from django.db.models import Q
 from apps.students.models import StudentGuardian
+from apps.accounts.profile_permissions import is_super_admin_account
 from apps.staff.models import TeacherAssignment
 from .models import ResultWorkflowStatus, StudentResult, StudentTermSummary
 
@@ -223,3 +224,10 @@ class CanManageClassTeacherReportCard(permissions.BasePermission):
             Q(class_arm__isnull=True) | Q(class_arm_id=enrollment.class_arm_id)
         ).exists()
 
+
+
+class IsSuperAdminOnly(permissions.BasePermission):
+    """Allow only SUPER_ADMIN accounts (or Django root superusers)."""
+
+    def has_permission(self, request, view):
+        return bool(request.user and request.user.is_authenticated and is_super_admin_account(request.user))

@@ -4,7 +4,7 @@ from io import BytesIO
 
 from django.test import TestCase
 from django.utils import timezone
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import PermissionDenied, ValidationError
 
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject, SchoolSettings
@@ -17,6 +17,7 @@ from .models import (
     StudentResult,
     StudentScore,
     StudentTermSummary,
+    ResultWorkflowAudit,
 )
 from .reports import build_report_card_payload, _read_media_bytes
 from .serializers import AssessmentComponentSerializer, GradingScaleSerializer
@@ -26,6 +27,7 @@ from .services import (
     save_assessment_component_configuration,
     save_grading_scale_configuration,
     transition_class_result_workflow,
+    reset_class_term_result_computation,
 )
 
 
@@ -529,3 +531,178 @@ class StorageBackedMediaTests(TestCase):
         source = RemoteField()
         self.assertEqual(_read_media_bytes(source), b'remote-image-bytes')
         self.assertEqual(source.assert_mode, 'rb')
+
+
+class ResultComputationResetTests(ResultReleaseFixture):
+    def setUp(self):
+        super().setUp()
+        super_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.SUPER_ADMIN)
+        self.super_admin = User.objects.create_user(
+            login_id='ROOT-RESET-001',
+            email='root-reset@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        self.super_admin.roles.add(super_role)
+
+    def create_computed_records(self, enrollment, status=ResultWorkflowStatus.UNDER_REVIEW):
+        score = self.create_score(enrollment, 76)
+        result = StudentResult.objects.create(
+            student_enrollment=enrollment,
+            academic_term=self.term,
+            subject=self.subject,
+            ca_total=0,
+            exam_score=76,
+            total_score=76,
+            grade='A',
+            grade_point=Decimal('5.00'),
+            remark='Excellent',
+            status=status,
+        )
+        summary = StudentTermSummary.objects.create(
+            student_enrollment=enrollment,
+            academic_term=self.term,
+            subjects_offered=1,
+            subjects_passed=1,
+            total_score=76,
+            average_score=76,
+            gpa=5,
+            class_position=1,
+            arm_position=1,
+            total_students_in_class=1,
+            teacher_remarks='Teacher note to preserve',
+            principal_remarks='Principal note to preserve',
+            attendance_total_school_days=100,
+            attendance_days_present=95,
+            attendance_days_absent=5,
+            affective_assessment={'punctuality': 4},
+            psychomotor_assessment={'handwriting': 5},
+            status=status,
+        )
+        return score, result, summary
+
+    def test_super_admin_can_reset_under_review_computation_and_preserve_source_data(self):
+        enrollment = self.create_enrollment('RESET1', self.arm_a)
+        score, result, summary = self.create_computed_records(enrollment)
+
+        outcome = reset_class_term_result_computation(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.super_admin,
+            reason='Corrected a computation configuration before release.',
+        )
+
+        self.assertEqual(outcome['deleted_subject_results'], 1)
+        self.assertEqual(outcome['reset_term_summaries'], 1)
+        self.assertTrue(StudentScore.objects.filter(pk=score.pk).exists())
+        self.assertTrue(StudentEnrollmentSubject.objects.filter(
+            student_enrollment=enrollment, class_subject=self.class_subject
+        ).exists())
+        self.assertFalse(StudentResult.objects.filter(pk=result.pk).exists())
+
+        summary.refresh_from_db()
+        self.assertEqual(summary.status, ResultWorkflowStatus.DRAFT)
+        self.assertEqual(summary.subjects_offered, 0)
+        self.assertEqual(summary.subjects_passed, 0)
+        self.assertEqual(summary.total_score, Decimal('0.00'))
+        self.assertEqual(summary.average_score, Decimal('0.00'))
+        self.assertEqual(summary.gpa, Decimal('0.00'))
+        self.assertIsNone(summary.class_position)
+        self.assertIsNone(summary.arm_position)
+        self.assertEqual(summary.teacher_remarks, 'Teacher note to preserve')
+        self.assertEqual(summary.principal_remarks, 'Principal note to preserve')
+        self.assertEqual(summary.attendance_days_absent, 5)
+        self.assertEqual(summary.affective_assessment, {'punctuality': 4})
+        self.assertEqual(summary.psychomotor_assessment, {'handwriting': 5})
+        self.assertTrue(ResultWorkflowAudit.objects.filter(
+            class_obj=self.class_obj, reason__startswith='COMPUTATION RESET:'
+        ).exists())
+
+    def test_super_admin_can_reset_approved_but_unpublished_computation(self):
+        enrollment = self.create_enrollment('RESET2', self.arm_a)
+        self.create_computed_records(enrollment, ResultWorkflowStatus.APPROVED)
+
+        outcome = reset_class_term_result_computation(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.super_admin,
+            reason='Approved results require a full recalculation.',
+        )
+
+        self.assertEqual(outcome['deleted_subject_results'], 1)
+        self.assertEqual(outcome['reset_term_summaries'], 1)
+        self.assertEqual(
+            StudentTermSummary.objects.get(student_enrollment=enrollment, academic_term=self.term).status,
+            ResultWorkflowStatus.DRAFT,
+        )
+
+    def test_admin_cannot_reset_computation(self):
+        enrollment = self.create_enrollment('RESET3', self.arm_a)
+        self.create_computed_records(enrollment)
+
+        with self.assertRaises(PermissionDenied):
+            reset_class_term_result_computation(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=self.admin_user,
+                reason='An administrator attempts to reset results.',
+            )
+
+    def test_published_computation_cannot_be_reset(self):
+        enrollment = self.create_enrollment('RESET4', self.arm_a)
+        self.create_computed_records(enrollment, ResultWorkflowStatus.PUBLISHED)
+
+        with self.assertRaises(ValidationError) as context:
+            reset_class_term_result_computation(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=self.super_admin,
+                reason='Attempt to reset a published result.',
+            )
+
+        self.assertIn('already been published', str(context.exception).lower())
+        self.assertEqual(StudentResult.objects.filter(academic_term=self.term).count(), 1)
+
+    def test_reset_covers_every_arm_of_the_class(self):
+        enrollment_a = self.create_enrollment('RESET5A', self.arm_a)
+        enrollment_b = self.create_enrollment('RESET5B', self.arm_b)
+        self.create_computed_records(enrollment_a)
+        self.create_computed_records(enrollment_b)
+
+        outcome = reset_class_term_result_computation(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.super_admin,
+            reason='Reset the entire class across all arms.',
+        )
+
+        self.assertEqual(outcome['deleted_subject_results'], 2)
+        self.assertEqual(outcome['reset_term_summaries'], 2)
+        self.assertFalse(StudentResult.objects.filter(academic_term=self.term).exists())
+        self.assertEqual(
+            StudentTermSummary.objects.filter(academic_term=self.term, status=ResultWorkflowStatus.DRAFT).count(),
+            2,
+        )
+    def test_previously_published_then_reopened_results_cannot_be_reset(self):
+        enrollment = self.create_enrollment('RESET6', self.arm_a)
+        self.create_computed_records(enrollment, ResultWorkflowStatus.UNDER_REVIEW)
+        ResultWorkflowAudit.objects.create(
+            academic_session=self.session,
+            academic_term=self.term,
+            class_obj=self.class_obj,
+            previous_status=ResultWorkflowStatus.APPROVED,
+            new_status=ResultWorkflowStatus.PUBLISHED,
+            performed_by=self.admin_user,
+            reason='Historical publication before controlled reopening.',
+        )
+
+        with self.assertRaises(ValidationError) as context:
+            reset_class_term_result_computation(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=self.super_admin,
+                reason='Attempt reset after an earlier publication.',
+            )
+
+        self.assertIn('ever been published', str(context.exception).lower())
+        self.assertEqual(StudentResult.objects.filter(academic_term=self.term).count(), 1)
+

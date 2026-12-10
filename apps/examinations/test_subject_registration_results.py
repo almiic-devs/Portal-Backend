@@ -271,6 +271,36 @@ class SubjectRegistrationResultWorkflowTests(TestCase):
         self.assertEqual(summary_a.average_score, Decimal('85.00'))
         self.assertEqual(summary_b.average_score, Decimal('70.00'))
 
+    def test_result_approval_accepts_different_confirmed_subject_combinations(self):
+        self.create_score(self.enrollment_a, self.math, 80)
+        self.create_score(self.enrollment_a, self.english, 90)
+        self.create_score(self.enrollment_b, self.math, 70)
+
+        compute_class_term_results(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.admin_user,
+        )
+
+        approved_count = transition_class_result_workflow(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            target_status=ResultWorkflowStatus.APPROVED,
+            user=self.admin_user,
+        )
+
+        self.assertEqual(approved_count, 2)
+        summary_a = StudentTermSummary.objects.get(
+            student_enrollment=self.enrollment_a, academic_term=self.term
+        )
+        summary_b = StudentTermSummary.objects.get(
+            student_enrollment=self.enrollment_b, academic_term=self.term
+        )
+        self.assertEqual(summary_a.status, ResultWorkflowStatus.APPROVED)
+        self.assertEqual(summary_b.status, ResultWorkflowStatus.APPROVED)
+        self.assertEqual(summary_a.subjects_offered, 2)
+        self.assertEqual(summary_b.subjects_offered, 1)
+
     def test_result_approval_rejects_subject_results_not_in_confirmed_registration(self):
         self.create_score(self.enrollment_a, self.math, 80)
         self.create_score(self.enrollment_a, self.english, 90)

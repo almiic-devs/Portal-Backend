@@ -3,6 +3,8 @@ from django.test import SimpleTestCase
 from .reports import (
     _principal_stamp_assets,
     _principal_stamp_png_bytes,
+    _chairman_approval_stamp_assets,
+    _chairman_approval_stamp_png_bytes,
     generate_bulk_report_cards_pdf_response,
     generate_report_card_pdf_response,
 )
@@ -11,6 +13,7 @@ from .reports import (
 class ReportCardStampTests(SimpleTestCase):
     def setUp(self):
         self.svg_path, self.png_path, self.svg_bytes = _principal_stamp_assets()
+        self.chairman_svg_path, self.chairman_png_path, self.chairman_svg_bytes = _chairman_approval_stamp_assets()
 
     def _report_payload(self, subject_count=12):
         subjects = [
@@ -81,7 +84,10 @@ class ReportCardStampTests(SimpleTestCase):
                 {"trait": f"Skill {index + 1}", "rating": "5"}
                 for index in range(6)
             ],
-            "_media_files": {"principal_stamp": _principal_stamp_png_bytes()},
+            "_media_files": {
+                "principal_stamp": _principal_stamp_png_bytes(),
+                "chairman_approval_stamp": _chairman_approval_stamp_png_bytes(),
+            },
         }
 
     def test_official_stamp_svg_and_pdf_raster_are_bundled(self):
@@ -89,6 +95,14 @@ class ReportCardStampTests(SimpleTestCase):
         self.assertTrue(self.png_path.is_file())
         self.assertIn(b"AL-MAWRID ISLAMIC INTERNATIONAL COLLEGE", self.svg_bytes)
         self.assertTrue(self.png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_chairman_approved_stamp_svg_and_pdf_raster_are_bundled(self):
+        self.assertTrue(self.chairman_svg_path.is_file())
+        self.assertTrue(self.chairman_png_path.is_file())
+        self.assertIn(b"CHAIRMAN", self.chairman_svg_bytes)
+        self.assertIn(b"APPROVED", self.chairman_svg_bytes)
+        self.assertIn(b"EXAMINATION COMMITTEE", self.chairman_svg_bytes)
+        self.assertTrue(self.chairman_png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_colour_report_card_pdf_renders_with_stamp_and_multiple_subjects(self):
         response = generate_report_card_pdf_response(

@@ -5,181 +5,89 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>{{ report.academic_context.exam_title }} — {{ report.student_info.full_name }}</title>
 <style>
-  @page { size: A4 portrait; margin: 5mm; }
-  * { box-sizing: border-box; }
-  html, body { margin: 0; padding: 0; background: #eee8dc; color: #302238; font-family: Georgia, "Times New Roman", serif; }
-  body { font-size: 7pt; }
-  .sheet { width: 200mm; min-height: 287mm; margin: 0 auto; padding: 3mm; position: relative; background: #fff4d8; border: .7mm solid #c6a34a; }
-  .sheet:before, .sheet:after { content: ""; position: absolute; width: 19mm; height: 19mm; background: #4b1f63; z-index: 0; }
-  .sheet:before { top: 0; left: 0; clip-path: polygon(0 0,100% 0,0 100%); }
-  .sheet:after { bottom: 0; right: 0; clip-path: polygon(100% 100%,0 100%,100% 0); }
-  .content { position: relative; z-index: 1; }
-  .identity { display: grid; grid-template-columns: 30mm 1fr; gap: 3mm; align-items: center; padding: 2mm 3mm 2.5mm; border-bottom: .8mm solid #4b1f63; }
-  .logo, .logo-placeholder { width: 26mm; height: 26mm; object-fit: contain; display:flex; align-items:center; justify-content:center; text-align:center; border: .35mm solid #c6a34a; background:#fff9e8; color:#4b1f63; font-size:6pt; font-weight:bold; }
-  .school-name { margin:0; color:#4b1f63; font-size:16pt; line-height:1.05; text-align:center; text-transform:uppercase; letter-spacing:.2pt; }
-  .school-contact { margin-top:1.2mm; color:#6c5a70; text-align:center; font-size:6.3pt; line-height:1.3; }
-  .exam-banner { margin:2mm 0 1.5mm; padding:2.3mm 3mm 2mm; text-align:center; color:#e9d18b; background:#4b1f63; border-top:.4mm solid #c6a34a; border-bottom:.8mm solid #c6a34a; }
-  .exam-banner h1 { margin:0; font-size:13pt; line-height:1.1; text-transform:uppercase; letter-spacing:.35pt; }
-  .exam-date { margin-top:1mm; color:#fff9e8; font-family:Arial,sans-serif; font-size:6.2pt; font-weight:bold; }
-  .section-title { margin:1.5mm 0 0; padding:1.1mm 2mm; color:#e9d18b; background:#4b1f63; border-bottom:.35mm solid #c6a34a; font-family:Arial,sans-serif; font-size:6.5pt; font-weight:800; letter-spacing:.3pt; text-transform:uppercase; }
-  .student-panel { display:grid; grid-template-columns:1fr 23mm; gap:2mm; padding:1.5mm; border:.25mm solid #c6a34a; background:#fff9e8; }
-  .student-grid { display:grid; grid-template-columns:23mm 1fr 23mm 1fr; gap:1.1mm 2mm; align-content:center; }
-  .field-label { color:#6c5a70; font-family:Arial,sans-serif; font-size:5.4pt; font-weight:bold; text-transform:uppercase; }
-  .field-value { min-height:4mm; border-bottom:.2mm solid #d9c99f; color:#302238; font-size:7pt; font-weight:bold; }
-  .passport { width:22mm; height:26mm; object-fit:cover; border:.3mm solid #c6a34a; }
-  .photo-placeholder { width:22mm; height:26mm; display:flex; align-items:center; justify-content:center; text-align:center; border:.3mm dashed #c6a34a; color:#6c5a70; font-family:Arial,sans-serif; font-size:5.5pt; font-weight:bold; }
-  .summary { display:grid; grid-template-columns:repeat(4,1fr); gap:1.2mm; padding:1.3mm 0; }
-  .summary-card { padding:1.2mm .8mm; text-align:center; background:#fff9e8; border:.25mm solid #cdbb8b; border-top:.8mm solid #4b1f63; }
-  .summary-card:nth-child(even) { border-top-color:#c6a34a; }
-  .summary-label { display:block; color:#6c5a70; font-family:Arial,sans-serif; font-size:5.1pt; font-weight:bold; text-transform:uppercase; }
-  .summary-value { display:block; margin-top:.6mm; color:#4b1f63; font-size:10pt; font-weight:bold; }
-  table { width:100%; border-collapse:collapse; }
-  .subjects { table-layout:fixed; font-size:6.3pt; }
-  .subjects th { height:9mm; padding:1mm .6mm; color:#e9d18b; background:#4b1f63; border:.25mm solid #c6a34a; font-family:Arial,sans-serif; font-size:5.7pt; line-height:1.05; text-align:center; }
-  .subjects td { height:5.4mm; padding:.7mm .8mm; color:#302238; border:.2mm solid #cdbb8b; line-height:1.05; text-align:center; overflow-wrap:anywhere; }
-  .subjects tbody tr:nth-child(even) td { background:#fff9e8; }
-  .subjects th:nth-child(1),.subjects td:nth-child(1) { width:4%; }
-  .subjects th:nth-child(2),.subjects td:nth-child(2) { width:17%; text-align:left; }
-  .subjects th:nth-child(3),.subjects td:nth-child(3) { width:6%; }
-  .subjects th:nth-child(4),.subjects td:nth-child(4) { width:6%; }
-  .subjects th:nth-child(5),.subjects td:nth-child(5) { width:8%; }
-  .subjects th:nth-child(6),.subjects td:nth-child(6) { width:10%; }
-  .subjects th:nth-child(7),.subjects td:nth-child(7) { width:10%; }
-  .subjects th:nth-child(8),.subjects td:nth-child(8) { width:6%; }
-  .subjects th:nth-child(9),.subjects td:nth-child(9) { width:33%; }
-  body.black-white .sheet { filter: grayscale(1); background:#fff; border-color:#111; }
-  body.black-white .sheet:before, body.black-white .sheet:after { background:#111; }
-  .subjects td.grade { font-weight:bold; }
-  .subjects td.remark { font-weight:bold; }
-  .exemption-note { margin:1mm 0 0; color:#6c5a70; font-family:Arial,sans-serif; font-size:5.6pt; line-height:1.2; }
-  .reconciliation-warning { margin:1mm 0 0; padding:1mm; color:#8a1c1c; background:#fff1f1; font-family:Arial,sans-serif; font-size:5.8pt; line-height:1.2; }
-  .assessment-grid { display:grid; grid-template-columns:1fr 1fr; gap:2mm; margin-top:1.7mm; }
-  .trait-table { font-size:6pt; }
-  .trait-table th { padding:.8mm 1.2mm; color:#e9d18b; background:#4b1f63; border:.2mm solid #c6a34a; font-family:Arial,sans-serif; font-size:5.7pt; text-align:left; }
-  .trait-table td { height:3.7mm; padding:.5mm 1.2mm; border:.2mm solid #d6c69e; }
-  .trait-table tr:nth-child(even) td { background:#fff9e8; }
-  .trait-table td:last-child { width:20mm; text-align:center; }
-  .teacher-remark { min-height:15mm; padding:1.5mm 2mm; border:.25mm solid #c6a34a; background:#fff9e8; font-size:7pt; line-height:1.25; }
-  .teacher-remark.empty { background:repeating-linear-gradient(to bottom,#fff9e8 0,#fff9e8 4mm,#d9c99f 4.1mm,#fff9e8 4.25mm); }
-  .resumption { display:flex; align-items:center; gap:3mm; margin-top:1.5mm; padding:1.2mm 2mm; border:.25mm solid #c6a34a; background:#f1e5c4; font-size:6.3pt; }
-  .resumption strong { color:#4b1f63; font-family:Arial,sans-serif; font-size:5.8pt; }
-  .signatures { display:grid; grid-template-columns:1fr 1fr; gap:2mm; margin-top:1.8mm; }
-  .signature { min-height:19mm; padding:1mm 2mm; text-align:center; border:.25mm solid #c6a34a; background:#fff9e8; }
-  .signature .role { margin:-1mm -2mm 1mm; padding:1mm; color:#e9d18b; background:#4b1f63; font-family:Arial,sans-serif; font-size:5.8pt; font-weight:bold; }
-  .signature img { display:block; max-width:35mm; max-height:8mm; object-fit:contain; margin:0 auto; }
-  .signature-space { width:35mm; height:8mm; margin:0 auto; border-bottom:.3mm solid #6c5a70; }
-  .signature-name { margin-top:.6mm; color:#302238; font-size:6.5pt; font-weight:bold; }
-  .signature-caption { color:#6c5a70; font-family:Arial,sans-serif; font-size:5.4pt; font-weight:bold; }
-  .footer { display:grid; grid-template-columns:1fr 22mm 1fr; align-items:center; gap:1mm; min-height:21mm; margin-top:1.2mm; padding-top:.8mm; border-top:.35mm solid #c6a34a; color:#6c5a70; font-size:5.3pt; }
-  .footer span:first-child { text-align:left; }
-  .footer span:last-child { text-align:right; }
-  .principal-stamp { display:block; width:20mm; height:20mm; object-fit:contain; justify-self:center; }
-  @media screen { body { padding:10px 0; } .sheet { box-shadow:0 7px 25px rgba(53,20,71,.15); } }
-  @media print { html,body { background:#fff; } .sheet { width:auto; min-height:0; margin:0; border:0; } .sheet:before,.sheet:after { display:none; } }
+  @page{size:A4 portrait;margin:0}
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0;background:#e9edf2;color:#17263a;font-family:Arial,Helvetica,sans-serif}
+  body{font-size:7pt;line-height:1.18}
+  .sheet{width:210mm;height:297mm;min-height:297mm;margin:0 auto;padding:5.5mm 6mm 4mm;background:#fff;position:relative;overflow:hidden}
+  .topline{height:1.5mm;margin:-5.5mm -6mm 3mm;background:linear-gradient(90deg,#102b50 0 62%,#08785f 62% 86%,#c7a34a 86% 100%)}
+  .identity{display:grid;grid-template-columns:18mm 1fr 35mm;gap:3mm;align-items:center;padding-bottom:2.2mm;border-bottom:.35mm solid #d7dee7}
+  .logo,.logo-placeholder{width:18mm;height:18mm;object-fit:contain}.logo-placeholder{display:flex;align-items:center;justify-content:center;border:1px dashed #d7dee7;color:#657286;text-align:center;font-size:5pt}
+  .motto{margin:0 0 .8mm;color:#08785f;font-size:5.1pt;font-weight:800;letter-spacing:1pt}
+  .school-name{margin:0;color:#102b50;font:800 14pt/1.05 Georgia,"Times New Roman",serif;text-transform:uppercase}
+  .contact{margin:.9mm 0 0;color:#657286;font-size:5.5pt;line-height:1.3}
+  .meta{padding-left:3mm;border-left:.3mm solid #d7dee7;text-align:right}.meta strong{display:block;color:#08785f;font-size:5.5pt;letter-spacing:1pt}.meta b{display:block;margin:1mm 0;color:#102b50;font: bold 10pt Georgia,serif}.meta span{color:#657286;font-size:5.8pt}
+  .banner{display:flex;justify-content:space-between;align-items:center;margin:2.2mm 0 1.8mm;padding:2.2mm 3mm;color:#fff;background:#102b50;border-left:1.4mm solid #08785f}
+  .banner-kicker{color:#d6e2ef;font-size:5.2pt;font-weight:800;letter-spacing:1pt}.banner h1{margin:.8mm 0 0;color:#fff;font: bold 12.5pt Georgia,serif;letter-spacing:.5pt}.banner-term{text-align:right}.banner-term span{display:block;color:#cbd7e5;font-size:5pt}.banner-term strong{display:block;margin-top:.6mm;color:#fff;font-size:7.5pt}
+  .section{margin-top:1.7mm}.section-title{display:flex;align-items:center;gap:1.5mm;margin:0 0 1mm;color:#102b50;font-size:7pt;font-weight:900;letter-spacing:.35pt}.section-title .num{width:5mm;height:5mm;display:inline-flex;align-items:center;justify-content:center;border-radius:50%;color:#fff;background:#08785f;font-size:5.2pt}
+  .student{display:grid;grid-template-columns:minmax(0,1fr) 27mm 20mm;gap:1.5mm;padding:1.2mm;border:.25mm solid #d7dee7}.student-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr))}.field{min-height:8.5mm;padding:1mm 1.3mm;border-right:.2mm solid #d7dee7;border-bottom:.2mm solid #d7dee7;display:flex;flex-direction:column;justify-content:center;gap:.7mm}.field:nth-child(3n){border-right:0}.field:nth-last-child(-n+3){border-bottom:0}.field.wide{grid-column:span 2}.field label,.attendance span,.metric label,.teacher-meta label,.verify label{color:#657286;font-size:4.7pt;font-weight:800;letter-spacing:.3pt;text-transform:uppercase}.field strong{color:#17263a;font-size:6.2pt;overflow-wrap:anywhere}
+  .attendance{display:flex;flex-direction:column;justify-content:space-around;padding:1mm 1.5mm;background:#f3f6f9;border:.2mm solid #d7dee7}.attendance div{display:flex;justify-content:space-between;gap:1mm;padding:.9mm 0;border-bottom:.2mm solid #d7dee7}.attendance div:last-child{border:0}.attendance span{font-size:4.6pt;text-transform:none;letter-spacing:0}.attendance b{color:#102b50;font-size:6.5pt}.passport{width:20mm;height:24mm;border:.25mm solid #d7dee7;object-fit:cover}.passport-placeholder{width:20mm;height:24mm;display:flex;align-items:center;justify-content:center;border:.25mm dashed #d7dee7;background:#fafbfc;color:#657286;text-align:center;font-size:5pt;font-weight:800}
+  .section-heading{display:flex;justify-content:space-between;align-items:center;gap:2mm}.section-heading small{color:#657286;font-size:5.3pt;font-weight:800;letter-spacing:.4pt}
+  .subjects{width:100%;border-collapse:collapse;table-layout:fixed;font-size:5.4pt;border:.25mm solid #d7dee7}.subjects th{padding:.9mm .45mm;color:#fff;background:#102b50;border-right:.2mm solid #ffffff38;font-size:4.8pt;line-height:1.05;text-align:center}.subjects td{height:3.6mm;padding:.45mm .5mm;border-top:.2mm solid #d7dee7;border-right:.2mm solid #d7dee7;text-align:center;line-height:1.05;overflow-wrap:anywhere}.subjects tbody tr:nth-child(even) td{background:#f3f6f9}.subjects th:nth-child(1){width:4%}.subjects th:nth-child(2){width:21%;text-align:left}.subjects th:nth-child(3),.subjects th:nth-child(4){width:5.5%}.subjects th:nth-child(5){width:8%}.subjects th:nth-child(6),.subjects th:nth-child(7){width:7%}.subjects th:nth-child(8){width:8%}.subjects th:nth-child(9){width:6%}.subjects th:nth-child(10){width:18%}.subjects td.subject-name,.subjects td.subject-remark{text-align:left}.subjects td.subject-total,.subjects td.grade{font-weight:900;color:#102b50}
+  .warning,.exemption{margin:0 0 1mm;padding:1mm 1.5mm;font-size:5pt}.warning{color:#8a1c1c;background:#fff0f0;border:.2mm solid #e8bcbc}.exemption{color:#765a16;background:#fff8e5}
+  .metrics{display:grid;grid-template-columns:1.05fr 1.05fr 1fr .75fr 1.1fr .7fr;gap:.8mm;margin-top:1mm}.metric{min-height:11mm;padding:1.1mm .8mm;border:.2mm solid #d7dee7;border-top:.9mm solid #102b50;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.8mm;text-align:center}.metric:nth-child(even){border-top-color:#08785f}.metric.highlight{background:#08785f;border-color:#08785f}.metric.highlight label,.metric.highlight strong{color:#fff}.metric label{font-size:4.1pt;line-height:1.1}.metric strong{color:#102b50;font: bold 9pt Georgia,serif}
+  .assessments{display:grid;grid-template-columns:1fr 1fr;gap:2.5mm;margin-top:1.5mm}.subtitle{margin:-.6mm 0 .8mm 6.5mm;color:#657286;font-size:5pt}.traits{width:100%;border-collapse:collapse;font-size:5.4pt}.traits th{padding:.8mm 1mm;color:#fff;background:#102b50;font-size:4.7pt;text-align:left}.traits td{height:3.3mm;padding:.55mm 1mm;border-bottom:.2mm solid #d7dee7}.traits tr:nth-child(even) td{background:#f3f6f9}.traits td:first-child{width:7mm;text-align:center;color:#657286}.traits td:last-child{width:14mm;text-align:center;color:#08785f;font-weight:900}.rating-scale{margin:1mm 0 0;padding:1mm;color:#08785f;background:#edf5f2;font-size:4.5pt;text-align:center}
+  .remark{min-height:10mm;max-height:15mm;overflow:hidden;margin:0;padding:1.5mm 2mm;border:.25mm solid #d7dee7;background:#fbfcfd;font-size:6pt;line-height:1.25;white-space:pre-wrap}.teacher-meta{display:grid;grid-template-columns:23mm 1fr 15mm 1fr 10mm 25mm;margin-top:1mm;border:.2mm solid #d7dee7}.teacher-meta div{min-height:7mm;padding:1mm 1.5mm;border-right:.2mm solid #d7dee7;display:flex;flex-direction:column;justify-content:space-between;gap:.7mm}.teacher-meta div:last-child{border:0}.teacher-meta strong{font-size:5.8pt}.signature-line{height:3mm;border-bottom:.2mm solid #8994a2}
+  .approval-grid{display:grid;grid-template-columns:1fr 1fr;gap:2mm}.approval{min-height:49mm;position:relative;border:.25mm solid #d7dee7;background:#fff;overflow:hidden}.approval-head{min-height:6mm;padding:1.2mm 2mm;display:flex;justify-content:space-between;align-items:center;color:#fff;background:#102b50}.approval.chairman .approval-head{background:#08785f}.approval-head span{font-size:5pt;font-weight:900;letter-spacing:.45pt}.approval-head b{color:#ffffffa8;font: bold 12pt Georgia,serif}.approval-content{position:absolute;left:2mm;right:25mm;top:9mm;bottom:2mm;display:flex;flex-direction:column;justify-content:flex-end;align-items:flex-start;gap:1mm}.approval-sign{width:100%;height:15mm;position:relative;display:flex;align-items:flex-end;justify-content:center;border-bottom:.25mm solid #9ba6b3}.approval-sign img{max-width:100%;max-height:14mm;object-fit:contain}.approval-content strong{font-size:6pt}.approval-content small{color:#657286;font-size:4.8pt;font-weight:900;letter-spacing:.3pt}.chairman .approval-content{right:25mm}.approval:not(.chairman) .approval-content{right:14mm}.principal-stamp{position:absolute;right:1.5mm;top:18.5mm;width:11mm;height:11mm;object-fit:contain}.chairman-approved-stamp{position:absolute;right:1.5mm;top:13mm;width:22mm;height:22mm;object-fit:contain}
+  .verify{display:flex;justify-content:space-between;align-items:center;gap:2mm;margin-top:1.8mm;padding:1.8mm 2.2mm;border:.25mm solid #e6d6aa;background:#fbf7e9}.verify-main{display:flex;align-items:center;gap:2mm}.verify-icon{width:6mm;height:6mm;display:flex;align-items:center;justify-content:center;border-radius:50%;color:#fff;background:#c7a34a;font-size:8pt}.verify-main span{display:flex;flex-direction:column;gap:.5mm}.verify strong{color:#102b50;font-size:5.2pt;letter-spacing:.3pt}.verify small{color:#657286;font-size:4.7pt}.verify-date{display:flex;flex-direction:column;align-items:flex-end;gap:.7mm}.footer{display:flex;justify-content:space-between;gap:2mm;margin-top:1.5mm;padding-top:1mm;border-top:.2mm solid #d7dee7;color:#657286;font-size:4.6pt}
+  body.black-white .sheet{filter:grayscale(1)}
+  @media print{html,body{background:#fff}.sheet{margin:0;box-shadow:none;page-break-after:always}.sheet:last-child{page-break-after:auto}}
 </style>
 </head>
 <body class="{% if color_mode == 'black_white' %}black-white{% endif %}">
-<main class="sheet"><div class="content">
+<main class="sheet">
+  <div class="topline"></div>
   <header class="identity">
-    <div>{% if report.school_info.logo_url %}<img class="logo" src="{{ report.school_info.logo_url }}" alt="School logo">{% else %}<div class="logo-placeholder">SCHOOL<br>CREST</div>{% endif %}</div>
-    <div>
-      <h1 class="school-name">{{ report.school_info.school_name }}</h1>
-      <div class="school-contact">
-        {{ report.school_info.school_address }}
-        {% if report.school_info.school_phone %}<br>Telephone: {{ report.school_info.school_phone }}{% endif %}
-        {% if report.school_info.school_email %} &nbsp; | &nbsp; Email: {{ report.school_info.school_email }}{% endif %}
-      </div>
-    </div>
+    <div>{% if report.school_info.logo_url %}<img class="logo" src="{{ report.school_info.logo_url }}" alt="School logo">{% else %}<div class="logo-placeholder">SCHOOL<br>LOGO</div>{% endif %}</div>
+    <div><p class="motto">KNOWLEDGE · CHARACTER · SERVICE</p><h1 class="school-name">{{ report.school_info.school_name }}</h1><p class="contact">{% if report.school_info.school_address %}{{ report.school_info.school_address }}{% endif %}{% if report.school_info.school_phone %} &nbsp; • &nbsp; {{ report.school_info.school_phone }}{% endif %}{% if report.school_info.school_email %} &nbsp; • &nbsp; {{ report.school_info.school_email }}{% endif %}</p></div>
+    <div class="meta"><strong>OFFICIAL REPORT</strong><b>{{ report.academic_context.session }}</b><span>{{ report.academic_context.term }}</span></div>
   </header>
+  <section class="banner"><div><span class="banner-kicker">STUDENT ASSESSMENT RECORD</span><h1>STUDENT ACADEMIC REPORT</h1></div><div class="banner-term"><span>TERM</span><strong>{{ report.academic_context.term }}</strong></div></section>
 
-  <section class="exam-banner">
-    <h1>{{ report.academic_context.exam_title }}</h1>
-    <div class="exam-date">RESULT DATE: {{ report.academic_context.report_date }}</div>
-  </section>
-
-  <h2 class="section-title">Student Information</h2>
-  <section class="student-panel">
-    <div class="student-grid">
-      <div class="field-label">Student Name</div><div class="field-value">{{ report.student_info.full_name }}</div>
-      <div class="field-label">Admission No.</div><div class="field-value">{{ report.student_info.admission_number }}</div>
-      <div class="field-label">Class</div><div class="field-value">{{ report.academic_context.class }}</div>
-      <div class="field-label">Class Arm</div><div class="field-value">{{ report.academic_context.class_arm|default:"—" }}</div>
-      <div class="field-label">Gender</div><div class="field-value">{{ report.student_info.gender }}</div>
-      <div class="field-label">Age</div><div class="field-value">{{ report.student_info.age|default:"—" }}</div>
-      <div class="field-label">Class Teacher</div><div class="field-value">{{ report.academic_context.class_teacher|default:"—" }}</div>
-      <div class="field-label">Date of Birth</div><div class="field-value">{{ report.student_info.date_of_birth|default:"—" }}</div>
-      <div class="field-label">Attendance</div><div class="field-value">{% if report.attendance.is_recorded %}{{ report.attendance.days_present }} / {{ report.attendance.total_school_days }} days present{% else %}Not recorded{% endif %}</div>
-      <div class="field-label">Days Absent</div><div class="field-value">{{ report.attendance.days_absent|default:"—" }}</div>
+  <section class="section"><h2 class="section-title"><span class="num">01</span> STUDENT INFORMATION</h2>
+    <div class="student"><div class="student-grid">
+      <div class="field wide"><label>STUDENT'S FULL NAME</label><strong>{{ report.student_info.full_name }}</strong></div><div class="field"><label>ADMISSION NUMBER</label><strong>{{ report.student_info.admission_number }}</strong></div>
+      <div class="field"><label>CLASS</label><strong>{{ report.academic_context.class }}</strong></div><div class="field"><label>CLASS ARM</label><strong>{{ report.academic_context.class_arm|default:'—' }}</strong></div><div class="field"><label>GENDER</label><strong>{{ report.student_info.gender }}</strong></div>
+      <div class="field"><label>DATE OF BIRTH</label><strong>{{ report.student_info.date_of_birth|default:'—' }}</strong></div><div class="field"><label>AGE</label><strong>{{ report.student_info.age|default:'—' }}</strong></div><div class="field"><label>CLASS TEACHER</label><strong>{{ report.academic_context.class_teacher|default:'—' }}</strong></div>
     </div>
-    <div>{% if report.student_info.passport_photo_url %}<img class="passport" src="{{ report.student_info.passport_photo_url }}" alt="Student passport photograph">{% else %}<div class="photo-placeholder">PASSPORT<br>PHOTO</div>{% endif %}</div>
-  </section>
-
-  <h2 class="section-title">Overall Performance</h2>
-  <section class="summary">
-    <div class="summary-card"><span class="summary-label">Total Marks Obtained</span><span class="summary-value">{{ report.performance_summary.total_score }}</span></div>
-    <div class="summary-card"><span class="summary-label">Overall Average</span><span class="summary-value">{{ report.performance_summary.average_score }}%</span></div>
-    <div class="summary-card"><span class="summary-label">Overall Rank</span><span class="summary-value">{{ report.performance_summary.rank_display|default:"—" }}</span></div>
-    <div class="summary-card"><span class="summary-label">Subjects Offered</span><span class="summary-value">{{ report.performance_summary.subjects_offered }}</span></div>
-  </section>
-
-  <h2 class="section-title">Academic Results</h2>
-  <table class="subjects">
-    <thead><tr><th>No.</th><th>Subject</th><th>C.A</th><th>Exam</th><th>Mark<br>Obtained</th><th>Min Score<br>Obtained</th><th>Max Score<br>Obtained</th><th>Grade</th><th>Remarks</th></tr></thead>
-    <tbody>
-      {% for subject in report.subjects %}
-      <tr>
-        <td>{{ forloop.counter }}</td><td>{{ subject.subject_name }}{% if subject.exemption_adjusted %} *{% endif %}</td><td>{{ subject.ca_score|default:"—" }}</td>
-        <td>{{ subject.exam_score|default:"—" }}</td><td>{{ subject.total_score|default:"—" }}</td>
-        <td>{{ subject.min_score|default:"—" }}</td><td>{{ subject.max_score|default:"—" }}</td>
-        <td class="grade">{{ subject.grade|default:"—" }}</td><td class="remark">{{ subject.teacher_remark|default:"—" }}</td>
-      </tr>
-      {% empty %}<tr><td colspan="9">No subject results are available.</td></tr>{% endfor %}
-    </tbody>
-  </table>
-  {% if report.has_reconciliation_warning %}
-  <p class="reconciliation-warning">RESULT RECONCILIATION WARNING: One or more subject breakdowns do not reconcile with the saved result totals. Do not publish until the results are reviewed and recomputed.</p>
-  {% endif %}
-  {% if report.has_exemption_adjustment %}
-  <p class="exemption-note">EXEMPTION ADJUSTMENT: An asterisk (*) marks a subject whose CA and examination contributions were proportionally adjusted after an assessment exemption.</p>
-  {% endif %}
-
-  <section class="assessment-grid">
-    <table class="trait-table">
-      <thead><tr><th colspan="2">AFFECTIVE ASSESSMENT</th></tr><tr><th>Trait</th><th>Rating</th></tr></thead>
-      <tbody>{% for item in report.affective_assessment %}<tr><td>{{ item.trait }}</td><td>{{ item.rating|default:"" }}</td></tr>{% endfor %}</tbody>
-    </table>
-    <table class="trait-table">
-      <thead><tr><th colspan="2">PSYCHOMOTOR ASSESSMENT</th></tr><tr><th>Trait</th><th>Rating</th></tr></thead>
-      <tbody>{% for item in report.psychomotor_assessment %}<tr><td>{{ item.trait }}</td><td>{{ item.rating|default:"" }}</td></tr>{% endfor %}</tbody>
-    </table>
-  </section>
-
-  <h2 class="section-title">Class Teacher's Remark</h2>
-  <section class="teacher-remark {% if not report.remarks_and_approval.teacher_remarks %}empty{% endif %}">
-    {{ report.remarks_and_approval.teacher_remarks|default:"" }}
-  </section>
-
-  <section class="resumption"><strong>NEXT TERM RESUMPTION:</strong><span>{{ report.academic_context.next_term_resumption_date|default:"To be announced" }}</span></section>
-
-  <section class="signatures">
-    <div class="signature">
-      <div class="role">PRINCIPAL</div>
-      {% if report.school_info.principal_signature_url %}<img src="{{ report.school_info.principal_signature_url }}" alt="Principal signature">{% else %}<div class="signature-space"></div>{% endif %}
-      <div class="signature-name">{{ report.school_info.principal_name|default:" " }}</div>
-      <div class="signature-caption">PRINCIPAL</div>
-    </div>
-    <div class="signature">
-      <div class="role">EXAMINATION COMMITTEE CHAIRMAN</div>
-      {% if report.school_info.chairman_signature_url %}<img src="{{ report.school_info.chairman_signature_url }}" alt="Examination committee chairman signature">{% else %}<div class="signature-space"></div>{% endif %}
-      <div class="signature-name">{{ report.school_info.chairman_name|default:" " }}</div>
-      <div class="signature-caption">EXAMINATION COMMITTEE CHAIRMAN</div>
+    <aside class="attendance"><div><span>School Days</span><b>{{ report.attendance.total_school_days|default:'—' }}</b></div><div><span>Days Present</span><b>{{ report.attendance.days_present|default:'—' }}</b></div><div><span>Days Absent</span><b>{{ report.attendance.days_absent|default:'—' }}</b></div></aside>
+    {% if report.student_info.passport_photo_url %}<img class="passport" src="{{ report.student_info.passport_photo_url }}" alt="Student passport photograph">{% else %}<div class="passport-placeholder">PASSPORT<br>PHOTO</div>{% endif %}
     </div>
   </section>
-  <footer class="footer">
-    <span>{{ report.school_info.school_name }}</span>
-    {% if report.school_info.principal_stamp_url %}<img class="principal-stamp" src="{{ report.school_info.principal_stamp_url }}" alt="Official principal stamp">{% else %}<span></span>{% endif %}
-    <span>OFFICIAL ACADEMIC RECORD</span>
-  </footer>
-</div></main>
+
+  <section class="section"><div class="section-heading"><h2 class="section-title"><span class="num">02</span> ACADEMIC PERFORMANCE</h2><small>ASSESSMENT RESULTS</small></div>
+    {% if report.has_reconciliation_warning %}<p class="warning">RESULT RECONCILIATION WARNING: One or more subject breakdowns do not reconcile with saved result totals.</p>{% endif %}
+    {% if report.has_exemption_adjustment %}<p class="exemption">* Approved assessment exemption; the remaining assessment contributions were proportionally adjusted.</p>{% endif %}
+    <table class="subjects"><thead><tr><th>S/N</th><th>SUBJECT</th><th>CA</th><th>EXAM</th><th>MARK<br>OBTAINED</th><th>MIN<br>MARK</th><th>MAX<br>MARK</th><th>POSITION</th><th>GRADE</th><th>REMARK</th></tr></thead><tbody>
+      {% for subject in report.subjects %}<tr><td>{{ forloop.counter }}</td><td class="subject-name">{{ subject.subject_name }}{% if subject.exemption_adjusted %} *{% endif %}</td><td>{{ subject.ca_score|default:'—' }}</td><td>{{ subject.exam_score|default:'—' }}</td><td class="subject-total">{{ subject.total_score|default:'—' }}</td><td>{{ subject.min_score|default:'—' }}</td><td>{{ subject.max_score|default:'—' }}</td><td>{{ subject.subject_position|default:'—' }}</td><td class="grade">{{ subject.grade|default:'—' }}</td><td class="subject-remark">{{ subject.teacher_remark|default:'—' }}</td></tr>{% empty %}<tr><td colspan="10">No subject results are available.</td></tr>{% endfor %}
+    </tbody></table>
+    {% widthratio report.performance_summary.subjects_offered 1 100 as maximum_possible_total %}
+    <div class="metrics">
+      <div class="metric"><label>Total Marks Obtained</label><strong>{{ report.performance_summary.total_score }}</strong></div>
+      <div class="metric"><label>Maximum Possible Total</label><strong>{{ maximum_possible_total }}</strong></div>
+      <div class="metric highlight"><label>Overall Average</label><strong>{{ report.performance_summary.average_score }}%</strong></div>
+      <div class="metric"><label>Overall Grade</label><strong>{{ report.performance_summary.overall_grade|default:'—' }}</strong></div>
+      <div class="metric"><label>Overall Class Position</label><strong>{% if report.performance_summary.class_position %}{{ report.performance_summary.class_position }} of {{ report.performance_summary.total_students_in_class }}{% elif report.performance_summary.arm_position %}Arm {{ report.performance_summary.arm_position }}{% else %}—{% endif %}</strong></div>
+      <div class="metric"><label>Subjects Offered</label><strong>{{ report.performance_summary.subjects_offered }}</strong></div>
+    </div>
+  </section>
+
+  <div class="assessments">
+    <section class="section"><h2 class="section-title"><span class="num">03</span> AFFECTIVE ASSESSMENT</h2><p class="subtitle">Personal conduct and social development</p><table class="traits"><thead><tr><th>S/N</th><th>BEHAVIOURAL TRAIT</th><th>RATING</th></tr></thead><tbody>{% for item in report.affective_assessment %}<tr><td>{{ forloop.counter }}</td><td>{{ item.trait }}</td><td>{{ item.rating|default:'—' }}</td></tr>{% endfor %}</tbody></table></section>
+    <section class="section"><h2 class="section-title"><span class="num">04</span> PSYCHOMOTOR ASSESSMENT</h2><p class="subtitle">Practical, creative and physical development</p><table class="traits"><thead><tr><th>S/N</th><th>BEHAVIOURAL TRAIT</th><th>RATING</th></tr></thead><tbody>{% for item in report.psychomotor_assessment %}<tr><td>{{ forloop.counter }}</td><td>{{ item.trait }}</td><td>{{ item.rating|default:'—' }}</td></tr>{% endfor %}</tbody></table><p class="rating-scale"><strong>RATING SCALE</strong> &nbsp; 1 Poor &nbsp; 2 Fair &nbsp; 3 Good &nbsp; 4 Very Good &nbsp; 5 Excellent</p></section>
+  </div>
+
+  <section class="section"><h2 class="section-title"><span class="num">05</span> CLASS TEACHER'S REMARK</h2><p class="remark">{{ report.remarks_and_approval.teacher_remarks|default:' ' }}</p>
+    <div class="teacher-meta"><div><label>CLASS TEACHER'S NAME</label><strong>{{ report.academic_context.class_teacher|default:'—' }}</strong></div><div><label>SIGNATURE</label><span class="signature-line"></span></div><div><label>DATE</label><strong>{{ report.academic_context.report_date }}</strong></div></div>
+  </section>
+
+  <section class="section"><h2 class="section-title"><span class="num">06</span> OFFICIAL APPROVAL</h2><div class="approval-grid">
+    <div class="approval"><div class="approval-head"><span>REVIEWED &amp; ENDORSED BY · PRINCIPAL</span><b>01</b></div><div class="approval-content"><div class="approval-sign">{% if report.school_info.principal_signature_url %}<img src="{{ report.school_info.principal_signature_url }}" alt="Principal signature">{% endif %}</div><strong>{{ report.school_info.principal_name }}</strong><small>PRINCIPAL</small></div>{% if report.school_info.principal_stamp_url %}<img class="principal-stamp" src="{{ report.school_info.principal_stamp_url }}" alt="Official principal stamp">{% endif %}</div>
+    <div class="approval chairman"><div class="approval-head"><span>CERTIFIED &amp; APPROVED BY · EXAMINATION COMMITTEE</span><b>02</b></div><div class="approval-content"><div class="approval-sign">{% if report.school_info.chairman_signature_url %}<img src="{{ report.school_info.chairman_signature_url }}" alt="Chairman signature">{% endif %}</div><strong>{{ report.school_info.chairman_name }}</strong><small>CHAIRMAN, EXAMINATION COMMITTEE</small></div>{% if report.school_info.chairman_approval_stamp_url %}<img class="chairman-approved-stamp" src="{{ report.school_info.chairman_approval_stamp_url }}" alt="Chairman approved examination committee stamp">{% endif %}</div>
+  </div></section>
+
+  <section class="verify"><div class="verify-main"><b class="verify-icon">✓</b><span><strong>ACADEMIC RECORD VERIFICATION</strong><small>This report is valid only when duly signed and stamped by the authorised school officials above.</small></span></div><div class="verify-date"><label>DATE ISSUED</label><strong>{{ report.academic_context.report_date }}</strong><label>STATUS</label><strong>{{ report.remarks_and_approval.status }}</strong></div></section>
+  <footer class="footer"><span>{{ report.school_info.school_name }}</span><span>Next Term Resumption: {{ report.academic_context.next_term_resumption_date|default:"To be announced" }}</span><span>Official Academic Report</span></footer>
+</main>
 </body>
 </html>

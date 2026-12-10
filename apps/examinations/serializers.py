@@ -345,6 +345,12 @@ class ClassResultWorkflowSerializer(serializers.Serializer):
     reason = serializers.CharField(required=False, allow_blank=True)
 
 
+class ClassResultComputationResetSerializer(serializers.Serializer):
+    academic_term = serializers.UUIDField(required=True)
+    class_obj = serializers.UUIDField(required=True)
+    reason = serializers.CharField(required=True, allow_blank=False, trim_whitespace=True, min_length=10, max_length=1000)
+
+
 class StudentResultSerializer(serializers.ModelSerializer):
     student_id = serializers.ReadOnlyField(source='student_enrollment.student.id')
     admission_number = serializers.ReadOnlyField(source='student_enrollment.student.user.login_id')
