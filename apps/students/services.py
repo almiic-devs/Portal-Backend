@@ -878,15 +878,35 @@ def submit_enrollment_subject_selection(enrollment, submitted_by=None):
 
 @transaction.atomic
 def confirm_enrollment_subject_selection(enrollment, admin_user=None):
-    """Administrator confirmation after reviewing a submitted combination."""
-    selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
-    validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
-    if not enrollment.subjects_submitted:
+    """Administrator-confirm a valid submitted, draft or system-inherited combination."""
+    if enrollment.status not in [
+        StudentEnrollment.EnrollmentStatus.ENROLLED,
+        StudentEnrollment.EnrollmentStatus.REPEATING,
+    ]:
+        raise ValidationError('Only active or repeating enrollments can have subject registrations confirmed.')
+
+    was_submitted = bool(enrollment.subjects_submitted)
+    selected_ids = list(
+        enrollment.subject_registrations.values_list(
+            'class_subject__subject_id', flat=True
+        )
+    )
+    # This is the same strict validation used for student submission. An
+    # inherited-only combination can be confirmed when it already satisfies
+    # compulsory subjects, track rules, choice-group minimums and class minimums.
+    validate_enrollment_subject_selection(
+        enrollment, selected_ids, for_submission=True
+    )
+
+    if not was_submitted:
+        # The administrator is accepting the existing inherited/draft selection
+        # on behalf of the student so it can enter the protected result workflow.
         enrollment.subjects_submitted = True
         enrollment.subjects_submitted_at = timezone.now()
     enrollment.subjects_confirmed = True
     enrollment.save(update_fields=[
-        'subjects_submitted', 'subjects_submitted_at', 'subjects_confirmed', 'updated_at'
+        'subjects_submitted', 'subjects_submitted_at',
+        'subjects_confirmed', 'updated_at',
     ])
 
     if admin_user is not None:
@@ -895,13 +915,22 @@ def confirm_enrollment_subject_selection(enrollment, admin_user=None):
         log_audit_event(
             action=AuditAction.UPDATE,
             category=AuditCategory.STUDENTS,
-            description=f"Confirmed the subject registration for {enrollment.student} in {enrollment.academic_session.name}.",
+            description=(
+                f"Administrator confirmed the {'student-submitted' if was_submitted else 'inherited or unsubmitted'} "
+                f"subject combination for {enrollment.student} in {enrollment.academic_session.name}."
+            ),
             actor=admin_user,
             affected_object=enrollment,
             metadata={
                 'enrollment_id': str(enrollment.id),
                 'student_id': str(enrollment.student_id),
                 'academic_track': enrollment.academic_track,
+                'was_submitted_before_confirmation': was_submitted,
+                'confirmation_source': (
+                    'STUDENT_SUBMITTED' if was_submitted
+                    else 'ADMIN_CONFIRMED_UNSUBMITTED'
+                ),
+                'selected_subject_ids': [str(value) for value in selected_ids],
             },
         )
     return enrollment

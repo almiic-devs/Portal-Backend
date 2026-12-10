@@ -1542,7 +1542,10 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             )
             return HttpResponse(html, content_type='text/html; charset=utf-8')
 
-        payload.pop('_media_paths', None)
+        # The public JSON preview keeps the SVG data URL, but must not expose
+        # private FieldFile objects or raw PNG bytes used only by PDF rendering.
+        payload.pop('_media_files', None)
+        payload.pop('_media_paths', None)  # Backward compatibility with older payloads.
         return Response({
             "success": True,
             "data": payload,

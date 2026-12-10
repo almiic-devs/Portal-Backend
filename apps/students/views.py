@@ -958,10 +958,10 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 academic_session=enrollment.academic_session,
                 class_obj=enrollment.class_obj,
             ).select_related('subject').order_by('display_order', 'subject__name')
-            if not is_admin:
-                links = [link for link in links if link.is_available_for_track(enrollment.academic_track)]
-            else:
-                links = list(links)
+            # Return the complete class/session curriculum to every portal.
+            # Track-ineligible and inactive offerings are labelled below and
+            # remain non-selectable; server-side validation still enforces eligibility.
+            links = list(links)
             minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track, enrollment.academic_session)
             return Response({
                 'enrollment_id': str(enrollment.id),
@@ -986,6 +986,8 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                         'choice_group': link.choice_group,
                         'choice_group_min_select': link.choice_group_min_select,
                         'choice_group_max_select': link.choice_group_max_select,
+                        'is_class_subject_active': link.is_active,
+                        'is_subject_active': link.subject.is_active,
                         'is_active': link.is_active and link.subject.is_active,
                         'is_selected': link.subject_id in selected_ids,
                     }
@@ -1115,8 +1117,17 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
     )
     def subject_approval_queue(self, request):
-        """Return submitted, unconfirmed registrations for administrative bulk review."""
-        queryset = self.get_queryset().filter(subjects_submitted=True, subjects_confirmed=False)
+        """Return every active, unconfirmed registration, including inherited subjects."""
+        from apps.academics.models import ClassSubject
+
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        queryset = self.get_queryset().filter(
+            status__in=active_statuses,
+            subjects_confirmed=False,
+        )
         for param, field in (
             ('academic_session', 'academic_session_id'),
             ('class_obj', 'class_obj_id'),
@@ -1126,16 +1137,72 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             value = request.query_params.get(param)
             if value:
                 queryset = queryset.filter(**{field: value})
+
+        enrollments = list(
+            queryset.select_related(
+                'student__user', 'academic_session', 'class_obj', 'class_arm'
+            ).prefetch_related(
+                'subject_registrations__class_subject__subject'
+            ).order_by(
+                'class_obj__display_order',
+                'class_obj__name',
+                'class_arm__name',
+                'student__last_name',
+                'student__first_name',
+            )
+        )
+
+        # Load each class/session curriculum once, then reuse it for all
+        # students in that scope.
+        curriculum_cache = {}
         rows = []
-        from .services import validate_enrollment_subject_selection
-        for enrollment in queryset.select_related('student__user', 'academic_session', 'class_obj', 'class_arm').prefetch_related('subject_registrations__class_subject__subject'):
-            selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
+        for enrollment in enrollments:
+            registration_rows = list(enrollment.subject_registrations.all())
+            selected_ids = {
+                row.class_subject.subject_id for row in registration_rows
+            }
+            scope_key = (
+                enrollment.academic_session_id,
+                enrollment.class_obj_id,
+            )
+            if scope_key not in curriculum_cache:
+                curriculum_cache[scope_key] = list(
+                    ClassSubject.objects.filter(
+                        academic_session_id=enrollment.academic_session_id,
+                        class_obj_id=enrollment.class_obj_id,
+                    ).select_related('subject').order_by(
+                        'display_order', 'subject__name'
+                    )
+                )
+            curriculum_links = curriculum_cache[scope_key]
+
+            required_subject_ids = {
+                link.subject_id
+                for link in curriculum_links
+                if link.is_active
+                and link.subject.is_active
+                and link.is_available_for_track(enrollment.academic_track)
+                and link.is_required_for_track(enrollment.academic_track)
+            }
+
+            if enrollment.subjects_submitted:
+                registration_source = 'STUDENT_SUBMITTED'
+            elif selected_ids and selected_ids == required_subject_ids:
+                registration_source = 'SYSTEM_INHERITED'
+            elif selected_ids:
+                registration_source = 'UNSUBMITTED_DRAFT'
+            else:
+                registration_source = 'AWAITING_SELECTION'
+
             try:
-                validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
+                validate_enrollment_subject_selection(
+                    enrollment, selected_ids, for_submission=True
+                )
                 valid, errors = True, []
             except DjangoValidationError as exc:
                 valid = False
                 errors = list(getattr(exc, 'messages', []))
+
             rows.append({
                 'enrollment_id': str(enrollment.id),
                 'student_id': str(enrollment.student_id),
@@ -1148,19 +1215,44 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 'class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
                 'class_arm_name': enrollment.class_arm.name if enrollment.class_arm_id else None,
                 'academic_track': enrollment.academic_track,
+                'subjects_submitted': enrollment.subjects_submitted,
+                'subjects_confirmed': enrollment.subjects_confirmed,
+                'registration_source': registration_source,
                 'selected_subject_count': len(selected_ids),
                 'subjects': [
                     row.class_subject.subject.name
-                    for row in enrollment.subject_registrations.select_related('class_subject__subject').all()
+                    for row in registration_rows
+                ],
+                'curriculum_subjects': [
+                    {
+                        'subject_id': str(link.subject_id),
+                        'name': link.subject.name,
+                        'code': link.subject.code,
+                        'is_available_for_track': link.is_available_for_track(enrollment.academic_track),
+                        'is_compulsory': link.is_required_for_track(enrollment.academic_track),
+                        'is_compulsory_for_all': link.is_compulsory,
+                        'required_for_tracks': link.required_for_tracks or [],
+                        'available_tracks': link.available_tracks or [],
+                        'is_class_subject_active': link.is_active,
+                        'is_subject_active': link.subject.is_active,
+                        'is_active': link.is_active and link.subject.is_active,
+                        'is_selected': link.subject_id in selected_ids,
+                        'choice_group': link.choice_group,
+                        'choice_group_min_select': link.choice_group_min_select,
+                        'choice_group_max_select': link.choice_group_max_select,
+                    }
+                    for link in curriculum_links
                 ],
                 'submitted_at': enrollment.subjects_submitted_at,
                 'is_valid': valid,
                 'validation_errors': errors,
             })
+
         return Response({
             'count': len(rows),
             'valid_count': sum(1 for row in rows if row['is_valid']),
             'exception_count': sum(1 for row in rows if not row['is_valid']),
+            'inherited_count': sum(1 for row in rows if row['registration_source'] == 'SYSTEM_INHERITED'),
             'results': rows,
         })
 
@@ -1172,10 +1264,19 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
     )
     @transaction.atomic
     def bulk_confirm_subjects(self, request):
-        """Confirm all valid submitted registrations matching the supplied scope."""
+        """Confirm all valid pending registrations matching the supplied scope."""
         from .services import validate_enrollment_subject_selection, confirm_enrollment_subject_selection
         enrollment_ids = request.data.get('enrollment_ids')
-        queryset = self.get_queryset().filter(subjects_submitted=True, subjects_confirmed=False)
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        # Administrator confirmation may complete a valid system-inherited
+        # combination even when the student/parent has not submitted it.
+        queryset = self.get_queryset().filter(
+            status__in=active_statuses,
+            subjects_confirmed=False,
+        )
         if enrollment_ids is not None:
             if not isinstance(enrollment_ids, list) or not enrollment_ids:
                 raise ValidationError({'enrollment_ids': 'Provide a non-empty list of enrollment IDs.'})
@@ -1193,12 +1294,7 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             if not request.data.get('academic_session'):
                 raise ValidationError({'academic_session': 'Select an academic session before bulk confirmation.'})
         confirmed_ids, exceptions = [], []
-        # Lock only the enrollment row. Locking every table pulled in by
-        # select_related() can make PostgreSQL attempt FOR UPDATE on nullable
-        # joins (for example, optional relations reachable from Student), which
-        # PostgreSQL rejects. The related rows are loaded for display/validation
-        # but do not need to be locked by this bulk confirmation operation.
-        for enrollment in queryset.select_for_update(of=('self',)).select_related('student', 'academic_session'):
+        for enrollment in queryset.select_for_update().select_related('student', 'academic_session'):
             selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
             try:
                 validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
@@ -1206,6 +1302,10 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                 exceptions.append({
                     'enrollment_id': str(enrollment.id),
                     'student': str(enrollment.student),
+                    'registration_source': (
+                        'STUDENT_SUBMITTED' if enrollment.subjects_submitted
+                        else 'ADMIN_REVIEW_REQUIRED'
+                    ),
                     'errors': list(getattr(exc, 'messages', [])),
                 })
                 continue
