@@ -3,7 +3,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from apps.academics.models import AcademicSession, AcademicTerm, SchoolSettings
 from apps.dashboard.services.dashboard_services import get_parent_guardian_links_queryset
-from apps.examinations.models import ResultWorkflowStatus, StudentResult, StudentTermSummary
+from apps.examinations.models import ResultWorkflowStatus, StudentResult, StudentTermSummary, ResultPublicationHold
 from apps.staff.models import TeacherAssignment
 from apps.students.models import StudentEnrollment
 
@@ -91,15 +91,21 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
             student_enrollment_id=OuterRef('student_enrollment_id'),
             academic_term_id=OuterRef('academic_term_id'),
         ).exclude(status__in=published_states)
+        active_publication_hold = ResultPublicationHold.objects.filter(
+            student_id=OuterRef('student_enrollment__student_id'),
+            academic_term_id=OuterRef('academic_term_id'),
+            status=ResultPublicationHold.Status.ACTIVE,
+        )
         published_summaries_qs = (
             StudentTermSummary.objects.filter(
                 student_enrollment__student_id__in=target_student_ids,
                 status__in=published_states,
             )
             .annotate(
-                _has_unpublished_subject_results=Exists(unpublished_subject_results)
+                _has_unpublished_subject_results=Exists(unpublished_subject_results),
+                _has_active_publication_hold=Exists(active_publication_hold),
             )
-            .filter(_has_unpublished_subject_results=False)
+            .filter(_has_unpublished_subject_results=False, _has_active_publication_hold=False)
             .select_related(
                 'student_enrollment__academic_session',
                 'student_enrollment__class_obj',
@@ -117,6 +123,8 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
                 student_enrollment__student_id__in=target_student_ids,
                 status__in=published_states,
             )
+            .annotate(_has_active_publication_hold=Exists(active_publication_hold))
+            .filter(_has_active_publication_hold=False)
             .select_related('subject')
             .order_by('subject__name')
         )

@@ -32,6 +32,7 @@ urlpatterns = [
     path('api/v1/timetables/', include('apps.timetables.urls')),
     path('api/v1/examinations/', include('apps.examinations.urls')),
     path('api/v1/audit/', include('apps.audit.urls')),
+    path('api/v1/communications/', include('apps.communications.urls')),
 
     path('api/v1/profile/', include('apps.dashboard.profile_urls')),
     path('api/v1/dashboard/', include('apps.dashboard.urls')),

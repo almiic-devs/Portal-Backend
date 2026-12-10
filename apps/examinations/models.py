@@ -715,3 +715,37 @@ class ResultWorkflowAudit(TimeStampedUUIDModel):
     def __str__(self) -> str:
         subj = f" ({self.subject.code})" if self.subject else ""
         return f"{self.class_obj.name}{subj}: {self.previous_status} -> {self.new_status} by {self.performed_by}"
+
+class ResultPublicationHold(TimeStampedUUIDModel):
+    """A term-specific access restriction; never changes or deletes academic results."""
+    class Status(models.TextChoices):
+        ACTIVE = 'ACTIVE', 'Active'
+        RELEASED = 'RELEASED', 'Released'
+
+    class ReasonCode(models.TextChoices):
+        FINANCIAL = 'FINANCIAL', 'Outstanding financial obligation'
+        DISCIPLINARY = 'DISCIPLINARY', 'Disciplinary restriction'
+        DOCUMENTATION = 'DOCUMENTATION', 'Outstanding documentation'
+        ADMINISTRATIVE = 'ADMINISTRATIVE', 'Administrative review'
+        OTHER = 'OTHER', 'Other'
+
+    student = models.ForeignKey('students.Student', on_delete=models.PROTECT, related_name='result_publication_holds')
+    academic_term = models.ForeignKey(AcademicTerm, on_delete=models.PROTECT, related_name='result_publication_holds')
+    reason_code = models.CharField(max_length=24, choices=ReasonCode.choices)
+    reason = models.TextField(max_length=1000)
+    administrative_notes = models.TextField(blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.ACTIVE, db_index=True)
+    placed_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, related_name='placed_result_publication_holds')
+    released_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.PROTECT, null=True, blank=True, related_name='released_result_publication_holds')
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        constraints = [models.UniqueConstraint(
+            fields=['student', 'academic_term'], condition=models.Q(status='ACTIVE'),
+            name='uniq_active_student_term_result_hold',
+        )]
+        indexes = [models.Index(fields=['academic_term', 'status'], name='result_hold_term_status_idx')]
+
+    def __str__(self):
+        return f'{self.student} — {self.academic_term} ({self.status})'

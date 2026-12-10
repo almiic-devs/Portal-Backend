@@ -40,6 +40,7 @@ from .models import (
     ResultWorkflowAudit,
     ScoreCorrectionRequest,
     ResultWorkflowStatus,
+    ResultPublicationHold,
 )
 from .serializers import (
     ExaminationSerializer,
@@ -62,6 +63,8 @@ from .serializers import (
     ScoreEntryComponentsQuerySerializer,
     ReportCardAssessmentUpdateSerializer,
     BulkReportCardAssessmentSerializer,
+    ResultPublicationHoldSerializer,
+    BulkResultPublicationHoldSerializer,
 )
 from .schemas import (
     BulkScoreEntryResponseSerializer,
@@ -953,16 +956,28 @@ class StudentResultViewSet(viewsets.ReadOnlyModelViewSet):
             return qs.filter(assignment_scope)
 
         if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
-            return qs.filter(
+            active_holds = ResultPublicationHold.objects.filter(
+                student_id=OuterRef('student_enrollment__student_id'),
+                academic_term_id=OuterRef('academic_term_id'),
+                status=ResultPublicationHold.Status.ACTIVE,
+            )
+            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
                 student_enrollment__student=user.student_profile,
-                status__in=published_states
+                status__in=published_states,
+                _has_active_publication_hold=False,
             )
 
         if has_role(user, 'PARENT'):
             linked_students = StudentGuardian.objects.filter(guardian=user).values_list('student_id', flat=True)
-            return qs.filter(
+            active_holds = ResultPublicationHold.objects.filter(
+                student_id=OuterRef('student_enrollment__student_id'),
+                academic_term_id=OuterRef('academic_term_id'),
+                status=ResultPublicationHold.Status.ACTIVE,
+            )
+            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
                 student_enrollment__student_id__in=linked_students,
-                status__in=published_states
+                status__in=published_states,
+                _has_active_publication_hold=False,
             )
 
         return qs.none()
@@ -1042,16 +1057,28 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             return qs.filter(assignment_scope)
 
         if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
-            return qs.filter(
+            active_holds = ResultPublicationHold.objects.filter(
+                student_id=OuterRef('student_enrollment__student_id'),
+                academic_term_id=OuterRef('academic_term_id'),
+                status=ResultPublicationHold.Status.ACTIVE,
+            )
+            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
                 student_enrollment__student=user.student_profile,
-                status__in=published_states
+                status__in=published_states,
+                _has_active_publication_hold=False,
             )
 
         if has_role(user, 'PARENT'):
             linked_students = StudentGuardian.objects.filter(guardian=user).values_list('student_id', flat=True)
-            return qs.filter(
+            active_holds = ResultPublicationHold.objects.filter(
+                student_id=OuterRef('student_enrollment__student_id'),
+                academic_term_id=OuterRef('academic_term_id'),
+                status=ResultPublicationHold.Status.ACTIVE,
+            )
+            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
                 student_enrollment__student_id__in=linked_students,
-                status__in=published_states
+                status__in=published_states,
+                _has_active_publication_hold=False,
             )
 
         return qs.none()
@@ -1667,3 +1694,165 @@ class ResultWorkflowAuditViewSet(viewsets.ReadOnlyModelViewSet):
     filterset_fields = ['academic_session', 'academic_term', 'class_obj', 'class_arm', 'subject', 'new_status']
     ordering_fields = ['created_at']
     pagination_class = ResultWorkflowAuditPagination
+
+class ResultPublicationHoldViewSet(viewsets.ModelViewSet):
+    """Admin-managed, student-term-specific result access holds."""
+    serializer_class = ResultPublicationHoldSerializer
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+    http_method_names = ['get', 'post', 'head', 'options']
+    filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
+    filterset_fields = ['academic_term', 'status', 'reason_code']
+    search_fields = ['student__first_name', 'student__last_name', 'student__user__login_id']
+    ordering_fields = ['created_at', 'released_at']
+
+    def get_queryset(self):
+        return ResultPublicationHold.objects.select_related(
+            'student__user', 'academic_term__session', 'placed_by', 'released_by'
+        ).all()
+
+    @transaction.atomic
+    def perform_create(self, serializer):
+        from apps.students.models import StudentEnrollment, StudentGuardian, Student
+        from apps.communications.models import NotificationCategory
+        from apps.communications.services import notify_users
+        student = Student.objects.select_for_update().get(pk=serializer.validated_data['student'].pk)
+        term = serializer.validated_data['academic_term']
+        if not StudentEnrollment.objects.filter(
+            student=student, academic_session=term.session,
+        ).exists():
+            raise ValidationError({'student': 'The student does not have an enrollment in the academic session for this term.'})
+        if ResultPublicationHold.objects.filter(student=student, academic_term=term, status=ResultPublicationHold.Status.ACTIVE).exists():
+            raise ValidationError({'detail': 'An active publication hold already exists for this student and term.'})
+        hold = serializer.save(placed_by=self.request.user)
+        guardian_ids = list(StudentGuardian.objects.filter(
+            student=student, receives_notifications=True, guardian__is_active=True
+        ).values_list('guardian_id', flat=True))
+        neutral_message = f'Access to the academic report for {term.get_name_display()} ({term.session.name}) is currently unavailable. Please contact the school office.'
+        already_published = StudentTermSummary.objects.filter(
+            student_enrollment__student=student, academic_term=term,
+            status__in=[ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED],
+        ).exists()
+        if already_published:
+            already_published = StudentTermSummary.objects.filter(
+                student_enrollment__student=student, academic_term=term,
+                status__in=[ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED],
+            ).exists()
+            if already_published:
+                notify_users(
+                    [student.user_id], event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+                    title='Result access temporarily restricted', message=neutral_message,
+                    target_url='/student/results', idempotency_prefix=f'RESULT_HOLD:{hold.pk}:STUDENT',
+                )
+                notify_users(
+                    guardian_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+                    title="A linked student's result is temporarily unavailable", message=neutral_message,
+                    target_url='/parent/results', idempotency_prefix=f'RESULT_HOLD:{hold.pk}:PARENT',
+                )
+        log_audit_event(
+            action=AuditAction.OTHER, category=AuditCategory.EXAMINATIONS,
+            description=f'Result publication access hold placed for {student} — {term}.',
+            actor=self.request.user, metadata={'hold_id': str(hold.pk), 'student_id': str(student.pk), 'academic_term_id': str(term.pk), 'reason_code': hold.reason_code},
+        )
+
+    @action(detail=False, methods=['post'], url_path='bulk-create')
+    @transaction.atomic
+    def bulk_create(self, request):
+        from apps.students.models import Student, StudentEnrollment, StudentGuardian
+        from apps.communications.models import NotificationCategory
+        from apps.communications.services import notify_users
+        serializer = BulkResultPublicationHoldSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        students = list(Student.objects.select_for_update().select_related('user').filter(pk__in=data['student_ids']).order_by('pk'))
+        if len(students) != len(data['student_ids']):
+            raise ValidationError({'student_ids': 'One or more selected students could not be found.'})
+        term = get_object_or_404(AcademicTerm.objects.select_related('session'), pk=data['academic_term'])
+        enrolled_ids = set(StudentEnrollment.objects.filter(
+            student_id__in=data['student_ids'], academic_session=term.session,
+        ).values_list('student_id', flat=True))
+        missing_enrollment = set(data['student_ids']) - enrolled_ids
+        if missing_enrollment:
+            raise ValidationError({'student_ids': f'{len(missing_enrollment)} selected student(s) do not have an enrollment in {term.session.name}.'})
+        existing_ids = set(ResultPublicationHold.objects.filter(
+            student_id__in=data['student_ids'], academic_term=term,
+            status=ResultPublicationHold.Status.ACTIVE,
+        ).values_list('student_id', flat=True))
+        if existing_ids:
+            raise ValidationError({'student_ids': f'{len(existing_ids)} selected student(s) already have an active hold for this term. Remove them from the selection or release their existing hold first.'})
+
+        created_rows = []
+        for student in students:
+            hold = ResultPublicationHold.objects.create(
+                student=student, academic_term=term,
+                reason_code=data['reason_code'], reason=data['reason'],
+                administrative_notes=data.get('administrative_notes', ''),
+                placed_by=request.user,
+            )
+            created_rows.append(hold)
+            guardian_ids = list(StudentGuardian.objects.filter(
+                student=student, receives_notifications=True, guardian__is_active=True,
+            ).values_list('guardian_id', flat=True))
+            neutral_message = f'Access to the academic report for {term.get_name_display()} ({term.session.name}) is currently unavailable. Please contact the school office.'
+            notify_users(
+                [student.user_id], event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+                title='Result access temporarily restricted', message=neutral_message,
+                target_url='/student/results', idempotency_prefix=f'RESULT_HOLD:{hold.pk}:STUDENT',
+            )
+            notify_users(
+                guardian_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+                title="A linked student's result is temporarily unavailable", message=neutral_message,
+                target_url='/parent/results', idempotency_prefix=f'RESULT_HOLD:{hold.pk}:PARENT',
+            )
+        log_audit_event(
+            action=AuditAction.OTHER, category=AuditCategory.EXAMINATIONS,
+            description=f'Result publication access holds placed for {len(created_rows)} student(s) — {term}.',
+            actor=request.user,
+            metadata={'hold_ids': [str(item.pk) for item in created_rows], 'student_ids': [str(item.student_id) for item in created_rows], 'academic_term_id': str(term.pk), 'reason_code': data['reason_code']},
+        )
+        return Response({
+            'created_count': len(created_rows),
+            'results': self.get_serializer(created_rows, many=True).data,
+        }, status=status.HTTP_201_CREATED)
+
+    @action(detail=True, methods=['post'], url_path='release')
+    def release(self, request, pk=None):
+        from apps.students.models import StudentGuardian
+        from apps.communications.models import NotificationCategory
+        from apps.communications.services import notify_users
+        from django.db import transaction
+        from django.utils import timezone
+        with transaction.atomic():
+            hold = ResultPublicationHold.objects.select_for_update().select_related(
+                'student__user', 'academic_term__session'
+            ).get(pk=pk)
+            if hold.status != ResultPublicationHold.Status.ACTIVE:
+                raise ValidationError({'detail': 'This publication hold has already been released.'})
+            hold.status = ResultPublicationHold.Status.RELEASED
+            hold.released_by = request.user
+            hold.released_at = timezone.now()
+            hold.save(update_fields=['status', 'released_by', 'released_at', 'updated_at'])
+        guardian_ids = list(StudentGuardian.objects.filter(
+            student=hold.student, receives_notifications=True, guardian__is_active=True
+        ).values_list('guardian_id', flat=True))
+        restored_message = f'Access to the academic report for {hold.academic_term.get_name_display()} ({hold.academic_term.session.name}) has been restored.'
+        already_published = StudentTermSummary.objects.filter(
+            student_enrollment__student=hold.student, academic_term=hold.academic_term,
+            status__in=[ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED],
+        ).exists()
+        if already_published:
+            notify_users(
+                [hold.student.user_id], event_type='RESULT_ACCESS_RESTORED', category=NotificationCategory.RESULTS,
+                title='Result access restored', message=restored_message,
+                target_url='/student/results', idempotency_prefix=f'RESULT_HOLD_RELEASE:{hold.pk}:STUDENT',
+            )
+            notify_users(
+                guardian_ids, event_type='RESULT_ACCESS_RESTORED', category=NotificationCategory.RESULTS,
+                title="A linked student's result is available again", message=restored_message,
+                target_url='/parent/results', idempotency_prefix=f'RESULT_HOLD_RELEASE:{hold.pk}:PARENT',
+            )
+        log_audit_event(
+            action=AuditAction.UPDATE, category=AuditCategory.EXAMINATIONS,
+            description=f'Result publication access hold released for {hold.student} — {hold.academic_term}.',
+            actor=request.user, metadata={'hold_id': str(hold.pk), 'student_id': str(hold.student_id), 'academic_term_id': str(hold.academic_term_id)},
+        )
+        return Response(self.get_serializer(hold).data, status=status.HTTP_200_OK)

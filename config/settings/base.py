@@ -48,6 +48,7 @@ INSTALLED_APPS = [
     'apps.examinations',
     'apps.dashboard',
     'apps.audit',
+    'apps.communications',
 ]
 
 MIDDLEWARE = [
@@ -217,3 +218,8 @@ SIMPLE_JWT = {
 }
 
 
+
+# Web Push (VAPID) configuration. Private key stays server-side only.
+WEB_PUSH_VAPID_PUBLIC_KEY = env('WEB_PUSH_VAPID_PUBLIC_KEY', default='').strip()
+WEB_PUSH_VAPID_PRIVATE_KEY = env('WEB_PUSH_VAPID_PRIVATE_KEY', default='').strip()
+WEB_PUSH_VAPID_SUBJECT = env('WEB_PUSH_VAPID_SUBJECT', default='mailto:admin@almawrid.com.ng').strip()

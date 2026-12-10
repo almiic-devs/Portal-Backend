@@ -132,3 +132,5 @@ desktop.ini
 
 
 scratch/
+# Web Push VAPID private key material
+vapid_private.pem

@@ -2771,5 +2771,71 @@ def transition_class_result_workflow(
             "reason": reason,
         },
     )
+    if target_status == ResultWorkflowStatus.PUBLISHED:
+        # In-app notifications are persisted in the same transaction; push delivery
+        # is dispatched with transaction.on_commit and is best-effort.
+        try:
+            from apps.communications.models import NotificationCategory
+            from apps.communications.services import notify_users
+            from apps.students.models import StudentGuardian
+            from .models import ResultPublicationHold
+            held_student_ids = set(ResultPublicationHold.objects.filter(
+                academic_term=academic_term,
+                student_id__in=[item.student_id for item in active_enrollments],
+                status=ResultPublicationHold.Status.ACTIVE,
+            ).values_list('student_id', flat=True))
+            held_enrollments = [item for item in active_enrollments if item.student_id in held_student_ids]
+            available_enrollments = [item for item in active_enrollments if item.student_id not in held_student_ids]
+            notice_key = f'RESULT_PUBLISHED:{academic_term_id}:{class_id}:{class_arm_id or "ALL"}:{now.isoformat()}'
+            notice_message = f'Results for {academic_term.get_name_display()} ({academic_session.name}) have been published by the school.'
+            available_student_ids = [str(item.student.user_id) for item in available_enrollments if item.student.user_id]
+            available_guardian_ids = list(StudentGuardian.objects.filter(
+                student_id__in=[item.student_id for item in available_enrollments],
+                receives_notifications=True, guardian__is_active=True,
+            ).values_list('guardian_id', flat=True))
+            held_student_user_ids = [str(item.student.user_id) for item in held_enrollments if item.student.user_id]
+            held_guardian_ids = list(StudentGuardian.objects.filter(
+                student_id__in=[item.student_id for item in held_enrollments],
+                receives_notifications=True, guardian__is_active=True,
+            ).values_list('guardian_id', flat=True))
+            notify_users(
+                available_student_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
+                title='Your academic results are now available', message=notice_message, target_url='/student/results',
+                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=notice_key,
+            )
+            notify_users(
+                available_guardian_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
+                title='Your child’s academic results are now available', message=notice_message, target_url='/parent/results',
+                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=notice_key,
+            )
+            withheld_message = f'Results for {academic_term.get_name_display()} ({academic_session.name}) have been processed, but access to this report is currently restricted. Please contact the school office.'
+            notify_users(
+                held_student_user_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+                title='Your result is not currently available', message=withheld_message, target_url='/student/results',
+                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=f'{notice_key}:HELD',
+            )
+            notify_users(
+                held_guardian_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+                title='A linked student’s result is not currently available', message=withheld_message, target_url='/parent/results',
+                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=f'{notice_key}:HELD',
+            )
+            from apps.staff.models import TeacherAssignment
+            staff_query = TeacherAssignment.objects.filter(
+                academic_session=academic_session, class_obj=class_obj, is_active=True,
+            )
+            if class_arm_id:
+                staff_query = staff_query.filter(Q(class_arm_id=class_arm_id) | Q(class_arm__isnull=True))
+            staff_user_ids = list(staff_query.values_list('staff__user_id', flat=True).distinct())
+            notify_users(
+                staff_user_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
+                title='Class results published',
+                message=f'Results for {class_obj.name} — {academic_term.get_name_display()} ({academic_session.name}) have been published.',
+                target_url='/staff/class-teacher-reports',
+                payload={'academic_term_id': str(academic_term_id), 'class_id': str(class_id)},
+                idempotency_prefix=notice_key,
+            )
+        except Exception:
+            import logging
+            logging.getLogger(__name__).exception('Unable to queue result publication notifications.')
     return count
 

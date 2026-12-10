@@ -10,6 +10,7 @@ from .views import (
     StudentResultViewSet,
     StudentTermSummaryViewSet,
     ResultWorkflowAuditViewSet,
+    ResultPublicationHoldViewSet,
 )
 from .monitoring_views import ScoreSubmissionMonitorView
 
@@ -23,6 +24,7 @@ router.register(r'score-corrections', ScoreCorrectionRequestViewSet, basename='s
 router.register(r'subject-results', StudentResultViewSet, basename='student-result')
 router.register(r'term-summaries', StudentTermSummaryViewSet, basename='term-summary')
 router.register(r'audits', ResultWorkflowAuditViewSet, basename='result-audit')
+router.register(r'publication-holds', ResultPublicationHoldViewSet, basename='result-publication-hold')
 
 app_name = 'examinations'
 

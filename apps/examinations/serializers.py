@@ -13,6 +13,7 @@ from .models import (
     StudentTermSummary,
     ResultWorkflowAudit,
     ResultWorkflowStatus,
+    ResultPublicationHold,
 )
 from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 
@@ -707,3 +708,43 @@ class ScoreSheetQuerySerializer(serializers.Serializer):
     class_arm = serializers.UUIDField(required=False, allow_null=True)
     subject = serializers.UUIDField(required=True)
     assessment_component = serializers.UUIDField(required=True)
+
+
+class ResultPublicationHoldSerializer(serializers.ModelSerializer):
+    student_name = serializers.SerializerMethodField()
+    admission_number = serializers.CharField(source='student.user.login_id', read_only=True)
+    term_name = serializers.CharField(source='academic_term.get_name_display', read_only=True)
+    session_name = serializers.CharField(source='academic_term.session.name', read_only=True)
+    placed_by_name = serializers.CharField(source='placed_by.get_full_name', read_only=True)
+    released_by_name = serializers.CharField(source='released_by.get_full_name', read_only=True, allow_null=True)
+
+    class Meta:
+        from .models import ResultPublicationHold
+        model = ResultPublicationHold
+        fields = [
+            'id', 'student', 'student_name', 'admission_number', 'academic_term',
+            'term_name', 'session_name', 'reason_code', 'reason', 'administrative_notes',
+            'status', 'placed_by', 'placed_by_name', 'released_by', 'released_by_name',
+            'released_at', 'created_at', 'updated_at',
+        ]
+        read_only_fields = [
+            'id', 'student_name', 'admission_number', 'term_name', 'session_name',
+            'status', 'placed_by', 'placed_by_name', 'released_by', 'released_by_name',
+            'released_at', 'created_at', 'updated_at',
+        ]
+
+    def get_student_name(self, obj):
+        return f'{obj.student.first_name} {obj.student.last_name}'.strip()
+
+
+class BulkResultPublicationHoldSerializer(serializers.Serializer):
+    student_ids = serializers.ListField(child=serializers.UUIDField(), min_length=1, max_length=200)
+    academic_term = serializers.UUIDField()
+    reason_code = serializers.ChoiceField(choices=ResultPublicationHold.ReasonCode.choices)
+    reason = serializers.CharField(max_length=1000, allow_blank=False, trim_whitespace=True)
+    administrative_notes = serializers.CharField(required=False, allow_blank=True)
+
+    def validate_student_ids(self, value):
+        if len(value) != len(set(value)):
+            raise serializers.ValidationError('A student may only be selected once in a bulk hold operation.')
+        return value
