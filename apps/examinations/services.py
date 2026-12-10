@@ -5,10 +5,10 @@ from django.utils import timezone
 from apps.accounts.role_utils import has_role
 from rest_framework.exceptions import ValidationError, PermissionDenied, NotFound
 
-from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, Subject
+from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
 from apps.audit.models import AuditAction, AuditCategory
 from apps.audit.services import log_audit_event
-from apps.students.models import StudentEnrollment
+from apps.students.models import StudentEnrollment, StudentEnrollmentSubject
 from apps.staff.models import TeacherAssignment
 from .models import (
     AssessmentCategory,
@@ -761,9 +761,14 @@ def record_bulk_student_scores(validated_data, user):
             "assessment_component": "This component is not active in the selected class/term assessment configuration."
         })
 
-    if not class_obj.class_subjects.filter(
-        academic_session=academic_session, subject=subject, is_active=True
-    ).exists():
+    class_subject = ClassSubject.objects.filter(
+        academic_session=academic_session,
+        class_obj=class_obj,
+        subject=subject,
+        is_active=True,
+        subject__is_active=True,
+    ).select_related('subject').first()
+    if class_subject is None:
         raise ValidationError({
             "subject": f"Subject '{subject.name}' is not actively assigned to class '{class_obj.name}'."
         })
@@ -823,6 +828,33 @@ def record_bulk_student_scores(validated_data, user):
         raise ValidationError(
             "One or more student enrollments are not active for the selected "
             f"class/arm and academic session: {', '.join(missing_ids[:10])}."
+        )
+
+    unconfirmed_enrollments = [
+        row for row in enrollments_by_id.values()
+        if not row.subjects_submitted or not row.subjects_confirmed
+    ]
+    if unconfirmed_enrollments:
+        names = ', '.join(str(row.student) for row in unconfirmed_enrollments[:5])
+        raise ValidationError(
+            f'{len(unconfirmed_enrollments)} selected student(s) have subject registrations '
+            f'that have not been submitted and administrator-confirmed: {names}.'
+        )
+
+    registered_enrollment_ids = set(StudentEnrollmentSubject.objects.filter(
+        class_subject=class_subject,
+        student_enrollment_id__in=enrollment_ids,
+    ).values_list('student_enrollment_id', flat=True))
+    ineligible_enrollments = [
+        row for row in enrollments_by_id.values()
+        if row.id not in registered_enrollment_ids
+        or not class_subject.is_available_for_track(row.academic_track)
+    ]
+    if ineligible_enrollments:
+        names = ', '.join(str(row.student) for row in ineligible_enrollments[:5])
+        raise ValidationError(
+            f"The subject '{subject.name}' is not registered or available for the academic track of "
+            f'{len(ineligible_enrollments)} selected student(s): {names}.'
         )
 
     existing_scores = StudentScore.objects.select_for_update().filter(
@@ -957,9 +989,9 @@ def submit_subject_scores(academic_term_id, class_id, subject_id, user, class_ar
     """
     Submit a complete score sheet for one class/arm, subject and term.
 
-    Every active student must have a saved score/absence/exemption record for
-    every applicable active assessment component before any draft row changes
-    state. Validation is performed server-side, not only in the browser.
+    Every submitted and confirmed student registered for this subject must have
+    a saved score/absence/exemption record for every applicable active component
+    before any draft row changes state. Validation is performed server-side.
     """
     academic_term = AcademicTerm.objects.select_related('session').get(
         pk=academic_term_id
@@ -976,9 +1008,14 @@ def submit_subject_scores(academic_term_id, class_id, subject_id, user, class_ar
         user, academic_session, class_obj, subject, class_arm
     )
 
-    if not class_obj.class_subjects.filter(
-        academic_session=academic_session, subject=subject, is_active=True
-    ).exists():
+    class_subject = ClassSubject.objects.filter(
+        academic_session=academic_session,
+        class_obj=class_obj,
+        subject=subject,
+        is_active=True,
+        subject__is_active=True,
+    ).select_related('subject').first()
+    if class_subject is None:
         raise ValidationError({"subject": "The selected subject is not active for this class."})
 
     locked_statuses = [
@@ -1023,13 +1060,21 @@ def submit_subject_scores(academic_term_id, class_id, subject_id, user, class_ar
         academic_session=academic_session,
         class_obj=class_obj,
         status__in=active_enrollment_statuses,
+        subjects_submitted=True,
+        subjects_confirmed=True,
+        subject_registrations__class_subject=class_subject,
     )
     if class_arm:
         enrollments_qs = enrollments_qs.filter(class_arm=class_arm)
-    enrollments = list(enrollments_qs.select_related('student'))
+    enrollments = [
+        enrollment for enrollment in enrollments_qs.select_related('student').distinct()
+        if class_subject.is_available_for_track(enrollment.academic_track)
+    ]
 
     if not enrollments:
-        raise ValidationError("No active student enrollments were found for the selected class/arm.")
+        raise ValidationError(
+            "No active, confirmed student registrations are eligible for this subject and class/arm."
+        )
 
     component_ids = [component.id for component in components]
     existing_scores = StudentScore.objects.filter(
@@ -1144,8 +1189,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     """Compute a class/term result set with batched reads and writes.
 
     Calculation rules are intentionally preserved:
-    - ENROLLED and REPEATING students are included.
-    - A subject result is created for every active subject offered by the class.
+    - ENROLLED and REPEATING students with submitted, administrator-confirmed subject registrations are included.
+    - A subject result is created only for subjects registered and available to that student's academic track.
     - Missing/draft components and all-components-exempted subjects are incomplete.
     - Absence contributes zero; exemption redistributes the remaining weight.
     - Grade boundaries use the existing session/level fallback precedence.
@@ -1204,16 +1249,11 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
             f'{total_weight}%, but must equal 100.00%.'
         )
 
-    subject_links = class_obj.class_subjects.filter(
+    subject_links = list(class_obj.class_subjects.filter(
         academic_session=academic_session,
         is_active=True,
         subject__is_active=True,
-    ).select_related('subject').order_by('display_order', 'subject__name')
-    subjects = [link.subject for link in subject_links]
-    if not subjects:
-        raise ValidationError(f"No active subjects are configured for '{class_obj.name}'.")
-
-    subject_ids = [subject.id for subject in subjects]
+    ).select_related('subject').order_by('display_order', 'subject__name'))
     active_enrollment_statuses = [
         StudentEnrollment.EnrollmentStatus.ENROLLED,
         StudentEnrollment.EnrollmentStatus.REPEATING,
@@ -1229,33 +1269,94 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     if not enrollments:
         raise ValidationError('No active student enrollments found for the selected class/arm.')
 
+    unconfirmed_enrollments = [
+        enrollment for enrollment in enrollments
+        if not enrollment.subjects_submitted or not enrollment.subjects_confirmed
+    ]
+    if unconfirmed_enrollments:
+        sample_names = ', '.join(str(enrollment.student) for enrollment in unconfirmed_enrollments[:5])
+        raise ValidationError(
+            f'Cannot compute class results until every active student has submitted and received '
+            f'administrator confirmation of subject registration. {len(unconfirmed_enrollments)} '
+            f'enrollment(s) are still pending: {sample_names}.'
+        )
+
     enrollment_ids = [enrollment.id for enrollment in enrollments]
+    enrollment_by_id = {enrollment.id: enrollment for enrollment in enrollments}
     component_ids = [component.id for component in components]
 
-    if StudentTermSummary.objects.filter(
+    registered_rows = list(StudentEnrollmentSubject.objects.filter(
+        student_enrollment_id__in=enrollment_ids,
+        class_subject__academic_session=academic_session,
+        class_subject__class_obj=class_obj,
+        class_subject__is_active=True,
+        class_subject__subject__is_active=True,
+    ).select_related('class_subject__subject').order_by(
+        'class_subject__display_order', 'class_subject__subject__name'
+    ))
+    subjects_by_enrollment = {enrollment.id: [] for enrollment in enrollments}
+    registered_pairs = set()
+    subject_by_id = {link.subject_id: link.subject for link in subject_links}
+    for registration in registered_rows:
+        enrollment = enrollment_by_id[registration.student_enrollment_id]
+        link = registration.class_subject
+        if not link.is_available_for_track(enrollment.academic_track):
+            continue
+        subjects_by_enrollment[enrollment.id].append(link.subject)
+        registered_pairs.add((enrollment.id, link.subject_id))
+
+    empty_enrollments = [
+        enrollment for enrollment in enrollments
+        if not subjects_by_enrollment[enrollment.id]
+    ]
+    if empty_enrollments:
+        sample_names = ', '.join(str(enrollment.student) for enrollment in empty_enrollments[:5])
+        raise ValidationError(
+            f'{len(empty_enrollments)} active student(s) have no eligible registered subjects. '
+            f'Correct their track curriculum before computing results: {sample_names}.'
+        )
+
+    subject_ids = [
+        subject_id for subject_id in subject_by_id
+        if any((enrollment.id, subject_id) in registered_pairs for enrollment in enrollments)
+    ]
+    subjects = [subject_by_id[subject_id] for subject_id in subject_ids]
+    if not subjects:
+        raise ValidationError(f"No confirmed subject registrations are available for '{class_obj.name}'.")
+
+    locked_summary_exists = StudentTermSummary.objects.filter(
         student_enrollment_id__in=enrollment_ids,
         academic_term=academic_term,
         status__in=LOCKED_RESULT_STATES,
-    ).exists() or StudentResult.objects.filter(
+    ).exists()
+    locked_result_rows = StudentResult.objects.filter(
         student_enrollment_id__in=enrollment_ids,
         academic_term=academic_term,
         subject_id__in=subject_ids,
         status__in=LOCKED_RESULT_STATES,
-    ).exists():
+    ).values_list('student_enrollment_id', 'subject_id')
+    has_locked_registered_result = any(
+        (enrollment_id, subject_id) in registered_pairs
+        for enrollment_id, subject_id in locked_result_rows
+    )
+    if locked_summary_exists or has_locked_registered_result:
         raise ValidationError(
             'Cannot recompute results that are already APPROVED, PUBLISHED or LOCKED. '
             'Reopen the results first.'
         )
 
-    draft_count = StudentScore.objects.filter(
+    draft_score_pairs = StudentScore.objects.filter(
         student_enrollment_id__in=enrollment_ids,
         academic_term=academic_term,
         subject_id__in=subject_ids,
         status=StudentScore.ScoreSubmissionStatus.DRAFT,
-    ).count()
+    ).values_list('student_enrollment_id', 'subject_id')
+    draft_count = sum(
+        1 for pair in draft_score_pairs if pair in registered_pairs
+    )
     if draft_count:
         raise ValidationError(
-            f'Draft score records remain ({draft_count}). Submit all subject score sheets '
+            f'Draft score records remain ({draft_count}). Submit all registered subject score sheets '
             'before computing class results.'
         )
 
@@ -1279,6 +1380,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     )
     scores_by_enrollment = {}
     for score_row in score_rows:
+        if (score_row.student_enrollment_id, score_row.subject_id) not in registered_pairs:
+            continue
         scores_by_enrollment.setdefault(score_row.student_enrollment_id, {}).setdefault(
             score_row.subject_id, {}
         )[score_row.assessment_component_id] = score_row
@@ -1305,7 +1408,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         student_score_map = scores_by_enrollment.get(enrollment.id, {})
         student_results = []
 
-        for subject in subjects:
+        student_subjects = subjects_by_enrollment[enrollment.id]
+        for subject in student_subjects:
             component_map = student_score_map.get(subject.id, {})
             ca_sum = Decimal('0.00')
             exam_sum = Decimal('0.00')
@@ -1452,7 +1556,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     for enrollment in enrollments:
         student_results = results_by_student.get(enrollment.id, [])
         complete_results = [result for result in student_results if not result.is_incomplete]
-        has_incomplete = len(complete_results) != len(subjects)
+        has_incomplete = len(complete_results) != len(student_results)
         overall_total = sum(
             (result.total_score for result in complete_results), Decimal('0.00')
         ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
@@ -1486,7 +1590,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         else:
             summary.updated_at = now
 
-        summary.subjects_offered = len(subjects)
+        summary.subjects_offered = len(student_results)
         summary.subjects_passed = passed_count
         summary.total_score = overall_total
         summary.average_score = overall_average
@@ -1544,7 +1648,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         performed_by=user,
         reason=(
             f'Computed term results for {len(summaries)} student(s); '
-            f'{len(subjects)} subject(s) were included. Pass mark: {pass_mark}%.'
+            f'{len(registered_pairs)} student-subject registration(s) across '
+            f'{len(subjects)} distinct subject(s) were included. Pass mark: {pass_mark}%.'
         ),
     )
 
@@ -1563,6 +1668,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
             'class_arm_id': str(class_arm.id) if class_arm else None,
             'computed_count': len(enrollments),
             'subjects_count': len(subjects),
+            'registered_student_subject_pairs': len(registered_pairs),
             'incomplete_subject_results': incomplete_count,
             'pass_mark': str(pass_mark),
             'education_level': class_obj.education_level,

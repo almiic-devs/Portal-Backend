@@ -1,12 +1,15 @@
+import base64
 import io
-import os
+import logging
+from pathlib import Path
 from datetime import date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
+from functools import lru_cache
 from xml.sax.saxutils import escape
 
 from django.http import HttpResponse
 from django.utils import timezone
-from django.db.models import Q
+from django.db.models import Q, Count
 
 from apps.academics.models import AcademicTerm, SchoolSettings
 from apps.staff.models import TeacherAssignment
@@ -15,20 +18,93 @@ from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 
 
 _REPORT_ARG_UNSET = object()
+logger = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def _principal_stamp_assets():
+    """Return the bundled school stamp assets used by previews and PDFs."""
+    assets_dir = (
+        Path(__file__).resolve().parents[1]
+        / "academics"
+        / "static"
+        / "academics"
+    )
+    svg_path = assets_dir / "almiic-principal-stamp.svg"
+    png_path = assets_dir / "almiic-principal-stamp.png"
+    svg_bytes = None
+    try:
+        svg_bytes = svg_path.read_bytes()
+    except OSError:
+        logger.warning("The bundled Al-Mawrid principal stamp SVG could not be read.", exc_info=True)
+    return svg_path, png_path, svg_bytes
+
+
+@lru_cache(maxsize=1)
+def _principal_stamp_png_bytes():
+    """Cache the PDF-ready stamp raster for single and bulk report exports."""
+    _svg_path, png_path, _svg_bytes = _principal_stamp_assets()
+    try:
+        return png_path.read_bytes()
+    except OSError:
+        logger.warning("The bundled Al-Mawrid principal stamp PNG could not be read.", exc_info=True)
+        return None
 
 
 def _field_url(field):
     try:
         return field.url if field and field.name else None
-    except (ValueError, OSError, NotImplementedError):
+    except Exception:
+        logger.warning('Unable to resolve report-card media URL from configured storage.', exc_info=True)
         return None
 
 
-def _field_path(field):
+def _field_source(field):
+    """Keep the Django FieldFile so renderers can read from any configured storage."""
+    return field if field and getattr(field, 'name', None) else None
+
+
+def _read_media_bytes(source):
+    """Read an image through its storage backend, not through a local filesystem path.
+
+    Django FieldFile.open() delegates to the configured storage. This works with
+    local filesystems and compatible remote object-storage backends (for example,
+    Cloudinary or S3/R2 adapters) without requiring ``FieldFile.path``.
+    """
+    if not source:
+        return None
+    if isinstance(source, (bytes, bytearray)):
+        return bytes(source)
+    if isinstance(source, str):
+        try:
+            with open(source, 'rb') as image_file:
+                return image_file.read()
+        except (OSError, ValueError):
+            logger.warning('Unable to read report-card image from local path.', exc_info=True)
+            return None
+
+    stream = source
     try:
-        return field.path if field and field.name else None
-    except (ValueError, OSError, NotImplementedError):
+        opener = getattr(source, 'open', None)
+        if callable(opener):
+            opened = opener('rb')
+            if opened is not None:
+                stream = opened
+        reader = getattr(stream, 'read', None)
+        if not callable(reader):
+            return None
+        content = reader()
+        return bytes(content) if content else None
+    except Exception:
+        logger.warning('Unable to read report-card image from configured storage.', exc_info=True)
         return None
+    finally:
+        closer = getattr(stream, 'close', None)
+        if callable(closer):
+            try:
+                closer()
+            except Exception:
+                logger.debug('Unable to close report-card media stream cleanly.', exc_info=True)
 
 
 def _calculate_age(date_of_birth, reference_date):
@@ -87,6 +163,8 @@ def build_report_card_payload(
     next_resumption_date=_REPORT_ARG_UNSET,
     class_teacher=_REPORT_ARG_UNSET,
     grading_scales=None,
+    active_components=None,
+    total_students_in_arm=_REPORT_ARG_UNSET,
 ) -> dict:
     """Build the data contract shared by the report-card HTML and PDF templates.
 
@@ -113,6 +191,15 @@ def build_report_card_payload(
             .order_by("assessment_component__display_order")
         )
 
+    if active_components is None:
+        from .services import get_applicable_components
+        active_components = list(get_applicable_components(session, term, enrollment.class_obj))
+    active_component_ids = {component.id for component in active_components}
+    raw_scores = [
+        score for score in raw_scores
+        if score.assessment_component_id in active_component_ids
+    ]
+
     breakdown_map = {}
     for score in raw_scores:
         component = score.assessment_component
@@ -122,6 +209,7 @@ def build_report_card_payload(
             "category": component.category,
             "raw_score": str(score.score) if score.score is not None else None,
             "max_score": str(score.max_score_snapshot),
+            "weight_percentage": str(score.weight_snapshot),
             "weighted_score": str(score.weighted_score),
             "is_absent": score.is_absent,
             "is_exempted": score.is_exempted,
@@ -130,29 +218,73 @@ def build_report_card_payload(
     subjects_payload = []
     for result in subject_results:
         components = breakdown_map.get(result.subject_id, [])
-        ca_score = Decimal("0.00")
-        project_score = Decimal("0.00")
-        exam_score = Decimal("0.00")
-        for component in components:
-            if component["is_absent"] or component["is_exempted"]:
-                continue
-            weighted = Decimal(component["weighted_score"] or "0")
-            category = component["category"]
-            if category == "EXAMINATION":
-                exam_score += weighted
-            else:
-                # The requested report-card format has only C.A and Exam.
-                # Match the result computation service: every non-examination
-                # component, including project/practical, contributes to C.A.
-                ca_score += weighted
-                if category == "PROJECT":
-                    project_score += weighted
+        raw_ca_score = Decimal(result.ca_total or "0.00")
+        raw_exam_score = Decimal(result.exam_score or "0.00")
+        exempted_weight = sum(
+            (Decimal(item.get("weight_percentage") or "0.00")
+             for item in components if item.get("is_exempted")),
+            Decimal("0.00"),
+        )
 
-        # Older records may not have component snapshots available. Retain their
-        # stored CA and exam totals rather than displaying invented component data.
-        if not components:
-            ca_score = Decimal(result.ca_total or "0")
-            exam_score = Decimal(result.exam_score or "0")
+        # The result row is the canonical computed source for CA, examination
+        # and final marks. Rebuild the displayed split from those saved totals,
+        # not by independently summing raw score rows. When a component is
+        # exempted, the computation engine redistributes its weight over the
+        # remaining components; apply the same factor to the displayed CA and
+        # Exam values so their displayed sum reconciles with Mark Obtained.
+        ca_score = raw_ca_score
+        exam_score = raw_exam_score
+        exemption_adjusted = (
+            not result.is_incomplete
+            and exempted_weight > Decimal("0.00")
+            and exempted_weight < Decimal("100.00")
+        )
+        if exemption_adjusted:
+            remaining_weight = Decimal("100.00") - exempted_weight
+            factor = Decimal("100.00") / remaining_weight
+            ca_score = (raw_ca_score * factor).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            exam_score = (raw_exam_score * factor).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+            # Independent two-decimal rounding can create a one-cent drift.
+            # Reconcile that rounding residue to the larger displayed part.
+            rounding_difference = Decimal(result.total_score) - (ca_score + exam_score)
+            if rounding_difference and abs(rounding_difference) <= Decimal("0.01"):
+                if abs(raw_exam_score) >= abs(raw_ca_score):
+                    exam_score += rounding_difference
+                else:
+                    ca_score += rounding_difference
+
+        project_score = sum(
+            (Decimal(item["weighted_score"] or "0.00") for item in components
+             if item["category"] == "PROJECT" and not item["is_absent"] and not item["is_exempted"]),
+            Decimal("0.00"),
+        )
+        if exemption_adjusted and exempted_weight < Decimal("100.00"):
+            project_score = (project_score * Decimal("100.00") / (Decimal("100.00") - exempted_weight)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+
+        component_ca_total = sum(
+            (Decimal(item["weighted_score"] or "0.00") for item in components
+             if item["category"] != "EXAMINATION" and not item["is_absent"] and not item["is_exempted"]),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        component_exam_total = sum(
+            (Decimal(item["weighted_score"] or "0.00") for item in components
+             if item["category"] == "EXAMINATION" and not item["is_absent"] and not item["is_exempted"]),
+            Decimal("0.00"),
+        ).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        component_breakdown_consistent = (
+            component_ca_total == raw_ca_score.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            and component_exam_total == raw_exam_score.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        ) if components else True
+        displayed_total_consistent = abs(
+            (ca_score + exam_score) - Decimal(result.total_score)
+        ) <= Decimal("0.01")
+        breakdown_consistent = component_breakdown_consistent and displayed_total_consistent
 
         subjects_payload.append({
             "subject_id": str(result.subject_id),
@@ -160,16 +292,13 @@ def build_report_card_payload(
             "subject_code": result.subject.code,
             "min_score": str(result.class_lowest) if result.class_lowest is not None else "",
             "max_score": str(result.class_highest) if result.class_highest is not None else "",
-            "ca_score": str(ca_score.quantize(Decimal("0.01"))),
-            "project_score": str(project_score.quantize(Decimal("0.01"))) if any(
+            "ca_score": str(ca_score.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "project_score": str(project_score.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)) if any(
                 item["category"] == "PROJECT" for item in components
             ) else "",
-            "exam_score": str(exam_score.quantize(Decimal("0.01"))),
+            "exam_score": str(exam_score.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "total_score": str(result.total_score),
             "grade": result.grade or "",
-            # The current result model stores the grading-scale remark at subject
-            # level. It is shown in the teacher-remark column; no free-text
-            # per-subject teacher comment model exists in this release.
             "teacher_remark": result.remark or "",
             "ca_total": str(result.ca_total),
             "remark": result.remark or "",
@@ -179,6 +308,13 @@ def build_report_card_payload(
             "class_average": str(result.class_average),
             "grade_point": str(result.grade_point),
             "components": components,
+            "exemption_adjusted": exemption_adjusted,
+            "exempted_weight": str(exempted_weight.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
+            "exemption_note": (
+                "CA and examination contributions have been proportionally adjusted because one or more assessment components were exempted."
+                if exemption_adjusted else ""
+            ),
+            "breakdown_consistent": breakdown_consistent,
         })
 
     overall_scale = None
@@ -247,6 +383,43 @@ def build_report_card_payload(
         else summary.attendance_days_present
     )
 
+    if total_students_in_arm is _REPORT_ARG_UNSET:
+        if enrollment.class_arm_id:
+            total_students_in_arm = StudentTermSummary.objects.filter(
+                academic_term=term,
+                student_enrollment__academic_session=session,
+                student_enrollment__class_obj=enrollment.class_obj,
+                student_enrollment__class_arm_id=enrollment.class_arm_id,
+                arm_position__isnull=False,
+            ).count()
+        else:
+            total_students_in_arm = 0
+    class_rank_display = (
+        f"{summary.class_position}/{summary.total_students_in_class}"
+        if summary.class_position else ""
+    )
+    arm_rank_total = total_students_in_arm or (
+        summary.total_students_in_class if summary.arm_position else 0
+    )
+    arm_rank_display = (
+        f"{summary.arm_position}/{arm_rank_total}"
+        if summary.arm_position and arm_rank_total else ""
+    )
+    if class_rank_display and arm_rank_display:
+        rank_display = f"Class {class_rank_display} · Arm {arm_rank_display}"
+    elif class_rank_display:
+        rank_display = f"Class {class_rank_display}"
+    elif arm_rank_display:
+        rank_display = f"Arm {arm_rank_display}"
+    else:
+        rank_display = "—"
+
+    _stamp_svg_path, _stamp_png_path, stamp_svg_bytes = _principal_stamp_assets()
+    stamp_data_url = (
+        "data:image/svg+xml;base64," + base64.b64encode(stamp_svg_bytes).decode("ascii")
+        if stamp_svg_bytes else None
+    )
+
     return {
         "school_info": {
             "school_name": settings_obj.school_name,
@@ -259,6 +432,7 @@ def build_report_card_payload(
             "principal_signature_url": _field_url(settings_obj.principal_signature),
             "chairman_name": settings_obj.examination_committee_chairman_name or "",
             "chairman_signature_url": _field_url(settings_obj.examination_committee_chairman_signature),
+            "principal_stamp_url": stamp_data_url,
         },
         "student_info": {
             "student_id": str(student.id),
@@ -289,6 +463,8 @@ def build_report_card_payload(
             "class_position": summary.class_position,
             "arm_position": summary.arm_position,
             "total_students_in_class": summary.total_students_in_class,
+            "total_students_in_arm": total_students_in_arm,
+            "rank_display": rank_display,
         },
         "attendance": {
             "is_recorded": configured_exam_days is not None and absent_days is not None,
@@ -305,19 +481,26 @@ def build_report_card_payload(
             for trait in PSYCHOMOTOR_TRAITS
         ],
         "subjects": subjects_payload,
+        "has_exemption_adjustment": any(
+            subject.get("exemption_adjusted") for subject in subjects_payload
+        ),
+        "has_reconciliation_warning": any(
+            not subject.get("breakdown_consistent", True) for subject in subjects_payload
+        ),
         "remarks_and_approval": {
             "teacher_remarks": summary.teacher_remarks or "",
             "principal_remarks": summary.principal_remarks or "",
             "status": summary.status,
             "published_at": summary.published_at.isoformat() if summary.published_at else None,
         },
-        # Private file paths are used only by the PDF renderer and are removed
-        # before returning the public JSON report-card payload.
-        "_media_paths": {
-            "school_logo": _field_path(settings_obj.logo),
-            "student_photo": _field_path(student.passport_photograph),
-            "principal_signature": _field_path(settings_obj.principal_signature),
-            "chairman_signature": _field_path(settings_obj.examination_committee_chairman_signature),
+        # Private FieldFile objects are used only by the PDF renderer. They are
+        # read through their storage backend and removed before public JSON output.
+        "_media_files": {
+            "school_logo": _field_source(settings_obj.logo),
+            "student_photo": _field_source(student.passport_photograph),
+            "principal_signature": _field_source(settings_obj.principal_signature),
+            "chairman_signature": _field_source(settings_obj.examination_committee_chairman_signature),
+            "principal_stamp": _principal_stamp_png_bytes(),
         },
     }
 
@@ -342,6 +525,19 @@ def build_bulk_report_card_payloads(summaries) -> list[dict]:
 
     settings_obj = SchoolSettings.load()
     next_date = _next_resumption_date(academic_term)
+
+    from .services import get_applicable_components
+    active_components = list(get_applicable_components(academic_session, academic_term, class_obj))
+    arm_rank_counts = dict(
+        StudentTermSummary.objects.filter(
+            academic_term=academic_term,
+            student_enrollment__academic_session=academic_session,
+            student_enrollment__class_obj=class_obj,
+            arm_position__isnull=False,
+        ).values('student_enrollment__class_arm_id').annotate(
+            total=Count('id')
+        ).values_list('student_enrollment__class_arm_id', 'total')
+    )
 
     grading_scales = list(
         GradingScale.objects.filter(is_active=True).filter(
@@ -394,6 +590,8 @@ def build_bulk_report_card_payloads(summaries) -> list[dict]:
             next_resumption_date=next_date,
             class_teacher=teacher_name,
             grading_scales=grading_scales,
+            active_components=active_components,
+            total_students_in_arm=arm_rank_counts.get(enrollment.class_arm_id, 0),
         ))
 
     return payloads
@@ -419,6 +617,7 @@ def generate_report_card_pdf_response(
         from reportlab.lib.pagesizes import A4
         from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
         from reportlab.lib.units import mm
+        from reportlab.lib.utils import ImageReader
         from reportlab.platypus import (
             Image as RLImage, Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle,
         )
@@ -433,7 +632,7 @@ def generate_report_card_pdf_response(
     performance = report_data["performance_summary"]
     attendance = report_data.get("attendance", {})
     remarks = report_data["remarks_and_approval"]
-    paths = report_data.get("_media_paths", {})
+    media_files = report_data.get("_media_files", {})
     subjects = report_data.get("subjects", [])
 
     is_black_white = str(color_mode or "colour").strip().lower().replace("-", "_") in {
@@ -547,32 +746,39 @@ def generate_report_card_pdf_response(
         "MIICTinyCream", parent=styles["Normal"], fontName="Helvetica",
         fontSize=5.4, leading=6, textColor=muted,
     )
+    warning_style = ParagraphStyle(
+        "MIICReportWarning", parent=tiny_style,
+        textColor=ink if is_black_white else colors.HexColor("#8A1C1C"),
+        backColor=paper_light if is_black_white else colors.HexColor("#FFF1F1"),
+        borderPadding=2,
+    )
 
     def P(value, style=table_style, fallback="—"):
         text = value if value not in (None, "") else fallback
         return Paragraph(escape(str(text)), style)
 
-    def image_or_placeholder(path, width, height, label, style=tiny_style):
-        if path and os.path.isfile(path):
+    def image_or_placeholder(source, width, height, label, style=tiny_style):
+        image_bytes = _read_media_bytes(source)
+        if image_bytes:
             try:
                 if is_black_white:
                     try:
                         from PIL import Image as PILImage
                         image_buffer = io.BytesIO()
-                        with PILImage.open(path) as source_image:
+                        with PILImage.open(io.BytesIO(image_bytes)) as source_image:
                             source_image.convert("L").convert("RGB").save(image_buffer, format="PNG")
                         image_buffer.seek(0)
-                        image = RLImage(image_buffer, width=width, height=height, kind="proportional")
-                        # Keep the in-memory image alive until ReportLab finishes rendering.
-                        image._report_card_image_buffer = image_buffer
                     except Exception:
-                        image = RLImage(path, width=width, height=height, kind="proportional")
+                        image_buffer = io.BytesIO(image_bytes)
                 else:
-                    image = RLImage(path, width=width, height=height, kind="proportional")
+                    image_buffer = io.BytesIO(image_bytes)
+                image = RLImage(image_buffer, width=width, height=height, kind="proportional")
+                # Keep the in-memory image alive until ReportLab finishes rendering.
+                image._report_card_image_buffer = image_buffer
                 image.hAlign = "CENTER"
                 return image
             except Exception:
-                pass
+                logger.warning('A report-card image could not be decoded; using a placeholder.', exc_info=True)
         placeholder = Table(
             [[Paragraph(escape(label).replace("\n", "<br/>"), style)]],
             colWidths=[width],
@@ -597,6 +803,31 @@ def generate_report_card_pdf_response(
             ("BOTTOMPADDING", (0, 0), (-1, -1), 2.2),
         ]))
         return bar
+
+    # Prepare the official stamp once per report-card PDF. The bundled raster
+    # bytes are cached at module level so class-wide exports do not reread the
+    # same asset from disk for every student.
+    stamp_bytes = _read_media_bytes(media_files.get("principal_stamp"))
+    stamp_reader = None
+    if stamp_bytes:
+        if is_black_white:
+            try:
+                from PIL import Image as PILImage
+                stamp_buffer = io.BytesIO()
+                with PILImage.open(io.BytesIO(stamp_bytes)) as stamp_image:
+                    rgba = stamp_image.convert("RGBA")
+                    alpha = rgba.getchannel("A")
+                    grayscale = rgba.convert("L").convert("RGBA")
+                    grayscale.putalpha(alpha)
+                    grayscale.save(stamp_buffer, format="PNG")
+                stamp_buffer.seek(0)
+                stamp_bytes = stamp_buffer.getvalue()
+            except Exception:
+                logger.warning("Unable to convert the report-card stamp to monochrome.", exc_info=True)
+        try:
+            stamp_reader = ImageReader(io.BytesIO(stamp_bytes))
+        except Exception:
+            logger.warning("The report-card principal stamp could not be prepared.", exc_info=True)
 
     def draw_page(canvas, doc):
         canvas.saveState()
@@ -624,13 +855,32 @@ def generate_report_card_pdf_response(
         canvas.drawPath(path, fill=1, stroke=0)
         canvas.setFont("Times-Roman", 5.5)
         canvas.setFillColor(muted)
-        footer_name = school.get("school_name") or "SCHOOL"
-        canvas.drawString(8 * mm, 7 * mm, str(footer_name)[:80])
+        footer_name = str(school.get("school_name") or "SCHOOL")
+        stamp_size = 22 * mm
+        footer_left_limit = (page_width / 2) - (stamp_size / 2) - (10 * mm)
+        while footer_name and canvas.stringWidth(footer_name, "Times-Roman", 5.5) > footer_left_limit:
+            footer_name = footer_name[:-4].rstrip() + "..."
+        canvas.drawString(8 * mm, 7 * mm, footer_name)
         canvas.drawRightString(page_width - 8 * mm, 7 * mm, "OFFICIAL ACADEMIC RECORD")
+
+        if stamp_reader:
+            try:
+                canvas.drawImage(
+                    stamp_reader,
+                    (page_width - stamp_size) / 2,
+                    4.5 * mm,
+                    width=stamp_size,
+                    height=stamp_size,
+                    preserveAspectRatio=True,
+                    anchor="c",
+                    mask="auto",
+                )
+            except Exception:
+                logger.warning("The report-card principal stamp could not be drawn.", exc_info=True)
         canvas.restoreState()
 
     # School identity: crest/logo on the left, institutional name and contacts.
-    logo = image_or_placeholder(paths.get("school_logo"), 19 * mm, 19 * mm, "SCHOOL\nCREST")
+    logo = image_or_placeholder(media_files.get("school_logo"), 25 * mm, 25 * mm, "SCHOOL\nCREST")
     identity_text = Table([
         [Paragraph(escape((school.get("school_name") or "SCHOOL NAME").upper()), school_style)],
         [Paragraph(
@@ -645,8 +895,8 @@ def generate_report_card_pdf_response(
             ),
             contact_style,
         )],
-    ], colWidths=[usable_width - 25 * mm])
-    header = Table([[logo, identity_text]], colWidths=[25 * mm, usable_width - 25 * mm])
+    ], colWidths=[usable_width - 31 * mm])
+    header = Table([[logo, identity_text]], colWidths=[31 * mm, usable_width - 31 * mm])
     header.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), paper),
         ("BOX", (0, 0), (-1, -1), 0.8, gold),
@@ -680,7 +930,7 @@ def generate_report_card_pdf_response(
     ]))
 
     # Student identity and photograph.
-    photo = image_or_placeholder(paths.get("student_photo"), 21 * mm, 25 * mm, "PASSPORT\nPHOTO")
+    photo = image_or_placeholder(media_files.get("student_photo"), 21 * mm, 25 * mm, "PASSPORT\nPHOTO")
     info_rows = [
         [P("STUDENT NAME", label_style), P(student.get("full_name"), value_style),
          P("ADMISSION NO.", label_style), P(student.get("admission_number"), value_style), photo],
@@ -725,9 +975,12 @@ def generate_report_card_pdf_response(
 
     # Compact overall performance strip, retaining the useful summary from
     # the reference while omitting the grade key and duplicate comment panel.
-    position = (
+    position = performance.get("rank_display") or (
         f"{performance.get('class_position')}/{performance.get('total_students_in_class')}"
-        if performance.get("class_position") else "—"
+        if performance.get("class_position") else (
+            f"Arm {performance.get('arm_position')}/{performance.get('total_students_in_arm') or performance.get('total_students_in_class')}"
+            if performance.get("arm_position") else "—"
+        )
     )
     summary_specs = [
         ("TOTAL MARKS OBTAINED", performance.get("total_score"), purple),
@@ -764,7 +1017,7 @@ def generate_report_card_pdf_response(
     # established one-page A4 portrait design for normal school subject counts.
     subject_count = len(subjects)
     rendered_subject_count = max(1, subject_count)
-    target_subject_body_height_mm = 90.0
+    target_subject_body_height_mm = 54.0
     row_height_mm = min(6.0, max(1.0, target_subject_body_height_mm / rendered_subject_count))
     row_height = row_height_mm * mm
     row_height_points = row_height_mm * mm
@@ -785,9 +1038,12 @@ def generate_report_card_pdf_response(
     subject_rows_source = subjects or [{}]
     for index, subject in enumerate(subject_rows_source):
         remark = subject.get("teacher_remark") or subject.get("remark") or ""
+        subject_label = subject.get("subject_name") or ""
+        if subject.get("exemption_adjusted"):
+            subject_label = f"{subject_label} *"
         subject_rows.append([
             P(index + 1 if subject_count else "—", dynamic_style),
-            P(subject.get("subject_name") if subject_count else "No subject results are available.", dynamic_style, fallback=" "),
+            P(subject_label if subject_count else "No subject results are available.", dynamic_style, fallback=" "),
             P(subject.get("ca_score"), dynamic_style, fallback=" "),
             P(subject.get("exam_score"), dynamic_style, fallback=" "),
             P(subject.get("total_score"), dynamic_style, fallback=" "),
@@ -920,9 +1176,9 @@ def generate_report_card_pdf_response(
     ]))
 
     # Signature panels retain a clear signing area whether or not images exist.
-    def signature_block(role, name, path, width):
-        if path and os.path.isfile(path):
-            signature_content = image_or_placeholder(path, 34 * mm, 8 * mm, "SIGNATURE")
+    def signature_block(role, name, source, width):
+        if source:
+            signature_content = image_or_placeholder(source, 34 * mm, 8 * mm, "SIGNATURE")
         else:
             signature_content = Table([[""]], colWidths=[34 * mm], rowHeights=[8 * mm])
             signature_content.setStyle(TableStyle([
@@ -950,11 +1206,11 @@ def generate_report_card_pdf_response(
 
     signature_width = half_width - 1.5 * mm
     signatures = Table([[
-        signature_block("PRINCIPAL", school.get("principal_name"), paths.get("principal_signature"), signature_width),
+        signature_block("PRINCIPAL", school.get("principal_name"), media_files.get("principal_signature"), signature_width),
         signature_block(
             "EXAMINATION COMMITTEE CHAIRMAN",
             school.get("chairman_name"),
-            paths.get("chairman_signature"),
+            media_files.get("chairman_signature"),
             signature_width,
         ),
     ]], colWidths=[half_width, half_width])
@@ -981,12 +1237,35 @@ def generate_report_card_pdf_response(
         ("BOTTOMPADDING", (0, 0), (-1, -1), 1.6),
     ]))
 
+    exemption_adjusted_subjects = [
+        item for item in subjects if item.get("exemption_adjusted")
+    ]
+    reconciliation_warning = None
+    if report_data.get("has_reconciliation_warning"):
+        reconciliation_warning = Paragraph(
+            escape(
+                "RESULT RECONCILIATION WARNING: One or more subject breakdowns do not reconcile with the saved result totals. Do not publish until the results are reviewed and recomputed."
+            ),
+            warning_style,
+        )
+    exemption_note = None
+    if exemption_adjusted_subjects:
+        exemption_note = Paragraph(
+            escape(
+                "EXEMPTION ADJUSTMENT: An asterisk (*) marks a subject whose CA and examination "
+                "contributions were proportionally adjusted after an assessment exemption."
+            ),
+            tiny_style,
+        )
+
     blocks = [
         header, Spacer(1, 1.2 * mm),
         title, Spacer(1, 1.3 * mm),
         section_bar("Student Information"), info_table,
         section_bar("Overall Performance"), summary_table,
         section_bar("Academic Results"), subject_table,
+        *([reconciliation_warning] if reconciliation_warning else []),
+        *([exemption_note] if exemption_note else []),
         section_bar("Affective and Psychomotor Assessment"), assessments,
         teacher_comment,
         resumption,
@@ -1006,16 +1285,18 @@ def generate_report_card_pdf_response(
         r"[^A-Za-z0-9_-]", "_",
         str(exam_title).replace(" ", "_")[:70],
     )
+    footer_reserved_height = 27 * mm
+    top_content_margin = margin + 1 * mm
     if target_canvas is not None:
         try:
-            available_height = page_height - (2 * (margin + 1 * mm))
+            available_height = page_height - top_content_margin - footer_reserved_height
             _, content_height = frame_table.wrapOn(
                 target_canvas, usable_width, available_height
             )
             if content_height > available_height:
                 raise ValueError("The report-card content exceeds the available A4 page height.")
             draw_page(target_canvas, None)
-            frame_table.drawOn(target_canvas, margin, margin + 1 * mm)
+            frame_table.drawOn(target_canvas, margin, footer_reserved_height)
             target_canvas.showPage()
             return None
         except Exception as exc:
@@ -1030,8 +1311,8 @@ def generate_report_card_pdf_response(
         pagesize=A4,
         rightMargin=margin,
         leftMargin=margin,
-        topMargin=margin + 1 * mm,
-        bottomMargin=margin + 1 * mm,
+        topMargin=top_content_margin,
+        bottomMargin=footer_reserved_height,
         title=f"{exam_title} - {student.get('full_name', admission_no)}",
         author=school.get("school_name") or "School",
     )

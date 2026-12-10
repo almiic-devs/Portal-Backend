@@ -1,15 +1,16 @@
 """Aggregated score-submission monitoring for the administrator result workflow.
 
-The expected-entry calculation deliberately mirrors the current examination
-services: active ENROLLED/REPEATING enrollments x active class subjects x the
-active assessment components applicable to the selected class and term.
+The expected-entry calculation mirrors the examination workflow: active,
+submitted and administrator-confirmed ENROLLED/REPEATING enrollments are paired
+only with the active subjects registered and available for each student's track,
+then expanded across the applicable assessment components.
 """
 
-from django.db.models import Count, Max, Q
+from django.db.models import Count, Max, Q, Exists, OuterRef
 
 from apps.academics.models import ClassArm
 from apps.staff.models import TeacherAssignment
-from apps.students.models import StudentEnrollment
+from apps.students.models import StudentEnrollment, StudentEnrollmentSubject
 
 from .models import ResultWorkflowAudit, ResultWorkflowStatus, StudentScore
 from .services import get_applicable_components
@@ -55,12 +56,12 @@ def build_score_submission_monitor(academic_term, class_obj, class_arm=None) -> 
     if class_arm is not None:
         active_enrollments = active_enrollments.filter(class_arm_id=class_arm.id)
 
-    enrollment_counts = {
-        row["class_arm_id"]: row["student_count"]
-        for row in active_enrollments.values("class_arm_id").annotate(
-            student_count=Count("id")
-        )
-    }
+    active_enrollment_rows = list(active_enrollments.select_related('class_arm').prefetch_related(
+        'subject_registrations__class_subject__subject'
+    ))
+    enrollment_counts = {}
+    for enrollment in active_enrollment_rows:
+        enrollment_counts[enrollment.class_arm_id] = enrollment_counts.get(enrollment.class_arm_id, 0) + 1
 
     if class_arm is not None:
         arm_groups = [{
@@ -109,19 +110,48 @@ def build_score_submission_monitor(academic_term, class_obj, class_arm=None) -> 
         ).select_related("class_obj")
     )
 
+    eligible_enrollments_by_subject = {link.id: [] for link in subject_links}
+    for enrollment in active_enrollment_rows:
+        if not enrollment.subjects_submitted or not enrollment.subjects_confirmed:
+            continue
+        for registration in enrollment.subject_registrations.all():
+            link = registration.class_subject
+            if (
+                link.academic_session_id != academic_term.session_id
+                or link.class_obj_id != class_obj.id
+                or not link.is_active
+                or not link.subject.is_active
+                or not link.is_available_for_track(enrollment.academic_track)
+            ):
+                continue
+            if link.id in eligible_enrollments_by_subject:
+                eligible_enrollments_by_subject[link.id].append(enrollment)
+
     subject_ids = [link.subject_id for link in subject_links]
     component_ids = [component.id for component in components]
 
     score_aggregates = {}
     if subject_ids and component_ids:
+        registered_scope = StudentEnrollmentSubject.objects.filter(
+            student_enrollment_id=OuterRef('student_enrollment_id'),
+            class_subject__academic_session_id=academic_term.session_id,
+            class_subject__class_obj_id=class_obj.id,
+            class_subject__subject_id=OuterRef('subject_id'),
+            class_subject__is_active=True,
+            class_subject__subject__is_active=True,
+        )
         score_rows = StudentScore.objects.filter(
             student_enrollment__academic_session_id=academic_term.session_id,
             student_enrollment__class_obj_id=class_obj.id,
             student_enrollment__status__in=ACTIVE_ENROLLMENT_STATUSES,
+            student_enrollment__subjects_submitted=True,
+            student_enrollment__subjects_confirmed=True,
             academic_term_id=academic_term.id,
             subject_id__in=subject_ids,
             assessment_component_id__in=component_ids,
-        )
+        ).annotate(
+            _has_subject_registration=Exists(registered_scope)
+        ).filter(_has_subject_registration=True)
         if class_arm is not None:
             score_rows = score_rows.filter(student_enrollment__class_arm_id=class_arm.id)
 
@@ -214,9 +244,13 @@ def build_score_submission_monitor(academic_term, class_obj, class_arm=None) -> 
         subject = subject_link.subject
         subject_assignments = assignments_by_subject.get(subject.id, [])
 
+        eligible_subject_enrollments = eligible_enrollments_by_subject.get(subject_link.id, [])
         for arm_group in arm_groups:
             arm_id = arm_group["id"]
-            expected_students = arm_group["expected_students"]
+            expected_students = sum(
+                1 for enrollment in eligible_subject_enrollments
+                if enrollment.class_arm_id == arm_id
+            )
             component_rows = []
             row_totals = {
                 "expected_entries": expected_students * len(components),
@@ -369,6 +403,10 @@ def build_score_submission_monitor(academic_term, class_obj, class_arm=None) -> 
         "active_subjects_count": len(subject_links),
         "active_components_count": len(components),
         "active_students_count": sum(group["expected_students"] for group in arm_groups),
+        "unconfirmed_students_count": sum(
+            1 for enrollment in active_enrollment_rows
+            if not enrollment.subjects_submitted or not enrollment.subjects_confirmed
+        ),
         "totals": totals,
         "subjects": subject_rows,
     }

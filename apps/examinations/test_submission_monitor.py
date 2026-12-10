@@ -8,7 +8,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
 from apps.staff.models import Staff, TeacherAssignment
-from apps.students.models import Student, StudentEnrollment
+from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
 
 from .models import AssessmentComponent, ResultWorkflowAudit, ResultWorkflowStatus, StudentScore
 from .monitoring import build_score_submission_monitor
@@ -113,7 +113,7 @@ class ScoreSubmissionMonitorTests(TestCase):
             status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
         )
 
-    def create_enrollment(self, login_id, first_name, arm):
+    def create_enrollment(self, login_id, first_name, arm, track=StudentEnrollment.AcademicTrack.GENERAL):
         user = User.objects.create_user(
             login_id=login_id,
             email=f"{login_id.lower()}@example.invalid",
@@ -133,6 +133,7 @@ class ScoreSubmissionMonitorTests(TestCase):
             class_obj=self.class_obj,
             class_arm=arm,
             enrollment_date=date(2098, 9, 1),
+            academic_track=track,
         )
 
     def create_score(self, enrollment, component, *, score=None, absent=False, exempted=False, status):
@@ -182,6 +183,30 @@ class ScoreSubmissionMonitorTests(TestCase):
         self.assertEqual(arm_b["draft_entries"], 1)
         self.assertEqual(arm_b["exempted_entries"], 1)
         self.assertEqual(arm_b["status"], "READY_TO_SUBMIT")
+
+    def test_monitor_excludes_unavailable_and_unconfirmed_track_students_from_subject_totals(self):
+        class_subject = ClassSubject.objects.get(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.subject,
+        )
+        class_subject.available_tracks = ['ARTS', 'COMMERCIAL', 'GENERAL']
+        class_subject.save(update_fields=['available_tracks'])
+        science_enrollment = self.create_enrollment(
+            'MON-STU-SCI', 'Science', self.arm_a,
+            track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+
+        data = build_score_submission_monitor(self.term, self.class_obj)
+        arm_a = next(row for row in data['subjects'] if row['class_arm_name'] == 'A')
+
+        self.assertEqual(data['active_students_count'], 4)
+        self.assertEqual(data['unconfirmed_students_count'], 1)
+        self.assertEqual(arm_a['expected_students'], 2)
+        self.assertFalse(StudentEnrollmentSubject.objects.filter(
+            student_enrollment=science_enrollment,
+            class_subject=class_subject,
+        ).exists())
 
     def test_monitor_can_be_scoped_to_one_arm(self):
         data = build_score_submission_monitor(self.term, self.class_obj, self.arm_b)

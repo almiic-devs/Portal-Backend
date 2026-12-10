@@ -1,0 +1,312 @@
+from datetime import date
+from decimal import Decimal
+
+from django.test import TestCase
+from django.utils import timezone
+from rest_framework.exceptions import ValidationError
+from rest_framework.test import APIRequestFactory, force_authenticate
+
+from apps.accounts.models import Role, User
+from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassSubject, Subject
+from apps.staff.models import Staff, TeacherAssignment
+from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
+
+from .models import (
+    AssessmentComponent,
+    GradingScale,
+    StudentResult,
+    StudentScore,
+    StudentTermSummary,
+    ResultWorkflowStatus,
+)
+from .services import (
+    compute_class_term_results,
+    record_bulk_student_scores,
+    submit_subject_scores,
+    transition_class_result_workflow,
+)
+from .views import StudentScoreViewSet
+
+
+class SubjectRegistrationResultWorkflowTests(TestCase):
+    def setUp(self):
+        self.session = AcademicSession.objects.create(
+            name='2099/2100',
+            start_date=date(2099, 9, 1),
+            end_date=date(2100, 7, 31),
+        )
+        self.term = AcademicTerm.objects.create(
+            session=self.session,
+            name=AcademicTerm.TermChoices.FIRST,
+            start_date=date(2099, 9, 1),
+            end_date=date(2099, 12, 20),
+        )
+        self.class_obj = Class.objects.create(
+            name='Registration JSS 1',
+            code='REG-JSS1',
+            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
+        )
+        self.math = Subject.objects.create(name='Mathematics', code='REG-MTH')
+        self.english = Subject.objects.create(name='English Language', code='REG-ENG')
+        self.math_link = ClassSubject.objects.create(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.math,
+            is_compulsory=True,
+            is_active=True,
+        )
+        self.english_link = ClassSubject.objects.create(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.english,
+            is_compulsory=False,
+            is_active=True,
+        )
+        self.component = AssessmentComponent.objects.create(
+            academic_session=self.session,
+            academic_term=self.term,
+            class_obj=self.class_obj,
+            category='EXAMINATION',
+            name='Final Examination',
+            code='REG-EXAM',
+            maximum_score=100,
+            weight_percentage=100,
+            is_active=True,
+        )
+        GradingScale.objects.create(
+            academic_session=None,
+            education_level=None,
+            grade_letter='A',
+            min_score=Decimal('0.00'),
+            max_score=Decimal('100.00'),
+            grade_point=Decimal('5.00'),
+            remark='Excellent',
+            is_active=True,
+        )
+
+        staff_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STAFF)
+        self.teacher_user = User.objects.create_user(
+            login_id='STF-REG-001',
+            email='registration-teacher@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        self.teacher_user.roles.add(staff_role)
+        self.teacher = Staff.objects.create(
+            user=self.teacher_user,
+            first_name='Result',
+            last_name='Teacher',
+            gender='FEMALE',
+        )
+        for subject in (self.math, self.english):
+            TeacherAssignment.objects.create(
+                staff=self.teacher,
+                academic_session=self.session,
+                class_obj=self.class_obj,
+                class_arm=None,
+                subject=subject,
+                assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+                is_active=True,
+            )
+
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        self.admin_user = User.objects.create_user(
+            login_id='ADM-REG-001',
+            email='registration-admin@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        self.admin_user.roles.add(admin_role)
+
+        self.enrollment_a = self.create_enrollment('REG-STU-001', 'Ada')
+        self.enrollment_b = self.create_enrollment('REG-STU-002', 'Bola')
+
+        # Both enrollments automatically receive compulsory Mathematics.
+        # Only Ada selects the optional English Language subject.
+        StudentEnrollmentSubject.objects.create(
+            student_enrollment=self.enrollment_a,
+            class_subject=self.english_link,
+        )
+        for enrollment in (self.enrollment_a, self.enrollment_b):
+            enrollment.subjects_submitted = True
+            enrollment.subjects_confirmed = True
+            enrollment.subjects_submitted_at = timezone.now()
+            enrollment.save(update_fields=[
+                'subjects_submitted', 'subjects_confirmed', 'subjects_submitted_at', 'updated_at',
+            ])
+
+    def create_enrollment(self, login_id, first_name):
+        user = User.objects.create_user(
+            login_id=login_id,
+            email=f'{login_id.lower()}@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student = Student.objects.create(
+            user=user,
+            first_name=first_name,
+            last_name='Learner',
+            date_of_birth=date(2012, 1, 1),
+            gender='FEMALE',
+            admission_date=date(2099, 9, 1),
+        )
+        return StudentEnrollment.objects.create(
+            student=student,
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            enrollment_date=date(2099, 9, 1),
+        )
+
+    def create_score(self, enrollment, subject, score, status=StudentScore.ScoreSubmissionStatus.SUBMITTED):
+        return StudentScore.objects.create(
+            student_enrollment=enrollment,
+            academic_term=self.term,
+            subject=subject,
+            assessment_component=self.component,
+            score=Decimal(str(score)),
+            max_score_snapshot=Decimal('100.00'),
+            weight_snapshot=Decimal('100.00'),
+            status=status,
+            submitted_at=timezone.now() if status == StudentScore.ScoreSubmissionStatus.SUBMITTED else None,
+        )
+
+    def test_score_sheet_only_returns_students_registered_for_selected_subject(self):
+        request = APIRequestFactory().get('/api/v1/examinations/scores/score-sheet/', {
+            'academic_term': str(self.term.id),
+            'class_obj': str(self.class_obj.id),
+            'subject': str(self.english.id),
+            'assessment_component': str(self.component.id),
+        })
+        force_authenticate(request, user=self.teacher_user)
+        response = StudentScoreViewSet.as_view({'get': 'score_sheet'})(request)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [row['student_enrollment'] for row in response.data['data']['rows']],
+            [str(self.enrollment_a.id)],
+        )
+
+    def test_bulk_score_entry_rejects_a_student_not_registered_for_subject(self):
+        with self.assertRaises(ValidationError) as context:
+            record_bulk_student_scores({
+                'academic_term': self.term.id,
+                'class_obj': self.class_obj.id,
+                'subject': self.english.id,
+                'assessment_component': self.component.id,
+                'scores': [{
+                    'student_enrollment': self.enrollment_b.id,
+                    'score': Decimal('65.00'),
+                    'is_absent': False,
+                    'is_exempted': False,
+                }],
+            }, self.teacher_user)
+
+        self.assertIn('not registered', str(context.exception).lower())
+        self.assertFalse(StudentScore.objects.filter(
+            student_enrollment=self.enrollment_b,
+            subject=self.english,
+            academic_term=self.term,
+        ).exists())
+
+    def test_subject_submission_checks_only_confirmed_registrants(self):
+        score = self.create_score(
+            self.enrollment_a,
+            self.english,
+            74,
+            status=StudentScore.ScoreSubmissionStatus.DRAFT,
+        )
+
+        submitted_count = submit_subject_scores(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            subject_id=self.english.id,
+            user=self.teacher_user,
+        )
+
+        score.refresh_from_db()
+        self.assertEqual(submitted_count, 1)
+        self.assertEqual(score.status, StudentScore.ScoreSubmissionStatus.SUBMITTED)
+        self.assertIsNotNone(score.submitted_at)
+        self.assertFalse(StudentScore.objects.filter(
+            student_enrollment=self.enrollment_b,
+            subject=self.english,
+            academic_term=self.term,
+        ).exists())
+
+    def test_computation_creates_results_only_for_each_students_registered_subjects(self):
+        self.create_score(self.enrollment_a, self.math, 80)
+        self.create_score(self.enrollment_a, self.english, 90)
+        self.create_score(self.enrollment_b, self.math, 70)
+
+        summaries = compute_class_term_results(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.admin_user,
+        )
+
+        self.assertEqual(len(summaries), 2)
+        self.assertEqual(StudentResult.objects.filter(academic_term=self.term).count(), 3)
+        self.assertEqual(
+            set(StudentResult.objects.filter(
+                student_enrollment=self.enrollment_a,
+                academic_term=self.term,
+            ).values_list('subject_id', flat=True)),
+            {self.math.id, self.english.id},
+        )
+        self.assertEqual(
+            set(StudentResult.objects.filter(
+                student_enrollment=self.enrollment_b,
+                academic_term=self.term,
+            ).values_list('subject_id', flat=True)),
+            {self.math.id},
+        )
+
+        summary_a = StudentTermSummary.objects.get(
+            student_enrollment=self.enrollment_a,
+            academic_term=self.term,
+        )
+        summary_b = StudentTermSummary.objects.get(
+            student_enrollment=self.enrollment_b,
+            academic_term=self.term,
+        )
+        self.assertEqual(summary_a.subjects_offered, 2)
+        self.assertEqual(summary_b.subjects_offered, 1)
+        self.assertEqual(summary_a.average_score, Decimal('85.00'))
+        self.assertEqual(summary_b.average_score, Decimal('70.00'))
+
+    def test_result_approval_rejects_subject_results_not_in_confirmed_registration(self):
+        self.create_score(self.enrollment_a, self.math, 80)
+        self.create_score(self.enrollment_a, self.english, 90)
+        self.create_score(self.enrollment_b, self.math, 70)
+        compute_class_term_results(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.admin_user,
+        )
+        StudentResult.objects.create(
+            student_enrollment=self.enrollment_b,
+            academic_term=self.term,
+            subject=self.english,
+            status=ResultWorkflowStatus.UNDER_REVIEW,
+        )
+
+        with self.assertRaises(ValidationError) as context:
+            transition_class_result_workflow(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                target_status=ResultWorkflowStatus.APPROVED,
+                user=self.admin_user,
+            )
+
+        self.assertIn('do not match', str(context.exception).lower())
+
+    def test_computation_blocks_when_any_active_enrollment_is_unconfirmed(self):
+        unconfirmed_enrollment = self.create_enrollment('REG-STU-003', 'Chika')
+        self.assertFalse(unconfirmed_enrollment.subjects_confirmed)
+
+        with self.assertRaises(ValidationError) as context:
+            compute_class_term_results(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=self.admin_user,
+            )
+
+        self.assertIn('not had their subject registration confirmed', str(context.exception).lower())
+        self.assertFalse(StudentTermSummary.objects.filter(academic_term=self.term).exists())

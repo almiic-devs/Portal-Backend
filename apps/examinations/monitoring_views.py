@@ -24,8 +24,9 @@ class ScoreSubmissionMonitorView(APIView):
         summary="Get class score-submission progress",
         description=(
             "Returns subject and class-arm progress for every active assessment component. "
-            "Expected entries mirror the current computation/submission rules: active "
-            "ENROLLED and REPEATING students, active class subjects and applicable active components."
+            "Expected entries are based on administrator-confirmed student-subject registrations "
+            "for active ENROLLED and REPEATING students, multiplied by the applicable active components. "
+            "Unconfirmed enrollments are reported separately and are not included in score sheets."
         ),
         parameters=[
             OpenApiParameter("academic_term", OpenApiTypes.UUID, OpenApiParameter.QUERY, required=True),

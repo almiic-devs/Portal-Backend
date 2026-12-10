@@ -1,5 +1,7 @@
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
+from apps.academics.models import ClassSubject
+from apps.students.models import StudentEnrollmentSubject
 from .models import (
     Examination,
     AssessmentComponent,
@@ -234,13 +236,27 @@ class StudentScoreSerializer(serializers.ModelSerializer):
                 'assessment_component': 'Assessment component is restricted to a different class.'
             })
 
-        if (not subject.is_active and self.instance is None) or not enrollment.class_obj.class_subjects.filter(
+        class_subject = ClassSubject.objects.filter(
             academic_session=enrollment.academic_session,
+            class_obj=enrollment.class_obj,
             subject=subject,
             is_active=True,
+            subject__is_active=True,
+        ).first()
+        if class_subject is None or not class_subject.is_available_for_track(enrollment.academic_track):
+            raise serializers.ValidationError({
+                'subject': 'The selected subject is not available for the student\'s academic track.'
+            })
+        if not enrollment.subjects_submitted or not enrollment.subjects_confirmed:
+            raise serializers.ValidationError({
+                'student_enrollment': 'The student subject registration must be submitted and administrator-confirmed before score entry.'
+            })
+        if not StudentEnrollmentSubject.objects.filter(
+            student_enrollment=enrollment,
+            class_subject=class_subject,
         ).exists():
             raise serializers.ValidationError({
-                'subject': 'The selected subject is not active for the student\'s class.'
+                'student_enrollment': 'The student is not registered for this subject.'
             })
 
         if instance.score is not None:

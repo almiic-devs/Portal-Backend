@@ -14,8 +14,8 @@
   .sheet:before { top: 0; left: 0; clip-path: polygon(0 0,100% 0,0 100%); }
   .sheet:after { bottom: 0; right: 0; clip-path: polygon(100% 100%,0 100%,100% 0); }
   .content { position: relative; z-index: 1; }
-  .identity { display: grid; grid-template-columns: 23mm 1fr; gap: 3mm; align-items: center; padding: 2mm 3mm 2.5mm; border-bottom: .8mm solid #4b1f63; }
-  .logo, .logo-placeholder { width: 20mm; height: 20mm; object-fit: contain; display:flex; align-items:center; justify-content:center; text-align:center; border: .35mm solid #c6a34a; background:#fff9e8; color:#4b1f63; font-size:6pt; font-weight:bold; }
+  .identity { display: grid; grid-template-columns: 30mm 1fr; gap: 3mm; align-items: center; padding: 2mm 3mm 2.5mm; border-bottom: .8mm solid #4b1f63; }
+  .logo, .logo-placeholder { width: 26mm; height: 26mm; object-fit: contain; display:flex; align-items:center; justify-content:center; text-align:center; border: .35mm solid #c6a34a; background:#fff9e8; color:#4b1f63; font-size:6pt; font-weight:bold; }
   .school-name { margin:0; color:#4b1f63; font-size:16pt; line-height:1.05; text-align:center; text-transform:uppercase; letter-spacing:.2pt; }
   .school-contact { margin-top:1.2mm; color:#6c5a70; text-align:center; font-size:6.3pt; line-height:1.3; }
   .exam-banner { margin:2mm 0 1.5mm; padding:2.3mm 3mm 2mm; text-align:center; color:#e9d18b; background:#4b1f63; border-top:.4mm solid #c6a34a; border-bottom:.8mm solid #c6a34a; }
@@ -51,6 +51,8 @@
   body.black-white .sheet:before, body.black-white .sheet:after { background:#111; }
   .subjects td.grade { font-weight:bold; }
   .subjects td.remark { font-weight:bold; }
+  .exemption-note { margin:1mm 0 0; color:#6c5a70; font-family:Arial,sans-serif; font-size:5.6pt; line-height:1.2; }
+  .reconciliation-warning { margin:1mm 0 0; padding:1mm; color:#8a1c1c; background:#fff1f1; font-family:Arial,sans-serif; font-size:5.8pt; line-height:1.2; }
   .assessment-grid { display:grid; grid-template-columns:1fr 1fr; gap:2mm; margin-top:1.7mm; }
   .trait-table { font-size:6pt; }
   .trait-table th { padding:.8mm 1.2mm; color:#e9d18b; background:#4b1f63; border:.2mm solid #c6a34a; font-family:Arial,sans-serif; font-size:5.7pt; text-align:left; }
@@ -68,7 +70,10 @@
   .signature-space { width:35mm; height:8mm; margin:0 auto; border-bottom:.3mm solid #6c5a70; }
   .signature-name { margin-top:.6mm; color:#302238; font-size:6.5pt; font-weight:bold; }
   .signature-caption { color:#6c5a70; font-family:Arial,sans-serif; font-size:5.4pt; font-weight:bold; }
-  .footer { display:flex; justify-content:space-between; margin-top:1.2mm; padding-top:.8mm; border-top:.35mm solid #c6a34a; color:#6c5a70; font-size:5.3pt; }
+  .footer { display:grid; grid-template-columns:1fr 22mm 1fr; align-items:center; gap:1mm; min-height:21mm; margin-top:1.2mm; padding-top:.8mm; border-top:.35mm solid #c6a34a; color:#6c5a70; font-size:5.3pt; }
+  .footer span:first-child { text-align:left; }
+  .footer span:last-child { text-align:right; }
+  .principal-stamp { display:block; width:20mm; height:20mm; object-fit:contain; justify-self:center; }
   @media screen { body { padding:10px 0; } .sheet { box-shadow:0 7px 25px rgba(53,20,71,.15); } }
   @media print { html,body { background:#fff; } .sheet { width:auto; min-height:0; margin:0; border:0; } .sheet:before,.sheet:after { display:none; } }
 </style>
@@ -113,7 +118,7 @@
   <section class="summary">
     <div class="summary-card"><span class="summary-label">Total Marks Obtained</span><span class="summary-value">{{ report.performance_summary.total_score }}</span></div>
     <div class="summary-card"><span class="summary-label">Overall Average</span><span class="summary-value">{{ report.performance_summary.average_score }}%</span></div>
-    <div class="summary-card"><span class="summary-label">Overall Rank</span><span class="summary-value">{% if report.performance_summary.class_position %}{{ report.performance_summary.class_position }}/{{ report.performance_summary.total_students_in_class }}{% else %}—{% endif %}</span></div>
+    <div class="summary-card"><span class="summary-label">Overall Rank</span><span class="summary-value">{{ report.performance_summary.rank_display|default:"—" }}</span></div>
     <div class="summary-card"><span class="summary-label">Subjects Offered</span><span class="summary-value">{{ report.performance_summary.subjects_offered }}</span></div>
   </section>
 
@@ -123,7 +128,7 @@
     <tbody>
       {% for subject in report.subjects %}
       <tr>
-        <td>{{ forloop.counter }}</td><td>{{ subject.subject_name }}</td><td>{{ subject.ca_score|default:"—" }}</td>
+        <td>{{ forloop.counter }}</td><td>{{ subject.subject_name }}{% if subject.exemption_adjusted %} *{% endif %}</td><td>{{ subject.ca_score|default:"—" }}</td>
         <td>{{ subject.exam_score|default:"—" }}</td><td>{{ subject.total_score|default:"—" }}</td>
         <td>{{ subject.min_score|default:"—" }}</td><td>{{ subject.max_score|default:"—" }}</td>
         <td class="grade">{{ subject.grade|default:"—" }}</td><td class="remark">{{ subject.teacher_remark|default:"—" }}</td>
@@ -131,6 +136,12 @@
       {% empty %}<tr><td colspan="9">No subject results are available.</td></tr>{% endfor %}
     </tbody>
   </table>
+  {% if report.has_reconciliation_warning %}
+  <p class="reconciliation-warning">RESULT RECONCILIATION WARNING: One or more subject breakdowns do not reconcile with the saved result totals. Do not publish until the results are reviewed and recomputed.</p>
+  {% endif %}
+  {% if report.has_exemption_adjustment %}
+  <p class="exemption-note">EXEMPTION ADJUSTMENT: An asterisk (*) marks a subject whose CA and examination contributions were proportionally adjusted after an assessment exemption.</p>
+  {% endif %}
 
   <section class="assessment-grid">
     <table class="trait-table">
@@ -164,7 +175,11 @@
       <div class="signature-caption">EXAMINATION COMMITTEE CHAIRMAN</div>
     </div>
   </section>
-  <footer class="footer"><span>{{ report.school_info.school_name }}</span><span>OFFICIAL ACADEMIC RECORD</span></footer>
+  <footer class="footer">
+    <span>{{ report.school_info.school_name }}</span>
+    {% if report.school_info.principal_stamp_url %}<img class="principal-stamp" src="{{ report.school_info.principal_stamp_url }}" alt="Official principal stamp">{% else %}<span></span>{% endif %}
+    <span>OFFICIAL ACADEMIC RECORD</span>
+  </footer>
 </div></main>
 </body>
 </html>

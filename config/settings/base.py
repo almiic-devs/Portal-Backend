@@ -29,7 +29,7 @@ INSTALLED_APPS = [
     'django.contrib.sessions',
     'django.contrib.messages',
     'django.contrib.staticfiles',
-    
+
     # Third-party apps
     'rest_framework',
     'rest_framework_simplejwt.token_blacklist',
@@ -122,9 +122,18 @@ USE_TZ = True
 # Static and Media Files
 STATIC_URL = '/static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
+# Keep media storage provider-configurable. Production deployments should use
+# a persistent disk or a remote object-storage backend; report-card PDFs read
+# through the storage API and do not depend on local FieldFile.path values.
+DEFAULT_FILE_STORAGE_BACKEND = env(
+    'DEFAULT_FILE_STORAGE_BACKEND',
+    default='django.core.files.storage.FileSystemStorage',
+)
+DEFAULT_FILE_STORAGE_OPTIONS = env.json('DEFAULT_FILE_STORAGE_OPTIONS', default={})
 STORAGES = {
     'default': {
-        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+        'BACKEND': DEFAULT_FILE_STORAGE_BACKEND,
+        'OPTIONS': DEFAULT_FILE_STORAGE_OPTIONS,
     },
     'staticfiles': {
         'BACKEND': 'whitenoise.storage.CompressedManifestStaticFilesStorage',

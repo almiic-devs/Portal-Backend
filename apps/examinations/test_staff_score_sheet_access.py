@@ -95,6 +95,59 @@ class StaffScoreSheetAccessTests(TestCase):
         self.assertEqual(len(response.data['data']['rows']), 1)
         self.assertEqual(response.data['data']['rows'][0]['student_enrollment'], str(self.enrollment.id))
 
+    def test_score_sheet_excludes_students_without_confirmed_track_subject_registration(self):
+        # Restrict Mathematics to the other tracks before enrolling a Science student.
+        class_subject = ClassSubject.objects.get(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.subject,
+        )
+        class_subject.available_tracks = ['ARTS', 'COMMERCIAL', 'GENERAL']
+        class_subject.save(update_fields=['available_tracks'])
+
+        science_user = User.objects.create_user(
+            login_id='STU-SHEET-SCI', email='sheet-science@example.invalid',
+            password='Strong-Test-Password-123!',
+        )
+        science_student = Student.objects.create(
+            user=science_user, first_name='Science', last_name='Learner',
+            date_of_birth=date(2012, 3, 1), gender='FEMALE',
+            admission_date=date(2099, 9, 1),
+        )
+        science_enrollment = StudentEnrollment.objects.create(
+            student=science_student, academic_session=self.session,
+            class_obj=self.class_obj, class_arm=self.arm_a,
+            enrollment_date=date(2099, 9, 1),
+            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+        arts_user = User.objects.create_user(
+            login_id='STU-SHEET-ART', email='sheet-arts@example.invalid',
+            password='Strong-Test-Password-123!',
+        )
+        arts_student = Student.objects.create(
+            user=arts_user, first_name='Arts', last_name='Learner',
+            date_of_birth=date(2012, 4, 2), gender='FEMALE',
+            admission_date=date(2099, 9, 1),
+        )
+        arts_enrollment = StudentEnrollment.objects.create(
+            student=arts_student, academic_session=self.session,
+            class_obj=self.class_obj, class_arm=self.arm_a,
+            enrollment_date=date(2099, 9, 1),
+            academic_track=StudentEnrollment.AcademicTrack.ARTS,
+        )
+        StudentEnrollment.objects.filter(pk=arts_enrollment.pk).update(
+            subjects_submitted=False,
+            subjects_confirmed=False,
+        )
+
+        response = self.score_sheet_request(self.teacher_user, class_arm=self.arm_a)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(len(response.data['data']['rows']), 1)
+        self.assertEqual(response.data['data']['rows'][0]['student_enrollment'], str(self.enrollment.id))
+        self.assertEqual(response.data['data']['unconfirmed_enrollment_count'], 1)
+        self.assertNotEqual(response.data['data']['rows'][0]['student_enrollment'], str(science_enrollment.id))
+
     def test_arm_assigned_teacher_cannot_load_another_arm(self):
         response = self.score_sheet_request(self.teacher_user, class_arm=self.arm_b)
         self.assertEqual(response.status_code, 403)

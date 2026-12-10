@@ -1,0 +1,90 @@
+<svg xmlns="http://www.w3.org/2000/svg"
+     width="1000" height="1000" viewBox="0 0 700 700"
+     role="img" aria-labelledby="title description">
+  <title id="title">Al-Mawrid Islamic International College — Principal stamp</title>
+  <desc id="description">Transparent, single-colour circular school stamp.</desc>
+
+  <defs>
+    <path id="upperArc" d="M 101 350 A 249 249 0 0 1 599 350"/>
+    <path id="lowerArc" d="M 101 350 A 249 249 0 0 0 599 350"/>
+
+    <!-- Subtle unevenness for a natural ink-stamp impression -->
+    <filter id="inkTexture" x="-6%" y="-6%" width="112%" height="112%">
+      <feTurbulence type="fractalNoise" baseFrequency="0.08"
+                    numOctaves="1" seed="13" result="grain"/>
+      <feDisplacementMap in="SourceGraphic" in2="grain" scale="0.7"
+                         xChannelSelector="R" yChannelSelector="G"/>
+    </filter>
+  </defs>
+
+  <g filter="url(#inkTexture)" opacity="0.94">
+    <!-- Seal rings -->
+    <g fill="none" stroke="#104C62" stroke-linecap="round">
+      <circle cx="350" cy="350" r="305" stroke-width="4.2"/>
+      <circle cx="350" cy="350" r="292" stroke-width="1.4"/>
+      <circle cx="350" cy="350" r="281" stroke-width="1.2"/>
+      <circle cx="350" cy="350" r="218" stroke-width="1.8"/>
+      <circle cx="350" cy="350" r="190" stroke-width="1.8"/>
+      <circle cx="350" cy="350" r="182" stroke-width="0.8"/>
+    </g>
+
+    <!-- Circular lettering -->
+    <g fill="#104C62" font-family="Arial, Helvetica, sans-serif"
+       text-anchor="middle">
+      <text font-size="19" font-weight="600" letter-spacing="1.2">
+        <textPath href="#upperArc" startOffset="50%">
+          AL-MAWRID ISLAMIC INTERNATIONAL COLLEGE
+        </textPath>
+      </text>
+
+      <text font-size="16" font-weight="600" letter-spacing="1.1">
+        <textPath href="#lowerArc" startOffset="50%">
+          ILORIN • KWARA STATE • EST. 2013
+        </textPath>
+      </text>
+    </g>
+
+    <!-- Small side separators -->
+    <g fill="#104C62">
+      <circle cx="100" cy="350" r="3.5"/>
+      <circle cx="600" cy="350" r="3.5"/>
+    </g>
+
+    <!-- Simplified open-book mark from the school logo -->
+    <g fill="none" stroke="#104C62" stroke-linecap="round"
+       stroke-linejoin="round">
+      <path d="M350 282
+               C330 270 304 268 282 275
+               L282 334
+               C306 328 330 331 350 346
+               C370 331 394 328 418 334
+               L418 275
+               C396 268 370 270 350 282 Z"
+            stroke-width="2.4"/>
+      <path d="M350 282 V346" stroke-width="2.1"/>
+
+      <path d="M293 286 C310 282 329 286 342 293" stroke-width="1.2"/>
+      <path d="M293 300 C310 296 329 300 342 307" stroke-width="1.2"/>
+      <path d="M293 314 C310 310 329 314 342 321" stroke-width="1.2"/>
+
+      <path d="M407 286 C390 282 371 286 358 293" stroke-width="1.2"/>
+      <path d="M407 300 C390 296 371 300 358 307" stroke-width="1.2"/>
+      <path d="M407 314 C390 310 371 314 358 321" stroke-width="1.2"/>
+    </g>
+
+    <!-- Divider and stamp-holder title -->
+    <path d="M304 370 H396" fill="none" stroke="#104C62"
+          stroke-width="1.2" stroke-linecap="round"/>
+    <circle cx="350" cy="370" r="2.2" fill="#104C62"/>
+
+    <g fill="#104C62" font-family="Arial, Helvetica, sans-serif"
+       text-anchor="middle">
+      <text x="350" y="399" font-size="11.5" font-weight="600"
+            letter-spacing="2.2">OFFICE OF THE</text>
+      <text x="350" y="431" font-size="25" font-weight="700"
+            letter-spacing="2.3">PRINCIPAL</text>
+      <text x="350" y="461" font-size="11.5" font-weight="600"
+            letter-spacing="1">KNOWLEDGE AND FAITH</text>
+    </g>
+  </g>
+</svg>

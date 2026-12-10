@@ -1,10 +1,9 @@
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 
 from apps.academics.models import (
     SchoolSettings,
     AcademicSession,
     AcademicTerm,
-    ClassSubject,
 )
 from apps.examinations.models import (
     Examination,
@@ -13,7 +12,7 @@ from apps.examinations.models import (
     ResultWorkflowStatus,
 )
 from apps.staff.models import TeacherAssignment
-from apps.students.models import Student, StudentEnrollment
+from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
 
 
 # Append to apps/dashboard/services.py:
@@ -71,7 +70,7 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
     if not current_enrollment and not session_id and all_enrollments:
         current_enrollment = all_enrollments[0]
 
-    # 3. Resolve Assigned Class Teacher & Offered Subjects for Current Enrollment
+    # 3. Resolve Assigned Class Teacher & the student's registered subjects
     class_teacher_info = None
     assigned_subjects = []
     classmates_count = 0
@@ -129,18 +128,20 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
                 if ta.subject_id not in subject_teacher_map or (enr_arm and ta.class_arm_id == enr_arm.id):
                     subject_teacher_map[ta.subject_id] = t_name
 
-        # Fetch subjects offered by the student's class
-        class_subjects = (
-            ClassSubject.objects.filter(
-                academic_session=enr_session,
-                class_obj=enr_class,
-                is_active=True,
-                subject__is_active=True,
-            )
-            .select_related('subject')
-            .order_by('subject__name')
+        # A student may offer a different subject combination from classmates.
+        # Display this enrollment's own session-scoped registrations rather
+        # than every subject available to the class.
+        registered_subjects = StudentEnrollmentSubject.objects.filter(
+            student_enrollment=current_enrollment,
+            class_subject__academic_session=enr_session,
+            class_subject__class_obj=enr_class,
+            class_subject__is_active=True,
+            class_subject__subject__is_active=True,
+        ).select_related('class_subject__subject').order_by(
+            'class_subject__display_order', 'class_subject__subject__name'
         )
-        for cs in class_subjects:
+        for registration in registered_subjects:
+            cs = registration.class_subject
             subj = cs.subject
             assigned_subjects.append({
                 "subject_id": str(subj.id),
@@ -152,11 +153,19 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
 
     # 4. Published Examination Results (Strictly PUBLISHED or LOCKED only)
     published_states = [ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED]
+    unpublished_subject_results = StudentResult.objects.filter(
+        student_enrollment_id=OuterRef('student_enrollment_id'),
+        academic_term_id=OuterRef('academic_term_id'),
+    ).exclude(status__in=published_states)
     published_summaries_qs = (
         StudentTermSummary.objects.filter(
             student_enrollment__student=student,
             status__in=published_states,
         )
+        .annotate(
+            _has_unpublished_subject_results=Exists(unpublished_subject_results)
+        )
+        .filter(_has_unpublished_subject_results=False)
         .select_related(
             'student_enrollment__academic_session',
             'student_enrollment__class_obj',
@@ -306,6 +315,8 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
             "status": current_enrollment.status,
             "classmates_count": classmates_count,
             "class_teacher": class_teacher_info,
+            "subjects_submitted": current_enrollment.subjects_submitted,
+            "subjects_confirmed": current_enrollment.subjects_confirmed,
             "assigned_subjects_count": len(assigned_subjects),
             "assigned_subjects": assigned_subjects,
         } if current_enrollment else None,

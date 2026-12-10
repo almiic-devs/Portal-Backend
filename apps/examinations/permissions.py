@@ -3,7 +3,7 @@ from rest_framework import permissions
 from django.db.models import Q
 from apps.students.models import StudentGuardian
 from apps.staff.models import TeacherAssignment
-from .models import ResultWorkflowStatus
+from .models import ResultWorkflowStatus, StudentResult, StudentTermSummary
 
 
 class IsExamAdminOrReadOnly(permissions.BasePermission):
@@ -98,40 +98,80 @@ class CanAccessResultRecord(permissions.BasePermission):
         enrollment = obj.student_enrollment
         student = enrollment.student
 
-        # Staff check: assigned to the class or subject in that session
+        # Staff access is deliberately different for a subject result and a
+        # whole-term report card. A subject-teacher assignment must never grant
+        # access to the student's complete report card (which contains every
+        # subject, totals, positions and remarks).
         if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
             assignments = TeacherAssignment.objects.filter(
                 staff=user.staff_profile,
-                academic_session=enrollment.academic_session,
-                class_obj=enrollment.class_obj,
-                is_active=True
+                academic_session_id=enrollment.academic_session_id,
+                class_obj_id=enrollment.class_obj_id,
+                is_active=True,
+                staff__user__is_active=True,
+                class_obj__is_active=True,
             ).filter(
                 Q(class_arm__isnull=True) | Q(class_arm_id=enrollment.class_arm_id)
             )
 
-            # Subject-level results require an assignment for that subject,
-            # unless the staff member has a class-level assignment (subject=None).
+            is_term_summary = isinstance(obj, StudentTermSummary)
             subject_id = getattr(obj, 'subject_id', None)
-            if subject_id:
+
+            if is_term_summary:
+                # Only the assigned class teacher may open a complete report
+                # card. Class supervisors and subject teachers use their own
+                # narrower workspaces instead.
                 assignments = assignments.filter(
-                    Q(subject_id=subject_id) | Q(subject__isnull=True)
+                    Q(is_class_teacher=True)
+                    | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
                 )
+            elif isinstance(obj, StudentResult) and subject_id:
+                # Subject teachers see only their assigned subject. A class
+                # teacher may see all subject results for the assigned class.
+                assignments = assignments.filter(
+                    Q(
+                        assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+                        subject_id=subject_id,
+                        subject__is_active=True,
+                    )
+                    | Q(is_class_teacher=True)
+                    | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
+                )
+            else:
+                return False
+
             return assignments.exists()
 
-        # Student check: must own the profile AND result must be published
+        # Student check: must own the profile AND result must be published.
+        # For a term summary, every underlying subject result must also be
+        # published/locked; otherwise the aggregate report card is withheld.
         if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
-            return (
-                user.student_profile.id == student.id
-                and obj.status in self.PUBLISHED_STATES
-            )
+            owns_record = user.student_profile.id == student.id
+            if not owns_record or obj.status not in self.PUBLISHED_STATES:
+                return False
+            if isinstance(obj, StudentTermSummary):
+                return not StudentResult.objects.filter(
+                    student_enrollment=enrollment,
+                    academic_term_id=obj.academic_term_id,
+                ).exclude(status__in=self.PUBLISHED_STATES).exists()
+            return True
 
-        # Parent check: must be linked via StudentGuardian AND result must be published
+        # Parent check: must be linked via StudentGuardian AND result must be
+        # published. Do not expose an aggregate report card if even one
+        # underlying subject result is still draft, submitted or under review.
         if has_role(user, 'PARENT'):
             is_linked = StudentGuardian.objects.filter(
                 student=student,
                 guardian=user
             ).exists()
-            return is_linked and obj.status in self.PUBLISHED_STATES
+            if not is_linked or obj.status not in self.PUBLISHED_STATES:
+                return False
+            if isinstance(obj, StudentTermSummary):
+                return not StudentResult.objects.filter(
+                    student_enrollment=enrollment,
+                    academic_term_id=obj.academic_term_id,
+                ).exclude(status__in=self.PUBLISHED_STATES).exists()
+            return True
 
         return False
 
@@ -174,7 +214,11 @@ class CanManageClassTeacherReportCard(permissions.BasePermission):
             academic_session_id=enrollment.academic_session_id,
             class_obj_id=enrollment.class_obj_id,
             is_active=True,
-            is_class_teacher=True,
+            staff__user__is_active=True,
+            class_obj__is_active=True,
+        ).filter(
+            Q(is_class_teacher=True)
+            | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
         ).filter(
             Q(class_arm__isnull=True) | Q(class_arm_id=enrollment.class_arm_id)
         ).exists()

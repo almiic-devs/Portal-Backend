@@ -1193,7 +1193,12 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             if not request.data.get('academic_session'):
                 raise ValidationError({'academic_session': 'Select an academic session before bulk confirmation.'})
         confirmed_ids, exceptions = [], []
-        for enrollment in queryset.select_for_update().select_related('student', 'academic_session'):
+        # Lock only the enrollment row. Locking every table pulled in by
+        # select_related() can make PostgreSQL attempt FOR UPDATE on nullable
+        # joins (for example, optional relations reachable from Student), which
+        # PostgreSQL rejects. The related rows are loaded for display/validation
+        # but do not need to be locked by this bulk confirmation operation.
+        for enrollment in queryset.select_for_update(of=('self',)).select_related('student', 'academic_session'):
             selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
             try:
                 validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)

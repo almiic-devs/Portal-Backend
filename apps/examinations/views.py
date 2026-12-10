@@ -27,7 +27,7 @@ from apps.audit.models import AuditAction, AuditCategory
 from apps.audit.services import log_audit_event
 from apps.accounts.role_utils import has_role, has_any_role
 from apps.academics.models import AcademicTerm, Class, ClassArm, Subject
-from apps.students.models import StudentGuardian, StudentEnrollment
+from apps.students.models import StudentGuardian, StudentEnrollment, StudentEnrollmentSubject
 from apps.staff.models import TeacherAssignment
 from .models import (
     Examination,
@@ -431,7 +431,13 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             academic_term.session, academic_term, class_obj
         ).filter(pk=component.pk).exists():
             raise ValidationError({"assessment_component": "Component is not active for this class and term."})
-        if not class_obj.class_subjects.filter(academic_session=academic_term.session, subject=subject, is_active=True, subject__is_active=True).exists():
+        class_subject = class_obj.class_subjects.filter(
+            academic_session=academic_term.session,
+            subject=subject,
+            is_active=True,
+            subject__is_active=True,
+        ).first()
+        if class_subject is None:
             raise ValidationError({"subject": "The selected subject is not active for this class."})
 
         verify_teacher_subject_authority(
@@ -447,7 +453,8 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             class_obj=class_obj,
             status__in=enrollment_statuses,
         ).select_related('student__user', 'class_arm').only(
-            'id', 'student_id', 'class_arm_id',
+            'id', 'student_id', 'class_arm_id', 'academic_track',
+            'subjects_submitted', 'subjects_confirmed',
             'student__first_name', 'student__last_name', 'student__middle_name',
             'student__user__login_id',
             'class_arm__id', 'class_arm__name',
@@ -457,13 +464,41 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
         if class_arm:
             enrollments = enrollments.filter(class_arm=class_arm)
 
-        enrollment_rows = list(enrollments)
-        # Filter saved marks through the same enrollment scope instead of
-        # constructing a potentially large IN (...) list of enrollment UUIDs.
+        all_enrollment_rows = list(enrollments)
+        unconfirmed_enrollment_count = sum(
+            1 for enrollment in all_enrollment_rows
+            if class_subject.is_available_for_track(enrollment.academic_track)
+            and (not enrollment.subjects_submitted or not enrollment.subjects_confirmed)
+        )
+        subject_registrations = StudentEnrollmentSubject.objects.filter(
+            student_enrollment_id__in=[row.id for row in all_enrollment_rows],
+            class_subject__academic_session=academic_term.session,
+            class_subject__class_obj=class_obj,
+            class_subject__subject=subject,
+            class_subject__is_active=True,
+            class_subject__subject__is_active=True,
+        ).select_related('class_subject__subject')
+        track_by_enrollment = {
+            enrollment.id: enrollment.academic_track
+            for enrollment in all_enrollment_rows
+        }
+        registered_enrollment_ids = {
+            registration.student_enrollment_id
+            for registration in subject_registrations
+            if registration.class_subject.is_available_for_track(
+                track_by_enrollment.get(registration.student_enrollment_id)
+            )
+        }
+        enrollment_rows = [
+            enrollment for enrollment in all_enrollment_rows
+            if enrollment.subjects_submitted
+            and enrollment.subjects_confirmed
+            and enrollment.id in registered_enrollment_ids
+        ]
+        # Only retrieve saved marks for confirmed students registered for this
+        # subject and eligible under the selected track's curriculum.
         existing_scores_qs = StudentScore.objects.filter(
-            student_enrollment__academic_session=academic_term.session,
-            student_enrollment__class_obj=class_obj,
-            student_enrollment__status__in=enrollment_statuses,
+            student_enrollment_id__in=[row.id for row in enrollment_rows],
             academic_term=academic_term,
             subject=subject,
             assessment_component=component,
@@ -525,6 +560,8 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
                 "class_arm_name": class_arm.name if class_arm else None,
                 "subject": str(subject.id),
                 "subject_name": subject.name,
+                "unconfirmed_enrollment_count": unconfirmed_enrollment_count,
+                "registered_student_count": len(enrollment_rows),
                 "assessment_component": {
                     "id": str(component.id),
                     "name": component.name,

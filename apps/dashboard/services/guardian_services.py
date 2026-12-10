@@ -1,4 +1,4 @@
-from django.db.models import Q
+from django.db.models import Exists, OuterRef, Q
 from rest_framework.exceptions import PermissionDenied
 
 from apps.academics.models import AcademicSession, AcademicTerm, SchoolSettings
@@ -87,11 +87,19 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
     results_by_enrollment_term = {}
 
     if target_student_ids:
+        unpublished_subject_results = StudentResult.objects.filter(
+            student_enrollment_id=OuterRef('student_enrollment_id'),
+            academic_term_id=OuterRef('academic_term_id'),
+        ).exclude(status__in=published_states)
         published_summaries_qs = (
             StudentTermSummary.objects.filter(
                 student_enrollment__student_id__in=target_student_ids,
                 status__in=published_states,
             )
+            .annotate(
+                _has_unpublished_subject_results=Exists(unpublished_subject_results)
+            )
+            .filter(_has_unpublished_subject_results=False)
             .select_related(
                 'student_enrollment__academic_session',
                 'student_enrollment__class_obj',

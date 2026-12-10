@@ -51,10 +51,25 @@ The report-card endpoint supports:
 
 The examination report card uses the supplied cream, royal-purple and antique-gold visual identity and is rendered as a single A4 portrait page. Its main banner is generated dynamically from the academic session and term, for example `2026/2027 FIRST TERM EXAMINATION`.
 
-The subject table contains exactly eight columns in this order: `No.`, `Subject`, `C.A`, `Exam`, `Min Score Obtained`, `Max Score Obtained`, `Grade`, and `Remarks`. The renderer reserves 15 subject lines on every report so the lower assessment and signature sections remain consistently positioned. More than 15 registered subject results are rejected rather than silently omitted or squeezed into an unreadable page.
+The subject table contains nine columns in this order: `No.`, `Subject`, `C.A`, `Exam`, `Mark Obtained`, `Min Score Obtained`, `Max Score Obtained`, `Grade`, and `Remarks`. The renderer reserves 15 subject lines on every report so the lower assessment and signature sections remain consistently positioned. More than 15 registered subject results are rejected rather than silently omitted or squeezed into an unreadable page.
 
 `C.A` combines all non-examination components, including continuous assessment, assignments, tests and project/practical work, matching the backend's result-computation logic. Examination components are shown in `Exam`. `Min Score Obtained` and `Max Score Obtained` use the class/arm low and high student scores stored on each subject result, not assessment maximum marks. `Remarks` uses the subject's grading-scale remark (for example, Excellent or Very Good), while `Grade` uses the configured grade value.
 
 The lower report-card sections contain affective assessment, psychomotor assessment, one class-teacher remark area, next-term resumption date, and Principal and Examination Committee Chairman signature blocks. The grade key, attendance panel and separate principal-comment panel are not included. The current data model does not store affective/psychomotor ratings, so their rating cells remain blank rather than fabricated. The class-teacher narrative comes from the term-summary `teacher_remarks` field.
 
 School identity, logo and signatory details are configured under **School Settings**. The next resumption date is derived from the next academic term's start date when one exists.
+
+## Result release integrity checks
+
+- Result computation uses each active enrollment's administrator-confirmed subject registrations. A student receives results only for the subjects in that confirmed combination.
+- Assessment-component configuration is frozen for an affected class/term once score or computed-result records exist. This protects saved score snapshots and the CA/examination classification used by result computation.
+- Grading-scale changes invalidate editable computed results and require recomputation. Approved, published or locked results must be formally reopened before the applicable grading policy can be changed.
+- Computation rejects a complete subject score when no active grading-scale entry supplies its grade letter and remark. Approval/publication also verifies the overall average, stored subject grades and the component-score-to-result calculation.
+- A whole-class computation (Class arm = **All arms**) calculates both class-wide and within-arm positions. A single-arm computation calculates positions only within that arm. Incomplete results are excluded from ranking denominators.
+- Report-card CA, examination and total values are based on the saved computed result. Where a student is exempted from a component, the remaining CA/examination contributions are proportionally adjusted and the affected subject is marked with an asterisk.
+
+## Production media storage for report cards
+
+Report-card PDF generation reads image files through Django's configured storage API. It does not require `FieldFile.path`, so storage backends that implement Django's `open()` interface can supply school logos, student photographs and signatures.
+
+Set `DEFAULT_FILE_STORAGE_BACKEND` in the backend environment to the installed media-storage backend's dotted Python path. If that backend accepts Django storage `OPTIONS`, provide them as JSON in `DEFAULT_FILE_STORAGE_OPTIONS`. The default remains `django.core.files.storage.FileSystemStorage` for local development. On Render, local filesystem media is ephemeral unless it is stored on a persistent disk; for durable production media, configure a remote object-storage backend and its provider credentials. Install the corresponding storage package before selecting its backend. The renderer does not automatically upload existing images or configure a storage provider.

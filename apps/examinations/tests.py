@@ -13,7 +13,7 @@ from rest_framework.test import APIRequestFactory, force_authenticate
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
 from apps.staff.models import Staff, TeacherAssignment
-from apps.students.models import Student, StudentEnrollment
+from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
 from apps.students.permissions import get_staff_authorized_student_queryset
 from .models import (
     Examination,
@@ -582,11 +582,22 @@ class SubmitSubjectScoresTests(TestCase):
         self.component.weight_percentage = 100
         self.component.save(update_fields=['weight_percentage'])
         english = Subject.objects.create(name='English Language', code='ENG-LANG')
-        ClassSubject.objects.create(class_obj=self.class_obj, subject=english, is_active=True)
+        english_link = ClassSubject.objects.create(class_obj=self.class_obj, subject=english, is_active=True)
+        StudentEnrollmentSubject.objects.bulk_create([
+            StudentEnrollmentSubject(
+                student_enrollment=self.score_a.student_enrollment,
+                class_subject=english_link,
+            ),
+            StudentEnrollmentSubject(
+                student_enrollment=self.score_b.student_enrollment,
+                class_subject=english_link,
+            ),
+        ])
 
         StudentScore.objects.filter(pk__in=[self.score_a.pk, self.score_b.pk]).update(
             status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
             submitted_at=timezone.now(),
+            weight_snapshot=Decimal('100.00'),
         )
         repeating_enrollment = self.score_b.student_enrollment
         repeating_enrollment.status = StudentEnrollment.EnrollmentStatus.REPEATING
@@ -646,6 +657,119 @@ class SubmitSubjectScoresTests(TestCase):
         self.assertIn('incomplete', str(approval_context.exception).lower())
 
     @patch('apps.examinations.services.log_audit_event')
+    def test_computation_uses_each_students_registered_track_subjects(self, _log_audit_event):
+        self.component.weight_percentage = 100
+        self.component.save(update_fields=['weight_percentage'])
+        mathematics_link = ClassSubject.objects.get(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.subject,
+        )
+        mathematics_link.available_tracks = ['ARTS', 'COMMERCIAL', 'GENERAL']
+        mathematics_link.save(update_fields=['available_tracks'])
+
+        chemistry = Subject.objects.create(name='Chemistry', code='CHEM-SCI')
+        ClassSubject.objects.create(
+            class_obj=self.class_obj,
+            subject=chemistry,
+            is_active=True,
+            is_compulsory=True,
+            available_tracks=['SCIENCE'],
+        )
+
+        science_user = User.objects.create_user(
+            login_id='STU-COMPUTE-SCI',
+            email='compute-science@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        science_student = Student.objects.create(
+            user=science_user,
+            first_name='Science',
+            last_name='Track',
+            date_of_birth=date(2012, 5, 1),
+            gender='FEMALE',
+            admission_date=date(2026, 9, 1),
+        )
+        science_enrollment = StudentEnrollment.objects.create(
+            student=science_student,
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            class_arm=self.arm_a,
+            enrollment_date=date(2026, 9, 1),
+            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+        StudentScore.objects.filter(pk__in=[self.score_a.pk, self.score_b.pk]).update(
+            status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
+            submitted_at=timezone.now(),
+        )
+        chemistry_score = StudentScore.objects.create(
+            student_enrollment=science_enrollment,
+            academic_term=self.term,
+            subject=chemistry,
+            assessment_component=self.component,
+            score=Decimal('8.00'),
+            max_score_snapshot=Decimal('10.00'),
+            weight_snapshot=Decimal('100.00'),
+            status=StudentScore.ScoreSubmissionStatus.SUBMITTED,
+            submitted_at=timezone.now(),
+        )
+
+        admin_user = User.objects.create_user(
+            login_id='ADM-TRACK-COMPUTE',
+            email='admin-track-compute@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        admin_user.roles.add(admin_role)
+
+        summaries = compute_class_term_results(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=admin_user,
+        )
+
+        self.assertEqual(len(summaries), 3)
+        self.assertTrue(StudentResult.objects.filter(
+            student_enrollment=science_enrollment,
+            academic_term=self.term,
+            subject=chemistry,
+        ).exists())
+        self.assertFalse(StudentResult.objects.filter(
+            student_enrollment=science_enrollment,
+            academic_term=self.term,
+            subject=self.subject,
+        ).exists())
+        science_summary = StudentTermSummary.objects.get(
+            student_enrollment=science_enrollment,
+            academic_term=self.term,
+        )
+        self.assertEqual(science_summary.subjects_offered, 1)
+        self.assertTrue(StudentScore.objects.filter(pk=chemistry_score.pk).exists())
+
+    @patch('apps.examinations.services.log_audit_event')
+    def test_computation_waits_for_all_active_subject_registrations_to_be_confirmed(self, _log_audit_event):
+        StudentEnrollment.objects.filter(pk=self.score_a.student_enrollment_id).update(
+            subjects_submitted=False,
+            subjects_confirmed=False,
+        )
+        admin_user = User.objects.create_user(
+            login_id='ADM-PENDING-SUBJECTS',
+            email='admin-pending-subjects@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        admin_user.roles.add(admin_role)
+
+        with self.assertRaises(ValidationError) as context:
+            compute_class_term_results(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=admin_user,
+            )
+
+        self.assertIn('administrator confirmation', str(context.exception).lower())
+
+    @patch('apps.examinations.services.log_audit_event')
     def test_computation_rejects_unsubmitted_draft_scores(self, _log_audit_event):
         self.component.weight_percentage = 100
         self.component.save(update_fields=['weight_percentage'])
@@ -667,6 +791,64 @@ class SubmitSubjectScoresTests(TestCase):
         self.assertIn('Draft score records remain', str(context.exception))
         self.assertFalse(StudentTermSummary.objects.filter(academic_term=self.term).exists())
 
+
+    def test_bulk_score_entry_rejects_a_student_not_registered_for_the_subject(self):
+        class_subject = ClassSubject.objects.get(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.subject,
+        )
+        class_subject.available_tracks = ['ARTS', 'COMMERCIAL', 'GENERAL']
+        class_subject.save(update_fields=['available_tracks'])
+
+        student_user = User.objects.create_user(
+            login_id='STU-UNREGISTERED-SCI',
+            email='unregistered-science@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        student = Student.objects.create(
+            user=student_user,
+            first_name='Unregistered',
+            last_name='Science',
+            date_of_birth=date(2012, 4, 1),
+            gender='FEMALE',
+            admission_date=date(2026, 9, 1),
+        )
+        enrollment = StudentEnrollment.objects.create(
+            student=student,
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            class_arm=self.arm_a,
+            enrollment_date=date(2026, 9, 1),
+            academic_track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+        StudentEnrollment.objects.filter(pk=enrollment.pk).update(
+            subjects_submitted=True,
+            subjects_confirmed=True,
+        )
+
+        with self.assertRaises(ValidationError) as context:
+            record_bulk_student_scores({
+                'academic_term': self.term.id,
+                'class_obj': self.class_obj.id,
+                'class_arm': self.arm_a.id,
+                'subject': self.subject.id,
+                'assessment_component': self.component.id,
+                'scores': [{
+                    'student_enrollment': enrollment.id,
+                    'score': Decimal('8.00'),
+                    'is_absent': False,
+                    'is_exempted': False,
+                    'remarks': '',
+                }],
+            }, self.user)
+
+        self.assertIn('not registered or available', str(context.exception).lower())
+        self.assertFalse(StudentScore.objects.filter(
+            student_enrollment=enrollment,
+            academic_term=self.term,
+            subject=self.subject,
+        ).exists())
 
     def test_submission_rejects_missing_component_entries_for_any_active_student(self):
         from rest_framework.exceptions import ValidationError
