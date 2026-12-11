@@ -600,8 +600,20 @@ def request_score_correction(
     The current score is snapshotted and never changed by this operation.
     Only the teacher assigned to the exact subject/class/arm may request it.
     """
-    if is_admin_user(user) or not hasattr(user, 'staff_profile'):
-        raise PermissionDenied('Only the assigned subject teacher can request a score correction.')
+    # Multi-role accounts (for example STAFF + SUPER_ADMIN) may submit a
+    # correction only in their capacity as teaching staff. Administrative roles
+    # do not grant a bypass: the exact active subject/class/session/arm assignment
+    # is enforced immediately below by verify_teacher_subject_authority().
+    if (
+        not user
+        or not user.is_authenticated
+        or user.is_superuser
+        or not has_role(user, 'STAFF')
+        or not hasattr(user, 'staff_profile')
+    ):
+        raise PermissionDenied(
+            'Only an assigned teaching staff member with a linked staff profile can request a score correction.'
+        )
 
     if not reason or not str(reason).strip():
         raise ValidationError({'reason': 'A reason is required for every score correction request.'})

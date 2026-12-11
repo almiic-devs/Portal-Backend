@@ -6,8 +6,8 @@ from django.utils import timezone
 from unittest.mock import patch
 from rest_framework.test import APITestCase
 from apps.accounts.models import Role
-from apps.academics.models import AcademicSession, AcademicTerm, Class
-from apps.students.models import Student, StudentEnrollment
+from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm
+from apps.students.models import Student, StudentEnrollment, StudentGuardian
 from apps.examinations.models import ResultPublicationHold
 from .models import Notification, NotificationCategory, NotificationPreference, NotificationBroadcast, NotificationDelivery, PushSubscription
 from .services import notify_users, process_broadcast_push_batch
@@ -168,6 +168,75 @@ class NotificationBroadcastApiTests(APITestCase):
         ).exists())
         self.assertEqual(NotificationBroadcast.objects.count(), 1)
 
+
+
+    def test_selected_student_broadcast_includes_unique_linked_parent_accounts(self):
+        parent = User.objects.create_user(login_id='PARENT/SELECTED/NOTICE', password='StrongPassword!123')
+        parent_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.PARENT)
+        parent.roles.add(parent_role)
+        StudentGuardian.objects.create(
+            student=self.student_profile, guardian=parent, receives_notifications=True,
+        )
+        second_user = User.objects.create_user(login_id='STUDENT/NOTICE/2', password='StrongPassword!123')
+        student_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STUDENT)
+        second_user.roles.add(student_role)
+        second_profile = Student.objects.create(
+            user=second_user, first_name='Second', last_name='Student',
+        )
+        StudentEnrollment.objects.create(
+            student=second_profile, academic_session=self.current_session,
+            class_obj=self.student_class, enrollment_date=date(2026, 9, 1),
+            status=StudentEnrollment.EnrollmentStatus.REPEATING,
+        )
+        StudentGuardian.objects.create(
+            student=second_profile, guardian=parent, receives_notifications=True,
+        )
+
+        self.client.force_authenticate(user=self.admin)
+        preview = self.client.post('/api/v1/communications/broadcasts/student-audience-preview/', {
+            'session_id': str(self.current_session.pk),
+            'student_ids': [str(self.student_profile.pk), str(second_profile.pk)],
+        }, format='json')
+        self.assertEqual(preview.status_code, 200, preview.data)
+        self.assertEqual(preview.data['student_count'], 2)
+        self.assertEqual(preview.data['linked_parent_count'], 1)
+        self.assertEqual(preview.data['recipient_count'], 3)
+
+        response = self.client.post('/api/v1/communications/broadcasts/', {
+            'title': 'Selected class update',
+            'message': 'A targeted message for selected students and their parents.',
+            'category': NotificationCategory.GENERAL,
+            'target_url': '/student/dashboard',
+            'audience_mode': 'STUDENT_SELECTION',
+            'audience': ['STUDENT'],
+            'student_selection': {
+                'session_id': str(self.current_session.pk),
+                'student_ids': [str(self.student_profile.pk), str(second_profile.pk)],
+            },
+            'channels': {'in_app': True, 'web_push': False},
+        }, format='json')
+
+        self.assertEqual(response.status_code, 201, response.data)
+        self.assertEqual(response.data['targeted_count'], 3)
+        self.assertEqual(response.data['selected_student_count'], 2)
+        self.assertEqual(response.data['linked_parent_count'], 1)
+        self.assertEqual(response.data['audience_mode'], 'STUDENT_SELECTION')
+        self.assertEqual(
+            set(Notification.objects.filter(broadcast_id=response.data['id']).values_list('recipient_id', flat=True)),
+            {self.student.pk, second_user.pk, parent.pk},
+        )
+
+    def test_student_options_are_scoped_to_active_session_enrolments_and_selected_class(self):
+        self.client.force_authenticate(user=self.admin)
+        response = self.client.get('/api/v1/communications/broadcasts/student-options/', {
+            'session_id': str(self.current_session.pk),
+            'class_id': str(self.student_class.pk),
+            'page': 1,
+            'page_size': 50,
+        })
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['count'], 1)
+        self.assertEqual(response.data['results'][0]['id'], str(self.student_profile.pk))
 
     def test_web_push_broadcast_creation_returns_before_external_push_batch(self):
         self.client.force_authenticate(user=self.admin)

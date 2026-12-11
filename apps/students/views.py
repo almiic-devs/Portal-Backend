@@ -126,6 +126,7 @@ class StudentViewSet(viewsets.ModelViewSet):
                 'session_id': 'academic_session_id',
                 'class_id': 'class_obj_id',
                 'class_arm': 'class_arm_id',
+                'class_arm_id': 'class_arm_id',
                 'academic_track': 'academic_track',
             }
             selected_enrollment_filters = {}
@@ -144,6 +145,13 @@ class StudentViewSet(viewsets.ModelViewSet):
 
             if selected_enrollment_filters:
                 list_enrollments = list_enrollments.filter(**selected_enrollment_filters)
+            enrollment_statuses = [
+                item.strip().upper()
+                for item in (self.request.query_params.get('enrollment_status') or '').split(',')
+                if item.strip()
+            ]
+            if enrollment_statuses:
+                list_enrollments = list_enrollments.filter(status__in=enrollment_statuses)
 
             list_enrollments = list_enrollments.order_by(
                 '-academic_session__start_date', '-created_at'

@@ -4,6 +4,7 @@ from .models import Student, StudentEnrollment
 
 class StudentFilter(django_filters.FilterSet):
     status = django_filters.CharFilter(lookup_expr='iexact')
+    account_active = django_filters.BooleanFilter(field_name='user__is_active')
     gender = django_filters.CharFilter(lookup_expr='iexact')
     state_of_origin = django_filters.CharFilter(lookup_expr='icontains')
     admission_year = django_filters.NumberFilter(field_name='admission_date', lookup_expr='year')
@@ -14,6 +15,9 @@ class StudentFilter(django_filters.FilterSet):
         method='filter_by_academic_track',
     )
     class_arm_id = django_filters.UUIDFilter(method='filter_by_class_arm')
+    # Backwards-compatible alias used by older portal pages.
+    class_arm = django_filters.UUIDFilter(method='filter_by_class_arm')
+    enrollment_status = django_filters.CharFilter(method='filter_by_enrollment_status')
 
     class Meta:
         model = Student
@@ -59,4 +63,13 @@ class StudentFilter(django_filters.FilterSet):
         # enrollment record and cannot mix a student's historical placements.
         return queryset.filter(Exists(
             self._matching_enrollments(class_arm_id=value)
+        ))
+
+    def filter_by_enrollment_status(self, queryset, name, value):
+        statuses = [item.strip().upper() for item in (value or '').split(',') if item.strip()]
+        allowed = {choice for choice, _label in StudentEnrollment.EnrollmentStatus.choices}
+        if not statuses or any(item not in allowed for item in statuses):
+            return queryset.none()
+        return queryset.filter(Exists(
+            self._matching_enrollments(status__in=statuses)
         ))

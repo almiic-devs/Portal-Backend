@@ -177,15 +177,19 @@ class CanAccessResultRecord(permissions.BasePermission):
         return False
 
 class IsTeachingStaff(permissions.BasePermission):
-    """Allow authenticated staff teachers to submit score correction requests."""
+    """Allow authenticated teaching staff, including dual-role administrators,
+    to submit correction requests when they have a linked staff profile.
+
+    This permission only establishes that the account is a staff account.
+    The service layer must still verify the exact active subject/class/session/arm
+    assignment before creating a correction request.
+    """
 
     def has_permission(self, request, view):
         user = request.user
         if not user or not user.is_authenticated or user.is_superuser:
             return False
-        return has_role(user, 'STAFF') and hasattr(user, 'staff_profile') and not has_any_role(
-            user, {'ADMIN', 'SUPER_ADMIN'}
-        )
+        return has_role(user, 'STAFF') and hasattr(user, 'staff_profile')
 
 class CanManageClassTeacherReportCard(permissions.BasePermission):
     """

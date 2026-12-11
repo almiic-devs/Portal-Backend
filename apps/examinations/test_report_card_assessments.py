@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -156,6 +157,72 @@ class ReportCardSupplementaryAssessmentTests(TestCase):
         self.assertEqual(payload['affective_assessment'][0]['rating'], 4)
         self.assertEqual(payload['psychomotor_assessment'][0]['rating'], 5)
 
+
+
+    def test_report_card_lists_each_active_assessment_component_and_masks_date_of_birth(self):
+        components = [
+            SimpleNamespace(id='component-ca', code='CA', name='C.A', category='CA', maximum_score=Decimal('10.00'), weight_percentage=Decimal('16.00')),
+            SimpleNamespace(id='component-assignment', code='ASSIGN', name='Assignment', category='ASSIGNMENT', maximum_score=Decimal('10.00'), weight_percentage=Decimal('9.00')),
+            SimpleNamespace(id='component-exam', code='EXAM', name='Examination', category='EXAMINATION', maximum_score=Decimal('70.00'), weight_percentage=Decimal('75.00')),
+        ]
+        scores = []
+        for component, raw_score, weighted_score in zip(
+            components,
+            (Decimal('8.00'), Decimal('9.00'), Decimal('65.00')),
+            (Decimal('16.00'), Decimal('9.00'), Decimal('65.00')),
+        ):
+            scores.append(SimpleNamespace(
+                subject_id='subject-mathematics',
+                assessment_component_id=component.id,
+                assessment_component=component,
+                score=raw_score,
+                max_score_snapshot=component.maximum_score,
+                weight_snapshot=component.weight_percentage,
+                weighted_score=weighted_score,
+                is_absent=False,
+                is_exempted=False,
+            ))
+
+        subject = SimpleNamespace(name='Mathematics', code='MTH')
+        result = SimpleNamespace(
+            subject_id='subject-mathematics',
+            subject=subject,
+            ca_total=Decimal('25.00'),
+            exam_score=Decimal('65.00'),
+            total_score=Decimal('90.00'),
+            is_incomplete=False,
+            class_lowest=Decimal('45.00'),
+            class_highest=Decimal('90.00'),
+            grade='A',
+            remark='Excellent',
+            subject_position=1,
+            class_average=Decimal('70.00'),
+            grade_point=Decimal('5.00'),
+        )
+        settings_obj = SimpleNamespace(
+            school_name='Al-MIIC', address='', phone_number='', contact_email='',
+            logo=None, principal_name='', principal_signature=None,
+            examination_committee_chairman_name='', examination_committee_chairman_signature=None,
+        )
+
+        payload = build_report_card_payload(
+            self.summary,
+            settings_obj=settings_obj,
+            subject_results=[result],
+            raw_scores=scores,
+            next_resumption_date=None,
+            class_teacher='',
+            grading_scales=[],
+            active_components=components,
+        )
+
+        self.assertEqual([item['name'] for item in payload['assessment_components']], ['C.A', 'Assignment', 'Examination'])
+        self.assertEqual(
+            [item['value'] for item in payload['subjects'][0]['component_scores']],
+            ['8 / 10', '9 / 10', '65 / 70'],
+        )
+        self.assertEqual(payload['student_info']['date_of_birth'], 'NIL')
+        self.assertEqual(payload['subjects'][0]['total_score'], '90.00')
 
     @patch('apps.examinations.views.log_audit_event')
     def test_single_report_update_uses_exam_school_days_and_editable_days_absent(self, audit_mock):

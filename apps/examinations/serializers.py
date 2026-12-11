@@ -715,6 +715,9 @@ class ResultPublicationHoldSerializer(serializers.ModelSerializer):
     admission_number = serializers.CharField(source='student.user.login_id', read_only=True)
     term_name = serializers.CharField(source='academic_term.get_name_display', read_only=True)
     session_name = serializers.CharField(source='academic_term.session.name', read_only=True)
+    reason_code_display = serializers.CharField(source='get_reason_code_display', read_only=True)
+    class_name = serializers.SerializerMethodField()
+    class_arm_name = serializers.SerializerMethodField()
     placed_by_name = serializers.CharField(source='placed_by.get_full_name', read_only=True)
     released_by_name = serializers.CharField(source='released_by.get_full_name', read_only=True, allow_null=True)
 
@@ -723,18 +726,32 @@ class ResultPublicationHoldSerializer(serializers.ModelSerializer):
         model = ResultPublicationHold
         fields = [
             'id', 'student', 'student_name', 'admission_number', 'academic_term',
-            'term_name', 'session_name', 'reason_code', 'reason', 'administrative_notes',
+            'term_name', 'session_name', 'class_name', 'class_arm_name', 'reason_code', 'reason_code_display', 'reason', 'administrative_notes',
             'status', 'placed_by', 'placed_by_name', 'released_by', 'released_by_name',
             'released_at', 'created_at', 'updated_at',
         ]
         read_only_fields = [
-            'id', 'student_name', 'admission_number', 'term_name', 'session_name',
+            'id', 'student_name', 'admission_number', 'term_name', 'session_name', 'class_name', 'class_arm_name', 'reason_code_display',
             'status', 'placed_by', 'placed_by_name', 'released_by', 'released_by_name',
             'released_at', 'created_at', 'updated_at',
         ]
 
     def get_student_name(self, obj):
         return f'{obj.student.first_name} {obj.student.last_name}'.strip()
+
+    def _get_term_enrollment(self, obj):
+        rows = getattr(obj.student, 'hold_enrollments', None)
+        if rows is not None:
+            return next((row for row in rows if row.academic_session_id == obj.academic_term.session_id), None)
+        return obj.student.enrollments.filter(academic_session_id=obj.academic_term.session_id).select_related('class_obj', 'class_arm').first()
+
+    def get_class_name(self, obj):
+        enrollment = self._get_term_enrollment(obj)
+        return enrollment.class_obj.name if enrollment else ''
+
+    def get_class_arm_name(self, obj):
+        enrollment = self._get_term_enrollment(obj)
+        return enrollment.class_arm.name if enrollment and enrollment.class_arm_id else ''
 
 
 class BulkResultPublicationHoldSerializer(serializers.Serializer):

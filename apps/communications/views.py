@@ -20,11 +20,11 @@ from .services import (
 )
 from .serializers import (
     NotificationSerializer, PushSubscriptionSerializer, PreferenceUpdateSerializer,
-    NotificationBroadcastCreateSerializer,
+    NotificationBroadcastCreateSerializer, StudentNotificationSelectionSerializer,
 )
 from apps.dashboard.permissions import IsAdminPortalUser
-from apps.academics.models import AcademicSession, SchoolSettings
-from apps.students.models import StudentEnrollment
+from apps.academics.models import AcademicSession, Class, ClassArm, SchoolSettings
+from apps.students.models import Student, StudentGuardian, StudentEnrollment
 
 
 class NotificationViewSet(viewsets.ReadOnlyModelViewSet):
@@ -237,6 +237,170 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
 
         return User.objects.filter(is_active=True).filter(audience_filter).distinct()
 
+    def _resolve_student_selection(self, selection):
+        """Validate selected students against live session enrolments and resolve their notifying guardians."""
+        session = get_object_or_404(AcademicSession, pk=selection['session_id'])
+        selected_ids = [str(item) for item in selection['student_ids']]
+        enrollments = list(
+            StudentEnrollment.objects.select_related(
+                'student__user', 'class_obj', 'class_arm'
+            ).filter(
+                student_id__in=selected_ids,
+                academic_session=session,
+                status__in=[
+                    StudentEnrollment.EnrollmentStatus.ENROLLED,
+                    StudentEnrollment.EnrollmentStatus.REPEATING,
+                ],
+                student__status=Student.StatusChoices.ACTIVE,
+                student__user__is_active=True,
+                student__user__roles__name='STUDENT',
+            ).distinct()
+        )
+        eligible_ids = {str(row.student_id) for row in enrollments}
+        missing_ids = [student_id for student_id in selected_ids if student_id not in eligible_ids]
+        if missing_ids:
+            raise ValidationError({
+                'student_selection': (
+                    f'{len(missing_ids)} selected student(s) are no longer eligible in {session.name}. '
+                    'Refresh the student list and select only active students with an enrolled or repeating record.'
+                )
+            })
+
+        student_user_ids = [row.student.user_id for row in enrollments]
+        guardian_ids = list(
+            StudentGuardian.objects.filter(
+                student_id__in=[row.student_id for row in enrollments],
+                receives_notifications=True,
+                guardian__is_active=True,
+                guardian__roles__name='PARENT',
+            ).values_list('guardian_id', flat=True).distinct()
+        )
+        recipient_ids = list(dict.fromkeys([*student_user_ids, *guardian_ids]))
+
+        class_scope = {}
+        arm_scope = {}
+        for row in enrollments:
+            class_scope[str(row.class_obj_id)] = {'id': str(row.class_obj_id), 'name': row.class_obj.name}
+            if row.class_arm_id:
+                arm_scope[str(row.class_arm_id)] = {'id': str(row.class_arm_id), 'name': row.class_arm.name}
+        scope = {
+            'session_id': str(session.pk),
+            'session_name': session.name,
+            'classes': list(class_scope.values()),
+            'arms': list(arm_scope.values()),
+        }
+        return {
+            'session': session,
+            'enrollments': enrollments,
+            'student_ids': selected_ids,
+            'student_count': len(enrollments),
+            'guardian_ids': guardian_ids,
+            'guardian_count': len(guardian_ids),
+            'recipient_ids': recipient_ids,
+            'scope': scope,
+        }
+
+    @action(detail=False, methods=['get'], url_path='student-options')
+    def student_options(self, request):
+        """Paginated active/repeating student list for class/arm-targeted broadcasts."""
+        session_id = request.query_params.get('session_id')
+        if not session_id:
+            raise ValidationError({'session_id': 'Select an academic session.'})
+        session = get_object_or_404(AcademicSession, pk=session_id)
+        class_id = request.query_params.get('class_id')
+        class_arm_id = request.query_params.get('class_arm_id')
+        if class_id:
+            class_obj = get_object_or_404(Class, pk=class_id, is_active=True)
+        else:
+            class_obj = None
+        if class_arm_id:
+            if not class_obj:
+                raise ValidationError({'class_id': 'Select a class before filtering by arm.'})
+            get_object_or_404(ClassArm, pk=class_arm_id, class_obj=class_obj, is_active=True)
+
+        enrollments = StudentEnrollment.objects.filter(
+            academic_session=session,
+            status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+            class_obj__is_active=True,
+        )
+        if class_obj:
+            enrollments = enrollments.filter(class_obj=class_obj)
+        if class_arm_id:
+            enrollments = enrollments.filter(class_arm_id=class_arm_id)
+        search = (request.query_params.get('search') or '').strip()
+        students = Student.objects.filter(
+            enrollments__in=enrollments,
+            status=Student.StatusChoices.ACTIVE,
+            user__is_active=True,
+            user__roles__name='STUDENT',
+        ).annotate(
+            guardian_count=Count(
+                'guardians__guardian_id',
+                filter=Q(
+                    guardians__receives_notifications=True,
+                    guardians__guardian__is_active=True,
+                    guardians__guardian__roles__name='PARENT',
+                ),
+                distinct=True,
+            )
+        ).distinct().order_by('last_name', 'first_name', 'pk')
+        if search:
+            students = students.filter(
+                Q(first_name__icontains=search)
+                | Q(middle_name__icontains=search)
+                | Q(last_name__icontains=search)
+                | Q(user__login_id__icontains=search)
+            )
+
+        try:
+            page = max(int(request.query_params.get('page', 1)), 1)
+            page_size = min(max(int(request.query_params.get('page_size', 50)), 1), 100)
+        except (TypeError, ValueError):
+            page, page_size = 1, 50
+        total = students.count()
+        start = (page - 1) * page_size
+        rows = list(students[start:start + page_size])
+        enrollment_map = {
+            str(enrollment.student_id): enrollment
+            for enrollment in StudentEnrollment.objects.filter(
+                student_id__in=[row.pk for row in rows], academic_session=session
+            ).select_related('class_obj', 'class_arm')
+        }
+        results = []
+        for student in rows:
+            enrollment = enrollment_map[str(student.pk)]
+            results.append({
+                'id': str(student.pk),
+                'full_name': f'{student.first_name} {student.middle_name or ""} {student.last_name}'.replace('  ', ' ').strip(),
+                'admission_number': student.user.login_id,
+                'guardian_count': student.guardian_count or 0,
+                'class_id': str(enrollment.class_obj_id),
+                'class_name': enrollment.class_obj.name,
+                'class_arm_id': str(enrollment.class_arm_id) if enrollment.class_arm_id else None,
+                'class_arm_name': enrollment.class_arm.name if enrollment.class_arm_id else None,
+            })
+        return Response({
+            'count': total,
+            'page': page,
+            'page_size': page_size,
+            'next_page': page + 1 if start + page_size < total else None,
+            'previous_page': page - 1 if page > 1 else None,
+            'results': results,
+            'session_name': session.name,
+        })
+
+    @action(detail=False, methods=['post'], url_path='student-audience-preview')
+    def student_audience_preview(self, request):
+        serializer = StudentNotificationSelectionSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        resolved = self._resolve_student_selection(serializer.validated_data)
+        return Response({
+            'student_count': resolved['student_count'],
+            'linked_parent_count': resolved['guardian_count'],
+            'recipient_count': len(resolved['recipient_ids']),
+            'target_scope': resolved['scope'],
+        })
+
     @action(detail=False, methods=['get'], url_path='audience-count')
     def audience_count(self, request):
         audience = request.query_params.getlist('audience')
@@ -282,6 +446,10 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
             'category': broadcast.category,
             'target_url': broadcast.target_url,
             'audience': broadcast.audience_roles,
+            'audience_mode': broadcast.audience_mode,
+            'target_scope': broadcast.target_scope or {},
+            'selected_student_count': broadcast.selected_student_count,
+            'linked_parent_count': broadcast.linked_parent_count,
             'channels': broadcast.channels,
             'targeted_count': broadcast.targeted_count,
             'recipient_count': broadcast.recipient_count,
@@ -339,12 +507,30 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
             })
 
         audience = data['audience']
-        includes_students = audience == ['ALL'] or 'STUDENT' in audience
-        current_session = self._get_current_session()
-        users = self._get_audience_queryset(audience, current_session=current_session)
-        # Materialise the distinct recipient IDs once. This avoids a separate
-        # COUNT query followed by a second full audience query during creation.
-        recipient_ids = list(users.values_list('pk', flat=True))
+        audience_mode = data.get('audience_mode', NotificationBroadcast.AudienceMode.GROUPS)
+        selected_student_ids = []
+        target_scope = {}
+        selected_student_count = 0
+        linked_parent_count = 0
+
+        if audience_mode == NotificationBroadcast.AudienceMode.STUDENT_SELECTION:
+            resolved = self._resolve_student_selection(data['student_selection'])
+            current_session = resolved['session']
+            recipient_ids = resolved['recipient_ids']
+            selected_student_ids = resolved['student_ids']
+            target_scope = resolved['scope']
+            selected_student_count = resolved['student_count']
+            linked_parent_count = resolved['guardian_count']
+            includes_students = True
+            audience = ['STUDENT']
+        else:
+            includes_students = audience == ['ALL'] or 'STUDENT' in audience
+            current_session = self._get_current_session()
+            users = self._get_audience_queryset(audience, current_session=current_session)
+            # Materialise the distinct recipient IDs once. This avoids a separate
+            # COUNT query followed by a second full audience query during creation.
+            recipient_ids = list(users.values_list('pk', flat=True))
+
         targeted_count = len(recipient_ids)
         if targeted_count == 0:
             raise ValidationError({'audience': 'No eligible active accounts were found in the selected audience and current academic session.'})
@@ -357,6 +543,11 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
                 category=data['category'],
                 target_url=data['target_url'],
                 audience_roles=audience,
+                audience_mode=audience_mode,
+                target_scope=target_scope,
+                target_student_ids=selected_student_ids,
+                selected_student_count=selected_student_count,
+                linked_parent_count=linked_parent_count,
                 channels=data['channels'],
                 targeted_count=targeted_count,
                 target_session_id=str(current_session.pk) if current_session and includes_students else '',

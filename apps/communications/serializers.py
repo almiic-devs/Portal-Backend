@@ -53,15 +53,27 @@ class NotificationBroadcastChannelsSerializer(serializers.Serializer):
         return attrs
 
 
+class StudentNotificationSelectionSerializer(serializers.Serializer):
+    session_id = serializers.UUIDField()
+    student_ids = serializers.ListField(child=serializers.UUIDField(), min_length=1, max_length=1000)
+
+    def validate_student_ids(self, value):
+        if len(value) != len(set(value)):
+            raise serializers.ValidationError('A student may only be selected once in a notification campaign.')
+        return value
+
+
 class NotificationBroadcastCreateSerializer(serializers.Serializer):
     title = serializers.CharField(max_length=160, trim_whitespace=True)
     message = serializers.CharField(max_length=600, trim_whitespace=True)
     category = serializers.ChoiceField(choices=NotificationCategory.choices)
     target_url = serializers.CharField(max_length=500, required=False, allow_blank=True, default='')
+    audience_mode = serializers.ChoiceField(choices=['GROUPS', 'STUDENT_SELECTION'], default='GROUPS')
     audience = serializers.ListField(
         child=serializers.ChoiceField(choices=['ALL', 'STUDENT', 'PARENT', 'STAFF', 'ADMIN']),
         allow_empty=False,
     )
+    student_selection = StudentNotificationSelectionSerializer(required=False)
     channels = NotificationBroadcastChannelsSerializer()
 
     def validate_title(self, value):
@@ -86,3 +98,16 @@ class NotificationBroadcastCreateSerializer(serializers.Serializer):
         if 'ALL' in value and len(value) > 1:
             raise serializers.ValidationError('Choose Everyone or individual audience groups, not both.')
         return value
+
+    def validate(self, attrs):
+        mode = attrs.get('audience_mode', 'GROUPS')
+        selection = attrs.get('student_selection')
+        audience = attrs.get('audience') or []
+        if mode == 'STUDENT_SELECTION':
+            if not selection:
+                raise serializers.ValidationError({'student_selection': 'Select an academic session and at least one student.'})
+            if audience != ['STUDENT']:
+                raise serializers.ValidationError({'audience': 'Selected-student campaigns must use the STUDENT audience marker.'})
+        elif selection is not None:
+            raise serializers.ValidationError({'student_selection': 'Student selection is only allowed in STUDENT_SELECTION mode.'})
+        return attrs

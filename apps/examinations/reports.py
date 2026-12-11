@@ -137,6 +137,16 @@ def _read_media_bytes(source):
                 logger.debug('Unable to close report-card media stream cleanly.', exc_info=True)
 
 
+def _format_report_mark(value):
+    """Format component marks compactly for narrow report-card columns."""
+    if value in (None, ""):
+        return "—"
+    try:
+        return format(Decimal(str(value)).normalize(), "f")
+    except Exception:
+        return str(value)
+
+
 def _calculate_age(date_of_birth, reference_date):
     if not date_of_birth:
         return None
@@ -234,6 +244,7 @@ def build_report_card_payload(
     for score in raw_scores:
         component = score.assessment_component
         breakdown_map.setdefault(score.subject_id, []).append({
+            "component_id": str(component.id),
             "component_code": component.code,
             "component_name": component.name,
             "category": component.category,
@@ -245,9 +256,43 @@ def build_report_card_payload(
             "is_exempted": score.is_exempted,
         })
 
+    assessment_components_payload = [
+        {
+            "id": str(component.id),
+            "code": component.code,
+            "name": component.name,
+            "category": component.category,
+            "maximum_score": _format_report_mark(component.maximum_score),
+            "weight_percentage": _format_report_mark(component.weight_percentage),
+        }
+        for component in active_components
+    ]
+
     subjects_payload = []
     for result in subject_results:
         components = breakdown_map.get(result.subject_id, [])
+        components_by_id = {item["component_id"]: item for item in components}
+        component_scores = []
+        for component in active_components:
+            score_item = components_by_id.get(str(component.id))
+            if not score_item:
+                display_value = "—"
+            elif score_item["is_absent"]:
+                display_value = "ABS"
+            elif score_item["is_exempted"]:
+                display_value = "EXM"
+            elif score_item["raw_score"] is None:
+                display_value = "—"
+            else:
+                display_value = f'{_format_report_mark(score_item["raw_score"])} / {_format_report_mark(score_item["max_score"])}'
+            component_scores.append({
+                "component_id": str(component.id),
+                "value": display_value,
+                "raw_score": score_item["raw_score"] if score_item else None,
+                "max_score": score_item["max_score"] if score_item else str(component.maximum_score),
+                "is_absent": bool(score_item and score_item["is_absent"]),
+                "is_exempted": bool(score_item and score_item["is_exempted"]),
+            })
         raw_ca_score = Decimal(result.ca_total or "0.00")
         raw_exam_score = Decimal(result.exam_score or "0.00")
         exempted_weight = sum(
@@ -338,6 +383,7 @@ def build_report_card_payload(
             "class_average": str(result.class_average),
             "grade_point": str(result.grade_point),
             "components": components,
+            "component_scores": component_scores,
             "exemption_adjusted": exemption_adjusted,
             "exempted_weight": str(exempted_weight.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)),
             "exemption_note": (
@@ -476,7 +522,9 @@ def build_report_card_payload(
             "admission_number": student.user.login_id,
             "full_name": f"{student.last_name}, {student.first_name} {student.middle_name or ''}".strip(),
             "gender": student.get_gender_display() if hasattr(student, "get_gender_display") else student.gender,
-            "date_of_birth": str(student.date_of_birth) if student.date_of_birth else None,
+            # Keep the student record unchanged; the report-card privacy policy
+            # intentionally displays NIL for every student's date of birth.
+            "date_of_birth": "NIL",
             "age": _calculate_age(student.date_of_birth, report_date),
             "passport_photo_url": _field_url(student.passport_photograph),
         },
@@ -517,6 +565,7 @@ def build_report_card_payload(
             {"trait": trait, "rating": (summary.psychomotor_assessment or {}).get(trait, "")}
             for trait in PSYCHOMOTOR_TRAITS
         ],
+        "assessment_components": assessment_components_payload,
         "subjects": subjects_payload,
         "has_exemption_adjustment": any(
             subject.get("exemption_adjusted") for subject in subjects_payload
@@ -894,7 +943,9 @@ def generate_report_card_pdf_response(
         ("BOTTOMPADDING", (0, 0), (-1, -1), 0),
     ]))
 
-    # 3. Subject table: all ten columns are retained, including subject position.
+    # 3. Subject table: render every configured assessment component separately.
+    # Component cells show raw marks/max marks; the final mark is the weighted
+    # result calculated by the examination engine.
     subject_count = len(subjects)
     rendered_count = max(subject_count, 1)
     row_height_mm = min(4.1, max(2.2, 62.0 / rendered_count))
@@ -902,27 +953,66 @@ def generate_report_card_pdf_response(
     row_font = min(5.8, max(4.0, row_height_mm * 1.35))
     row_style = style("MIICSubjectRow", fontName="Helvetica", fontSize=row_font, leading=row_font + .45, textColor=ink)
     row_bold = style("MIICSubjectBold", fontName="Helvetica-Bold", fontSize=row_font, leading=row_font + .45, textColor=navy)
-    subject_headers = ["S/N", "SUBJECT", "CA", "EXAM", "MARK<br/>OBTAINED", "MIN<br/>MARK", "MAX<br/>MARK", "POSITION", "GRADE", "REMARK"]
-    rows = [[Paragraph(item, table_header_style) for item in subject_headers]]
+    component_header_style = style("MIICComponentHeader", fontName="Helvetica-Bold", fontSize=4.15, leading=4.55, textColor=white, alignment=1)
+    assessment_components = report_data.get("assessment_components") or []
+    if assessment_components:
+        component_headers = [
+            Paragraph(
+                f'{escape(str(component.get("name") or component.get("code") or "Assessment"))}'
+                f'<br/><font size="3.6">{escape(str(component.get("weight_percentage") or "0"))}% · Max {escape(str(component.get("maximum_score") or "—"))}</font>',
+                component_header_style,
+            )
+            for component in assessment_components
+        ]
+    else:
+        # Backward compatibility for report payloads generated before dynamic
+        # assessment components were added.
+        component_headers = [Paragraph("C.A", component_header_style), Paragraph("EXAM", component_header_style)]
+
+    subject_headers = ["S/N", "SUBJECT"] + component_headers + [
+        "MARK<br/>OBTAINED", "MIN<br/>MARK", "MAX<br/>MARK", "POSITION", "GRADE", "REMARK"
+    ]
+    rows = [[Paragraph(item, table_header_style) if isinstance(item, str) else item for item in subject_headers]]
     source_rows = subjects or [{}]
+    component_count = len(component_headers)
     for index, subject_row in enumerate(source_rows):
+        if assessment_components:
+            component_values = [
+                P((subject_row.get("component_scores") or [])[component_index].get("value"), row_style)
+                if component_index < len(subject_row.get("component_scores") or []) else P("—", row_style)
+                for component_index in range(component_count)
+            ]
+        else:
+            component_values = [P(subject_row.get("ca_score"), row_style), P(subject_row.get("exam_score"), row_style)]
         rows.append([
             P(index + 1 if subject_count else "—", row_style),
             P((subject_row.get("subject_name") or "No subject results available") + (" *" if subject_row.get("exemption_adjusted") else ""), row_style),
-            P(subject_row.get("ca_score"), row_style), P(subject_row.get("exam_score"), row_style),
+            *component_values,
             P(subject_row.get("total_score"), row_bold), P(subject_row.get("min_score"), row_style),
             P(subject_row.get("max_score"), row_style), P(ordinal(subject_row.get("subject_position")), row_style),
             P(subject_row.get("grade"), row_bold), P(subject_row.get("teacher_remark") or subject_row.get("remark"), row_style),
         ])
-    widths_mm = [6, 43, 9, 9, 13, 13, 13, 11, 9, 72]
+
+    # Keep the A4 portrait layout legible as component columns are added. The
+    # component columns share the available width; the remark column retains a
+    # minimum width for readable teacher remarks.
+    component_width_mm = min(24.0, max(12.0, (usable_width / mm - 112.0) / max(component_count, 1)))
+    fixed_widths_mm = [6.0, 34.0] + [component_width_mm] * component_count + [12.0, 9.0, 9.0, 9.0, 8.0]
+    remark_width_mm = max(18.0, usable_width / mm - sum(fixed_widths_mm))
+    widths_mm = fixed_widths_mm + [remark_width_mm]
+    # Correct any floating-point rounding so the table exactly matches the page.
+    widths_mm[-1] += usable_width / mm - sum(widths_mm)
     subject_table = Table(rows, colWidths=[value * mm for value in widths_mm], rowHeights=[6.5 * mm] + [row_height] * rendered_count, repeatRows=1, splitByRow=0)
+    total_column = 2 + component_count
+    last_column = len(subject_headers) - 1
     subject_table.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, 0), navy), ("LINEBELOW", (0, 0), (-1, 0), .8, green),
         ("ROWBACKGROUNDS", (0, 1), (-1, -1), [white, pale]), ("BOX", (0, 0), (-1, -1), .4, line),
         ("INNERGRID", (0, 0), (-1, -1), .25, line), ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
-        ("ALIGN", (0, 0), (0, -1), "CENTER"), ("ALIGN", (2, 1), (8, -1), "CENTER"),
-        ("ALIGN", (9, 1), (9, -1), "LEFT"), ("LEFTPADDING", (0, 0), (-1, -1), 1.5),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 1.5), ("TOPPADDING", (0, 0), (-1, -1), .25),
+        ("ALIGN", (0, 0), (0, -1), "CENTER"), ("ALIGN", (2, 1), (total_column - 1, -1), "CENTER"),
+        ("ALIGN", (total_column, 1), (last_column - 1, -1), "CENTER"),
+        ("ALIGN", (last_column, 1), (last_column, -1), "LEFT"), ("LEFTPADDING", (0, 0), (-1, -1), 1.2),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 1.2), ("TOPPADDING", (0, 0), (-1, -1), .25),
         ("BOTTOMPADDING", (0, 0), (-1, -1), .25),
     ]))
 

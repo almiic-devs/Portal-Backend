@@ -13,6 +13,10 @@ class NotificationCategory(models.TextChoices):
 
 class NotificationBroadcast(TimeStampedUUIDModel):
     """Admin-created notification campaign metadata and delivery summary."""
+    class AudienceMode(models.TextChoices):
+        GROUPS = 'GROUPS', 'General audience groups'
+        STUDENT_SELECTION = 'STUDENT_SELECTION', 'Selected students and linked parents'
+
     created_by = models.ForeignKey(
         settings.AUTH_USER_MODEL,
         on_delete=models.SET_NULL,
@@ -25,6 +29,11 @@ class NotificationBroadcast(TimeStampedUUIDModel):
     category = models.CharField(max_length=20, choices=NotificationCategory.choices, default=NotificationCategory.GENERAL)
     target_url = models.CharField(max_length=500, blank=True)
     audience_roles = models.JSONField(default=list, blank=True)
+    audience_mode = models.CharField(max_length=24, choices=AudienceMode.choices, default=AudienceMode.GROUPS)
+    target_scope = models.JSONField(default=dict, blank=True)
+    target_student_ids = models.JSONField(default=list, blank=True)
+    selected_student_count = models.PositiveIntegerField(default=0)
+    linked_parent_count = models.PositiveIntegerField(default=0)
     channels = models.JSONField(default=dict, blank=True)
     targeted_count = models.PositiveIntegerField(default=0)
     recipient_count = models.PositiveIntegerField(default=0)

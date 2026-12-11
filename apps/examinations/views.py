@@ -7,7 +7,7 @@ from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.db import transaction
-from django.db.models import Q, Prefetch, Exists, OuterRef, Subquery
+from django.db.models import Q, Prefetch, Exists, OuterRef, Subquery, F
 from django.http import HttpResponse
 from django.template.loader import render_to_string
 from django.shortcuts import get_object_or_404
@@ -1706,9 +1706,79 @@ class ResultPublicationHoldViewSet(viewsets.ModelViewSet):
     ordering_fields = ['created_at', 'released_at']
 
     def get_queryset(self):
-        return ResultPublicationHold.objects.select_related(
+        queryset = ResultPublicationHold.objects.select_related(
             'student__user', 'academic_term__session', 'placed_by', 'released_by'
+        ).prefetch_related(
+            Prefetch(
+                'student__enrollments',
+                queryset=StudentEnrollment.objects.select_related('class_obj', 'class_arm'),
+                to_attr='hold_enrollments',
+            )
         ).all()
+        class_id = self.request.query_params.get('class_obj')
+        class_arm_id = self.request.query_params.get('class_arm')
+        if class_id:
+            queryset = queryset.filter(
+                student__enrollments__academic_session_id=F('academic_term__session_id'),
+                student__enrollments__class_obj_id=class_id,
+            )
+        if class_arm_id:
+            queryset = queryset.filter(
+                student__enrollments__academic_session_id=F('academic_term__session_id'),
+                student__enrollments__class_arm_id=class_arm_id,
+            )
+        return queryset.distinct()
+
+    @action(detail=False, methods=['get'], url_path='active-student-ids')
+    def active_student_ids(self, request):
+        term_id = request.query_params.get('academic_term')
+        if not term_id:
+            raise ValidationError({'academic_term': 'Select an academic term.'})
+        get_object_or_404(AcademicTerm, pk=term_id)
+        student_ids = list(ResultPublicationHold.objects.filter(
+            academic_term_id=term_id, status=ResultPublicationHold.Status.ACTIVE,
+        ).values_list('student_id', flat=True))
+        return Response({'student_ids': [str(student_id) for student_id in student_ids]})
+
+    @action(
+        detail=False, methods=['get'], url_path='my-status',
+        permission_classes=[permissions.IsAuthenticated],
+    )
+    def my_status(self, request):
+        """Expose only active hold reasons for the authenticated student or linked parent."""
+        user = request.user
+        holds = ResultPublicationHold.objects.filter(
+            status=ResultPublicationHold.Status.ACTIVE,
+        ).select_related('student__user', 'academic_term__session')
+
+        if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
+            holds = holds.filter(student_id=user.student_profile.pk)
+        elif has_role(user, 'PARENT'):
+            holds = holds.filter(student__guardians__guardian=user)
+            student_id = request.query_params.get('student_id')
+            if student_id:
+                holds = holds.filter(student_id=student_id)
+        else:
+            return Response({'results': []})
+
+        session_name = (request.query_params.get('academic_session_name') or '').strip()
+        if session_name:
+            holds = holds.filter(academic_term__session__name__iexact=session_name)
+
+        results = [{
+            'id': str(hold.pk),
+            'student_id': str(hold.student_id),
+            'student_name': f'{hold.student.first_name} {hold.student.last_name}'.strip(),
+            'admission_number': hold.student.user.login_id,
+            'academic_term': str(hold.academic_term_id),
+            'term_name': hold.academic_term.get_name_display(),
+            'session_name': hold.academic_term.session.name,
+            'reason_code': hold.reason_code,
+            'reason_code_display': hold.get_reason_code_display(),
+            'reason': hold.reason,
+            'created_at': hold.created_at.isoformat() if hold.created_at else None,
+        } for hold in holds.order_by('-created_at')]
+        return Response({'results': results})
 
     @transaction.atomic
     def perform_create(self, serializer):
@@ -1717,10 +1787,11 @@ class ResultPublicationHoldViewSet(viewsets.ModelViewSet):
         from apps.communications.services import notify_users
         student = Student.objects.select_for_update().get(pk=serializer.validated_data['student'].pk)
         term = serializer.validated_data['academic_term']
-        if not StudentEnrollment.objects.filter(
+        if student.status != Student.StatusChoices.ACTIVE or not student.user.is_active or not StudentEnrollment.objects.filter(
             student=student, academic_session=term.session,
+            status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
         ).exists():
-            raise ValidationError({'student': 'The student does not have an enrollment in the academic session for this term.'})
+            raise ValidationError({'student': 'The student must have an active profile and an enrolled or repeating record in the academic session for this term.'})
         if ResultPublicationHold.objects.filter(student=student, academic_term=term, status=ResultPublicationHold.Status.ACTIVE).exists():
             raise ValidationError({'detail': 'An active publication hold already exists for this student and term.'})
         hold = serializer.save(placed_by=self.request.user)
@@ -1768,11 +1839,15 @@ class ResultPublicationHoldViewSet(viewsets.ModelViewSet):
             raise ValidationError({'student_ids': 'One or more selected students could not be found.'})
         term = get_object_or_404(AcademicTerm.objects.select_related('session'), pk=data['academic_term'])
         enrolled_ids = set(StudentEnrollment.objects.filter(
-            student_id__in=data['student_ids'], academic_session=term.session,
+            student_id__in=data['student_ids'],
+            academic_session=term.session,
+            status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+            student__status=Student.StatusChoices.ACTIVE,
+            student__user__is_active=True,
         ).values_list('student_id', flat=True))
         missing_enrollment = set(data['student_ids']) - enrolled_ids
         if missing_enrollment:
-            raise ValidationError({'student_ids': f'{len(missing_enrollment)} selected student(s) do not have an enrollment in {term.session.name}.'})
+            raise ValidationError({'student_ids': f'{len(missing_enrollment)} selected student(s) do not have an active enrolled or repeating record in {term.session.name}.'})
         existing_ids = set(ResultPublicationHold.objects.filter(
             student_id__in=data['student_ids'], academic_term=term,
             status=ResultPublicationHold.Status.ACTIVE,

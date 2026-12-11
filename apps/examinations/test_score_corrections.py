@@ -6,6 +6,7 @@ from django.test import TestCase
 from django.utils import timezone
 from rest_framework.exceptions import PermissionDenied, ValidationError
 from rest_framework.test import APIRequestFactory
+from types import SimpleNamespace
 
 from apps.accounts.models import Role, User
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
@@ -28,6 +29,7 @@ from .services import (
     transition_class_result_workflow,
 )
 from .views import ResultWorkflowAuditPagination
+from .permissions import IsTeachingStaff
 
 
 class ScoreCorrectionWorkflowTests(TestCase):
@@ -126,6 +128,32 @@ class ScoreCorrectionWorkflowTests(TestCase):
             last_modified_by=self.teacher_user,
             submitted_at=timezone.now(),
         )
+
+    @patch('apps.examinations.services.log_audit_event')
+    def test_staff_super_admin_can_request_correction_with_own_active_assignment(self, _audit):
+        """A SUPER_ADMIN + STAFF account may act as a teacher only within its assignment."""
+        super_admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.SUPER_ADMIN)
+        self.teacher_user.roles.add(super_admin_role)
+
+        # The DRF permission gate must not reject the account merely because it
+        # also holds SUPER_ADMIN; it still requires STAFF and a staff profile.
+        request = APIRequestFactory().post('/api/v1/examinations/score-corrections/')
+        request.user = self.teacher_user
+        self.assertTrue(
+            IsTeachingStaff().has_permission(request, SimpleNamespace(action='create'))
+        )
+
+        # The service must then enforce the exact teaching assignment.
+        correction = request_score_correction(
+            student_score_id=self.score.id,
+            proposed_score=Decimal('8.50'),
+            proposed_is_absent=False,
+            proposed_is_exempted=False,
+            reason='Correcting a transcription error against the marked script.',
+            user=self.teacher_user,
+        )
+        self.assertEqual(correction.status, ScoreCorrectionRequest.Status.PENDING)
+        self.assertEqual(correction.requested_by_id, self.teacher_user.id)
 
     @patch('apps.examinations.services.log_audit_event')
     def test_teacher_request_snapshots_values_without_mutating_submitted_score(self, _audit):

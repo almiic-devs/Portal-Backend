@@ -71,6 +71,35 @@ class ResultPublicationHoldAccessTests(TestCase):
         report_response = self.client.get(f'/api/v1/examinations/term-summaries/{self.summary.pk}/report-card/')
         self.assertEqual(report_response.status_code, 404)
 
+
+    def test_student_and_parent_can_read_their_active_hold_reason(self):
+        hold = ResultPublicationHold.objects.create(
+            student=self.student, academic_term=self.term,
+            reason_code=ResultPublicationHold.ReasonCode.DOCUMENTATION,
+            reason='Please submit the outstanding birth certificate.',
+            administrative_notes='Private office note must not be exposed.',
+            placed_by=self.admin_user,
+        )
+        self.client.force_authenticate(user=self.student_user)
+        student_response = self.client.get('/api/v1/examinations/publication-holds/my-status/', {
+            'academic_session_name': self.session.name,
+        })
+        self.assertEqual(student_response.status_code, 200, student_response.data)
+        self.assertEqual(len(student_response.data['results']), 1)
+        student_hold = student_response.data['results'][0]
+        self.assertEqual(student_hold['id'], str(hold.pk))
+        self.assertEqual(student_hold['reason_code_display'], 'Outstanding documentation')
+        self.assertEqual(student_hold['reason'], 'Please submit the outstanding birth certificate.')
+        self.assertNotIn('administrative_notes', student_hold)
+
+        self.client.force_authenticate(user=self.parent_user)
+        parent_response = self.client.get('/api/v1/examinations/publication-holds/my-status/', {
+            'academic_session_name': self.session.name,
+        })
+        self.assertEqual(parent_response.status_code, 200, parent_response.data)
+        self.assertEqual(len(parent_response.data['results']), 1)
+        self.assertEqual(parent_response.data['results'][0]['student_id'], str(self.student.pk))
+
     def test_admin_retains_access_while_hold_is_active(self):
         ResultPublicationHold.objects.create(
             student=self.student, academic_term=self.term,
