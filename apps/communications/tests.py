@@ -1,7 +1,7 @@
 from datetime import date
 from django.contrib.auth import get_user_model
 from django.db import IntegrityError, transaction
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from unittest.mock import patch
 from rest_framework.test import APITestCase
@@ -168,6 +168,44 @@ class NotificationBroadcastApiTests(APITestCase):
         ).exists())
         self.assertEqual(NotificationBroadcast.objects.count(), 1)
 
+
+    def test_web_push_broadcast_creation_returns_before_external_push_batch(self):
+        self.client.force_authenticate(user=self.admin)
+        PushSubscription.objects.create(
+            user=self.student,
+            endpoint='https://push.example.invalid/subscription/current-student',
+            p256dh='public-key',
+            auth='auth-secret',
+            is_active=True,
+        )
+
+        with override_settings(
+            WEB_PUSH_VAPID_PUBLIC_KEY='test-public-key',
+            WEB_PUSH_VAPID_PRIVATE_KEY='test-private-key',
+            WEB_PUSH_VAPID_SUBJECT='mailto:admin@example.com',
+        ), patch('apps.communications.views.process_broadcast_push_batch') as process_batch:
+            response = self.client.post('/api/v1/communications/broadcasts/', {
+                'title': 'Immediate campaign creation',
+                'message': 'Push processing starts after the API response.',
+                'category': NotificationCategory.GENERAL,
+                'target_url': '/student/dashboard',
+                'audience': ['STUDENT'],
+                'channels': {'in_app': True, 'web_push': True},
+            }, format='json')
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.data['targeted_count'], 1)
+        self.assertEqual(response.data['recipient_count'], 1)
+        self.assertEqual(response.data['push_pending_count'], 1)
+        self.assertTrue(response.data['has_more'])
+        process_batch.assert_not_called()
+        self.assertEqual(
+            NotificationDelivery.objects.filter(
+                notification__broadcast_id=response.data['id'],
+                status=NotificationDelivery.Status.PENDING,
+            ).count(),
+            1,
+        )
 
     def test_student_broadcast_excludes_students_without_current_session_enrolment(self):
         old_session = AcademicSession.objects.create(

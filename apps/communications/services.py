@@ -99,23 +99,35 @@ def notify_users(user_ids, *, event_type, category, title, message, target_url='
         ))
     created = []
     with transaction.atomic():
-        for row in rows:
-            if row.idempotency_key:
-                obj, was_created = Notification.objects.get_or_create(
-                    recipient_id=row.recipient_id,
-                    idempotency_key=row.idempotency_key,
-                    defaults={
-                        'event_type': row.event_type, 'category': row.category, 'title': row.title,
-                        'message': row.message, 'target_url': row.target_url, 'payload': row.payload, 'show_in_app': row.show_in_app, 'broadcast': row.broadcast,
-                    },
-                )
-                if was_created:
-                    created.append(obj)
-            else:
-                created.append(Notification.objects.create(
-                    recipient_id=row.recipient_id, broadcast=row.broadcast, event_type=row.event_type, category=row.category,
-                    title=row.title, message=row.message, target_url=row.target_url, payload=row.payload, show_in_app=row.show_in_app,
-                ))
+        if broadcast is not None:
+            # Broadcasts have a new campaign row and a unique recipient
+            # idempotency key. Bulk insert avoids one SELECT + INSERT round-trip
+            # per account on the remote production database.
+            Notification.objects.bulk_create(rows, ignore_conflicts=True, batch_size=500)
+            created = list(
+                Notification.objects.filter(broadcast=broadcast)
+                .only('id', 'recipient_id', 'broadcast_id')
+            )
+        else:
+            # Preserve the existing idempotent behaviour for system-generated
+            # notifications, which may be retried independently of campaigns.
+            for row in rows:
+                if row.idempotency_key:
+                    obj, was_created = Notification.objects.get_or_create(
+                        recipient_id=row.recipient_id,
+                        idempotency_key=row.idempotency_key,
+                        defaults={
+                            'event_type': row.event_type, 'category': row.category, 'title': row.title,
+                            'message': row.message, 'target_url': row.target_url, 'payload': row.payload, 'show_in_app': row.show_in_app, 'broadcast': row.broadcast,
+                        },
+                    )
+                    if was_created:
+                        created.append(obj)
+                else:
+                    created.append(Notification.objects.create(
+                        recipient_id=row.recipient_id, broadcast=row.broadcast, event_type=row.event_type, category=row.category,
+                        title=row.title, message=row.message, target_url=row.target_url, payload=row.payload, show_in_app=row.show_in_app,
+                    ))
     # Durable push outbox: queue one delivery per active device. Administrator
     # campaigns drain this outbox immediately in resumable API batches; system
     # event notifications may still be handled by the optional dispatcher.

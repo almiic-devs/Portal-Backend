@@ -342,7 +342,10 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
         includes_students = audience == ['ALL'] or 'STUDENT' in audience
         current_session = self._get_current_session()
         users = self._get_audience_queryset(audience, current_session=current_session)
-        targeted_count = users.count()
+        # Materialise the distinct recipient IDs once. This avoids a separate
+        # COUNT query followed by a second full audience query during creation.
+        recipient_ids = list(users.values_list('pk', flat=True))
+        targeted_count = len(recipient_ids)
         if targeted_count == 0:
             raise ValidationError({'audience': 'No eligible active accounts were found in the selected audience and current academic session.'})
 
@@ -360,7 +363,7 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
                 target_session_name=current_session.name if current_session and includes_students else '',
             )
             created_count = notify_users(
-                users.values_list('pk', flat=True),
+                recipient_ids,
                 event_type='ADMIN_BROADCAST',
                 category=data['category'],
                 title=data['title'],
@@ -375,20 +378,19 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
             broadcast.recipient_count = created_count
             broadcast.save(update_fields=['recipient_count', 'updated_at'])
 
-        # Deliver the first push batch before returning. The frontend continues
-        # requesting batches immediately; if interrupted, the campaign can resume.
-        batch_result = process_broadcast_push_batch(broadcast, self.PUSH_BATCH_SIZE) if data['channels']['web_push'] else None
+        # Do not make external push-service calls in the campaign-creation
+        # request. Persist the campaign and outbox, return promptly, then let the
+        # frontend begin process-batch requests immediately after this response.
+        # This keeps the publish request independent of push gateway latency.
         result = self._serialize_broadcast(broadcast)
-        if batch_result:
-            result.update(batch_result)
         if not data['channels']['web_push']:
             detail = f'Notification published to {created_count} eligible account(s). In-app delivery is available immediately.'
         elif result['push_status'] == 'NO_SUBSCRIPTIONS':
             detail = f'Notification published to {created_count} eligible account(s). No active browser subscriptions were found; in-app delivery is available immediately.'
         elif result['has_more']:
-            detail = f'Notification published to {created_count} eligible account(s). The first push batch was attempted; remaining devices are being sent immediately in resumable batches.'
+            detail = f'Notification published to {created_count} eligible account(s). Browser push delivery will begin immediately in resumable batches.'
         else:
-            detail = f'Notification published to {created_count} eligible account(s). The immediate push attempt has finished.'
+            detail = f'Notification published to {created_count} eligible account(s). There are no pending browser push deliveries.'
         if created_count == 0:
             detail = 'The audience was reached, but all selected accounts have opted out of the selected notification channels.'
         result['message_detail'] = detail
