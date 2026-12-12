@@ -3,10 +3,11 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from django.conf import settings
+from django.contrib.auth import get_user_model
 from django.db import close_old_connections, connection, transaction
 from django.db.models import Q, Count
 from django.utils import timezone
-from .models import Notification, NotificationPreference, NotificationDelivery, PushSubscription
+from .models import Notification, NotificationPreference, NotificationDelivery, PushSubscription, NotificationCategory
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +199,11 @@ def get_broadcast_push_summary(broadcast):
     else:
         push_status = 'COMPLETED'
     progress = round(((sent + failed) / total) * 100) if total else 0
+    in_app_count = Notification.objects.filter(
+        idempotency_key__startswith=prefix, show_in_app=True,
+    ).count()
     return {
+        'in_app_notification_count': in_app_count,
         'push_delivery_count': total,
         'push_sent_count': sent,
         'push_pending_count': pending,
@@ -285,5 +290,181 @@ def retry_broadcast_failed_pushes(broadcast):
         attempt_count=0,
         last_error='',
         sent_at=None,
+        updated_at=timezone.now(),
+    )
+
+
+def queue_portal_announcement_notifications(banner, user_ids, *, send_in_app=False, send_push=False):
+    """Queue idempotent inbox and browser-push notifications for a portal announcement.
+
+    This uses bulk inserts so a large school-wide audience does not incur one
+    SELECT/INSERT round-trip per recipient. Delivery preferences are respected.
+    """
+    ids = list({str(value) for value in user_ids if value})
+    if not ids or not (send_in_app or send_push):
+        return {'notification_count': 0, 'push_delivery_count': 0}
+
+    preferences = {
+        str(row.user_id): row
+        for row in NotificationPreference.objects.filter(
+            user_id__in=ids, category=NotificationCategory.GENERAL,
+        )
+    }
+    rows = []
+    push_user_ids = set()
+    prefix = f'PORTAL-ANNOUNCEMENT:{banner.pk}'
+    User = get_user_model()
+    users = list(User.objects.filter(pk__in=ids).prefetch_related('roles'))
+    target_urls = {}
+    for user in users:
+        roles = {role.name for role in user.roles.all()}
+        base = '/admin/notifications' if (roles & {'ADMIN', 'SUPER_ADMIN'} or user.is_superuser) else '/student/notifications' if 'STUDENT' in roles else '/parent/notifications' if 'PARENT' in roles else '/staff/notifications' if 'STAFF' in roles else '/notifications'
+        target_urls[str(user.pk)] = f'{base}?announcement_id={banner.pk}'
+    for user_id in ids:
+        preference = preferences.get(user_id)
+        in_app_enabled = bool(send_in_app and (preference.in_app_enabled if preference else True))
+        push_enabled = bool(send_push and (preference.push_enabled if preference else True))
+        if not in_app_enabled and not push_enabled:
+            continue
+        rows.append(Notification(
+            recipient_id=user_id,
+            event_type='PORTAL_ANNOUNCEMENT',
+            category=NotificationCategory.GENERAL,
+            title=banner.title,
+            message=banner.message[:600],
+            target_url=target_urls.get(user_id, f'/notifications?announcement_id={banner.pk}'),
+            payload={
+                'source_type': 'PORTAL_ANNOUNCEMENT',
+                'portal_announcement_id': str(banner.pk),
+                'action_url': banner.target_url or '',
+            },
+            idempotency_key=f'{prefix}:{user_id}',
+            show_in_app=in_app_enabled,
+        ))
+        if push_enabled:
+            push_user_ids.add(user_id)
+
+    if not rows:
+        return {'notification_count': 0, 'push_delivery_count': 0}
+
+    with transaction.atomic():
+        Notification.objects.bulk_create(rows, ignore_conflicts=True, batch_size=500)
+        notifications = list(Notification.objects.filter(
+            idempotency_key__startswith=f'{prefix}:', recipient_id__in=ids,
+        ).only('id', 'recipient_id'))
+        notification_by_user = {str(row.recipient_id): row for row in notifications}
+        delivery_rows = []
+        if send_push and push_user_ids:
+            for subscription in PushSubscription.objects.filter(
+                user_id__in=push_user_ids, is_active=True,
+            ).only('id', 'user_id'):
+                notice = notification_by_user.get(str(subscription.user_id))
+                if notice:
+                    delivery_rows.append(NotificationDelivery(notification=notice, subscription=subscription))
+            if delivery_rows:
+                NotificationDelivery.objects.bulk_create(delivery_rows, ignore_conflicts=True, batch_size=500)
+
+    return {
+        'notification_count': len(notifications),
+        'push_delivery_count': len(delivery_rows) if send_push else 0,
+    }
+
+
+def get_portal_announcement_push_summary(banner):
+    prefix = f'PORTAL-ANNOUNCEMENT:{banner.pk}:'
+    channels = banner.notification_channels or {}
+    if channels.get('web_push'):
+        deliveries = NotificationDelivery.objects.filter(notification__idempotency_key__startswith=prefix)
+        stats = deliveries.aggregate(
+            total=Count('id'),
+            sent=Count('id', filter=Q(status=NotificationDelivery.Status.SENT)),
+            pending=Count('id', filter=Q(status__in=[NotificationDelivery.Status.PENDING, NotificationDelivery.Status.PROCESSING])),
+            failed=Count('id', filter=Q(status=NotificationDelivery.Status.FAILED)),
+        )
+        total = stats['total'] or 0
+        sent = stats['sent'] or 0
+        pending = stats['pending'] or 0
+        failed = stats['failed'] or 0
+        if total == 0:
+            state = 'NO_SUBSCRIPTIONS'
+        elif pending:
+            state = 'IN_PROGRESS'
+        elif failed:
+            state = 'PARTIAL'
+        else:
+            state = 'COMPLETED'
+    else:
+        total = sent = pending = failed = 0
+        state = 'NOT_REQUESTED'
+    in_app_count = Notification.objects.filter(
+        idempotency_key__startswith=prefix, show_in_app=True,
+    ).count() if channels.get('in_app') else 0
+    return {
+        'in_app_notification_count': in_app_count,
+        'push_delivery_count': total,
+        'push_sent_count': sent,
+        'push_pending_count': pending,
+        'push_failed_count': failed,
+        'push_status': state,
+        'push_progress_percent': round(((sent + failed) / total) * 100) if total else 0,
+        'push_has_more': pending > 0,
+    }
+
+
+def process_portal_announcement_push_batch(banner, batch_size=PUSH_BROADCAST_BATCH_SIZE):
+    """Send one resumable batch of browser-push deliveries for an announcement."""
+    limit = max(1, min(int(batch_size or PUSH_BROADCAST_BATCH_SIZE), 50))
+    stale_before = timezone.now() - PUSH_PROCESSING_STALE_AFTER
+    prefix = f'PORTAL-ANNOUNCEMENT:{banner.pk}:'
+    eligible = Q(status=NotificationDelivery.Status.PENDING) | Q(
+        status=NotificationDelivery.Status.PROCESSING, updated_at__lt=stale_before,
+    )
+    query = NotificationDelivery.objects.filter(
+        notification__idempotency_key__startswith=prefix,
+    ).filter(eligible).select_related('notification', 'subscription').order_by('created_at')
+    with transaction.atomic():
+        if connection.features.has_select_for_update:
+            query = query.select_for_update(skip_locked=connection.features.has_select_for_update_skip_locked)
+        rows = list(query[:limit])
+        for row in rows:
+            row.status = NotificationDelivery.Status.PROCESSING
+            row.save(update_fields=['status', 'updated_at'])
+
+    def deliver(row):
+        close_old_connections()
+        try:
+            _send_one_push(row.notification, row.subscription, delivery=row)
+            row.refresh_from_db(fields=['status'])
+            return row.status
+        finally:
+            close_old_connections()
+
+    statuses = []
+    if rows and connection.vendor == 'sqlite':
+        for row in rows:
+            _send_one_push(row.notification, row.subscription, delivery=row)
+            row.refresh_from_db(fields=['status'])
+            statuses.append(row.status)
+    elif rows:
+        with ThreadPoolExecutor(max_workers=min(PUSH_BROADCAST_MAX_WORKERS, len(rows))) as executor:
+            statuses = list(executor.map(deliver, rows))
+    summary = get_portal_announcement_push_summary(banner)
+    summary.update({
+        'processed_this_batch': len(rows),
+        'sent_this_batch': sum(item == NotificationDelivery.Status.SENT for item in statuses),
+        'failed_this_batch': sum(item == NotificationDelivery.Status.FAILED for item in statuses),
+        'batch_size': limit,
+    })
+    return summary
+
+
+def retry_portal_announcement_failed_pushes(banner):
+    prefix = f'PORTAL-ANNOUNCEMENT:{banner.pk}:'
+    return NotificationDelivery.objects.filter(
+        notification__idempotency_key__startswith=prefix,
+        status=NotificationDelivery.Status.FAILED,
+        subscription__is_active=True,
+    ).exclude(last_error='Web push disabled by the user notification preference.').update(
+        status=NotificationDelivery.Status.PENDING, attempt_count=0, last_error='', sent_at=None,
         updated_at=timezone.now(),
     )

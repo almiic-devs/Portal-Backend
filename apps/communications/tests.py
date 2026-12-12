@@ -9,7 +9,7 @@ from apps.accounts.models import Role
 from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm
 from apps.students.models import Student, StudentEnrollment, StudentGuardian
 from apps.examinations.models import ResultPublicationHold
-from .models import Notification, NotificationCategory, NotificationPreference, NotificationBroadcast, NotificationDelivery, PushSubscription
+from .models import Notification, NotificationCategory, NotificationPreference, NotificationBroadcast, NotificationDelivery, PushSubscription, PortalAnnouncementBanner, PortalAnnouncementResponse
 from .services import notify_users, process_broadcast_push_batch
 
 User = get_user_model()
@@ -357,3 +357,59 @@ class NotificationBroadcastApiTests(APITestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(NotificationBroadcast.objects.count(), 0)
+
+
+class PortalAnnouncementAnalyticsTests(APITestCase):
+    def setUp(self):
+        self.admin = User.objects.create_user(login_id='ADMIN/PORTAL/BANNER', password='StrongPassword!123')
+        admin_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.ADMIN)
+        self.admin.roles.add(admin_role)
+        self.student_user = User.objects.create_user(login_id='STUDENT/PORTAL/BANNER', password='StrongPassword!123')
+        student_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STUDENT)
+        self.student_user.roles.add(student_role)
+        session = AcademicSession.objects.create(
+            name='2026/2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_current=True,
+        )
+        student = Student.objects.create(user=self.student_user, first_name='Portal', last_name='Student')
+        class_obj = Class.objects.create(
+            name='Portal JSS 1', code='PORTAL-JSS1',
+            education_level=Class.EducationLevel.JUNIOR_SECONDARY,
+        )
+        StudentEnrollment.objects.create(
+            student=student, academic_session=session, class_obj=class_obj,
+            enrollment_date=date(2026, 9, 1), status=StudentEnrollment.EnrollmentStatus.ENROLLED,
+        )
+        self.banner = PortalAnnouncementBanner.objects.create(
+            created_by=self.admin, title='Portal notice', message='Please read this notice.',
+            audience_mode='GROUPS', audience_roles=['STUDENT'], status='PUBLISHED',
+            starts_at=timezone.now(), dismissal_policy='REMIND_LATER', remind_after_hours=6,
+        )
+
+    def test_view_is_recorded_once_and_admin_can_view_analytics(self):
+        self.client.force_authenticate(user=self.student_user)
+        first = self.client.get('/api/v1/communications/portal-announcements/?active_for_me=true')
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(len(first.data), 1)
+        response = PortalAnnouncementResponse.objects.get(banner=self.banner, user=self.student_user)
+        first_viewed_at = response.viewed_at
+        self.assertIsNotNone(first_viewed_at)
+
+        self.client.get('/api/v1/communications/portal-announcements/?active_for_me=true')
+        response.refresh_from_db()
+        self.assertEqual(response.viewed_at, first_viewed_at)
+
+        self.client.force_authenticate(user=self.admin)
+        analytics = self.client.get(f'/api/v1/communications/portal-announcements/{self.banner.pk}/analytics/')
+        self.assertEqual(analytics.status_code, 200, analytics.data)
+        self.assertEqual(analytics.data['eligible_count'], 1)
+        self.assertEqual(analytics.data['viewed_count'], 1)
+        self.assertEqual(analytics.data['not_viewed_count'], 0)
+
+    def test_remind_later_uses_configured_interval(self):
+        self.client.force_authenticate(user=self.student_user)
+        response = self.client.post(f'/api/v1/communications/portal-announcements/{self.banner.pk}/dismiss/')
+        self.assertEqual(response.status_code, 200, response.data)
+        state = PortalAnnouncementResponse.objects.get(banner=self.banner, user=self.student_user)
+        remaining = state.snoozed_until - timezone.now()
+        self.assertGreater(remaining.total_seconds(), 5 * 60 * 60)
+        self.assertLessEqual(remaining.total_seconds(), 6 * 60 * 60)

@@ -1,6 +1,7 @@
 from django.conf import settings
 from django.db import models
 from django.db.models import Q
+from django.utils import timezone
 from apps.core.models import TimeStampedUUIDModel
 
 
@@ -114,3 +115,76 @@ class NotificationDelivery(TimeStampedUUIDModel):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['notification', 'subscription'], name='uniq_notice_push_delivery')]
+
+
+class PortalAnnouncementBanner(TimeStampedUUIDModel):
+    """Targeted, dismissible in-portal announcement shown to eligible accounts."""
+    class BannerType(models.TextChoices):
+        INFO = 'INFO', 'Information'
+        IMPORTANT = 'IMPORTANT', 'Important'
+        URGENT = 'URGENT', 'Urgent'
+        CELEBRATION = 'CELEBRATION', 'Celebration'
+
+    class AudienceMode(models.TextChoices):
+        GROUPS = 'GROUPS', 'Account groups'
+        STUDENT_SELECTION = 'STUDENT_SELECTION', 'Selected students and linked parents'
+
+    class TemplateStyle(models.TextChoices):
+        ILLUSTRATED = 'ILLUSTRATED', 'Illustrated'
+        PHOTO = 'PHOTO', 'Photo feature'
+        CLASSIC = 'CLASSIC', 'Classic notice'
+        MINIMAL = 'MINIMAL', 'Minimal'
+
+    class DismissalPolicy(models.TextChoices):
+        DISMISS_ONCE = 'DISMISS_ONCE', 'Dismiss permanently for this user'
+        REMIND_LATER = 'REMIND_LATER', 'Remind again after 24 hours'
+        ACKNOWLEDGEMENT = 'ACKNOWLEDGEMENT', 'Require acknowledgement'
+
+    class Status(models.TextChoices):
+        DRAFT = 'DRAFT', 'Draft'
+        PUBLISHED = 'PUBLISHED', 'Published'
+        ARCHIVED = 'ARCHIVED', 'Archived'
+
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='created_portal_banners')
+    title = models.CharField(max_length=160)
+    message = models.TextField(max_length=3000)
+    subtitle = models.CharField(max_length=240, blank=True)
+    template_style = models.CharField(max_length=16, choices=TemplateStyle.choices, default=TemplateStyle.ILLUSTRATED)
+    background_color = models.CharField(max_length=7, default='#123C68')
+    foreground_color = models.CharField(max_length=7, default='#FFFFFF')
+    cover_image = models.ImageField(upload_to='communications/portal-announcements/covers/', blank=True, null=True)
+    attachment = models.FileField(upload_to='communications/portal-announcements/attachments/', blank=True, null=True)
+    banner_type = models.CharField(max_length=16, choices=BannerType.choices, default=BannerType.INFO)
+    audience_mode = models.CharField(max_length=24, choices=AudienceMode.choices, default=AudienceMode.GROUPS)
+    audience_roles = models.JSONField(default=list, blank=True)
+    target_student_ids = models.JSONField(default=list, blank=True)
+    target_session_id = models.CharField(max_length=36, blank=True, default='')
+    target_session_name = models.CharField(max_length=20, blank=True, default='')
+    include_linked_parents = models.BooleanField(default=True)
+    target_url = models.CharField(max_length=500, blank=True)
+    action_label = models.CharField(max_length=40, blank=True)
+    dismissal_policy = models.CharField(max_length=20, choices=DismissalPolicy.choices, default=DismissalPolicy.DISMISS_ONCE)
+    remind_after_hours = models.PositiveSmallIntegerField(default=24)
+    # Optional secondary delivery channels; portal display remains the primary channel.
+    notification_channels = models.JSONField(default=dict, blank=True)
+    notification_dispatched_at = models.DateTimeField(null=True, blank=True)
+    starts_at = models.DateTimeField(default=timezone.now)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.PUBLISHED, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['status', 'starts_at', 'expires_at'], name='portal_banner_live_idx')]
+
+
+class PortalAnnouncementResponse(TimeStampedUUIDModel):
+    """Per-account dismissal, snooze and acknowledgement state for a banner."""
+    banner = models.ForeignKey(PortalAnnouncementBanner, on_delete=models.CASCADE, related_name='responses')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='portal_banner_responses')
+    viewed_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    dismissed_at = models.DateTimeField(null=True, blank=True)
+    snoozed_until = models.DateTimeField(null=True, blank=True)
+    acknowledged_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['banner', 'user'], name='uniq_portal_banner_user')]

@@ -1,9 +1,11 @@
+from datetime import timedelta
+import mimetypes
 import uuid
 
 from django.conf import settings
 from django.utils import timezone
 from django.db import transaction
-from django.db.models import Count, Q
+from django.db.models import Count, Q, Case, When, Value, IntegerField
 from django.shortcuts import get_object_or_404
 from django.contrib.auth import get_user_model
 from rest_framework import permissions, status, viewsets
@@ -13,14 +15,18 @@ from rest_framework.exceptions import ValidationError, PermissionDenied
 from .models import (
     Notification, NotificationDelivery, PushSubscription,
     NotificationPreference, NotificationCategory, NotificationBroadcast,
+    PortalAnnouncementBanner, PortalAnnouncementResponse,
 )
 from .services import (
     notify_users, _send_one_push, process_broadcast_push_batch,
     retry_broadcast_failed_pushes, get_broadcast_push_summary,
+    queue_portal_announcement_notifications, get_portal_announcement_push_summary,
+    process_portal_announcement_push_batch, retry_portal_announcement_failed_pushes,
 )
 from .serializers import (
     NotificationSerializer, PushSubscriptionSerializer, PreferenceUpdateSerializer,
     NotificationBroadcastCreateSerializer, StudentNotificationSelectionSerializer,
+    PortalAnnouncementCreateSerializer,
 )
 from apps.dashboard.permissions import IsAdminPortalUser
 from apps.academics.models import AcademicSession, Class, ClassArm, SchoolSettings
@@ -609,3 +615,369 @@ class NotificationBroadcastViewSet(viewsets.ViewSet):
         result['message_detail'] = f'Requeued {reset_count} failed device delivery/deliveries for immediate retry.' if reset_count else 'There are no retryable failed deliveries. User-disabled push preferences are not retried.'
         return Response(result)
 
+
+
+class PortalAnnouncementBannerViewSet(viewsets.ViewSet):
+    """Admin management and authenticated-user delivery for targeted portal banners."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def _current_session(self):
+        settings_row = SchoolSettings.objects.select_related('current_session').first()
+        return settings_row.current_session if settings_row and settings_row.current_session_id else AcademicSession.objects.filter(is_current=True).order_by('-start_date').first()
+
+    def _eligible_selected_students(self, selection):
+        session = get_object_or_404(AcademicSession, pk=selection['session_id'])
+        selected_ids = [str(value) for value in selection['student_ids']]
+        rows = list(StudentEnrollment.objects.select_related('student__user').filter(
+            student_id__in=selected_ids, academic_session=session,
+            status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+            student__status=Student.StatusChoices.ACTIVE, student__user__is_active=True,
+            student__user__roles__name='STUDENT',
+        ).distinct())
+        found = {str(row.student_id) for row in rows}
+        if len(found) != len(set(selected_ids)):
+            raise ValidationError({'student_selection': 'One or more selected students are no longer actively enrolled in the selected session. Refresh the list and try again.'})
+        return session, rows
+
+    def _file_url(self, field, request):
+        if not field:
+            return None
+        try:
+            url = field.url
+            return request.build_absolute_uri(url) if request else url
+        except (ValueError, AttributeError):
+            return None
+
+    def _serialize(self, banner, user=None, request=None):
+        response = PortalAnnouncementResponse.objects.filter(banner=banner, user=user).first() if user else None
+        attachment = banner.attachment
+        return {
+            'id': str(banner.pk), 'title': banner.title, 'message': banner.message,
+            'subtitle': banner.subtitle, 'template_style': banner.template_style,
+            'background_color': banner.background_color, 'foreground_color': banner.foreground_color,
+            'cover_image_url': self._file_url(banner.cover_image, request),
+            'attachment_url': self._file_url(attachment, request),
+            'attachment_name': attachment.name.rsplit('/', 1)[-1] if attachment else '',
+            'attachment_content_type': mimetypes.guess_type(attachment.name)[0] if attachment else '',
+            'banner_type': banner.banner_type, 'audience_mode': banner.audience_mode,
+            'audience': banner.audience_roles, 'selected_student_count': len(banner.target_student_ids or []),
+            'include_linked_parents': banner.include_linked_parents,
+            'target_url': banner.target_url, 'action_label': banner.action_label,
+            'dismissal_policy': banner.dismissal_policy, 'remind_after_hours': banner.remind_after_hours,
+            'notification_channels': banner.notification_channels or {},
+            'notification_dispatched_at': banner.notification_dispatched_at.isoformat() if banner.notification_dispatched_at else None,
+            'starts_at': banner.starts_at.isoformat(),
+            'expires_at': banner.expires_at.isoformat() if banner.expires_at else None,
+            'status': banner.status, 'created_by_name': banner.created_by.get_full_name() if banner.created_by else 'Administrator',
+            'created_at': banner.created_at.isoformat(),
+            **(get_portal_announcement_push_summary(banner) if user is None else {}),
+            'viewed_at': response.viewed_at.isoformat() if response and response.viewed_at else None,
+            'acknowledged_at': response.acknowledged_at.isoformat() if response and response.acknowledged_at else None,
+        }
+
+    def _eligible_user_queryset(self, banner):
+        User = get_user_model()
+        role_names = set(banner.audience_roles or [])
+        if banner.audience_mode == 'STUDENT_SELECTION':
+            active_students = Student.objects.filter(
+                pk__in=banner.target_student_ids or [], status=Student.StatusChoices.ACTIVE,
+                user__is_active=True, user__roles__name='STUDENT',
+                enrollments__academic_session_id=banner.target_session_id,
+                enrollments__status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+            ).distinct()
+            active_student_ids = list(active_students.values_list('pk', flat=True))
+            student_user_ids = active_students.values_list('user_id', flat=True)
+            recipient_ids = list(student_user_ids)
+            if banner.include_linked_parents:
+                parent_ids = StudentGuardian.objects.filter(
+                    student_id__in=active_student_ids, receives_notifications=True,
+                    guardian__is_active=True, guardian__roles__name='PARENT',
+                ).values_list('guardian_id', flat=True).distinct()
+                recipient_ids.extend(parent_ids)
+            return User.objects.filter(is_active=True, pk__in=set(recipient_ids)).distinct()
+
+        selected = {'STUDENT', 'PARENT', 'STAFF', 'ADMIN'} if 'ALL' in role_names else role_names
+        role_filter = Q(pk__in=[])
+        ordinary_roles = [role for role in selected if role in {'PARENT', 'STAFF'}]
+        if ordinary_roles:
+            role_filter |= Q(roles__name__in=ordinary_roles)
+        if 'ADMIN' in selected:
+            role_filter |= Q(roles__name__in=['ADMIN', 'SUPER_ADMIN']) | Q(is_superuser=True)
+        if 'STUDENT' in selected:
+            current = self._current_session()
+            if current:
+                role_filter |= Q(
+                    roles__name='STUDENT',
+                    student_profile__status='ACTIVE',
+                    student_profile__enrollments__academic_session=current,
+                    student_profile__enrollments__status__in=[
+                        StudentEnrollment.EnrollmentStatus.ENROLLED,
+                        StudentEnrollment.EnrollmentStatus.REPEATING,
+                    ],
+                )
+        if not selected:
+            return User.objects.none()
+        return User.objects.filter(is_active=True).filter(role_filter).distinct()
+
+    def _is_admin(self, request):
+        return bool(request.user.is_authenticated and (request.user.is_superuser or request.user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()))
+
+    def _user_is_targeted(self, banner, user):
+        role_names = set(user.roles.values_list('name', flat=True))
+        if banner.audience_mode == 'STUDENT_SELECTION':
+            selected = banner.target_student_ids or []
+            if 'STUDENT' in role_names and banner.target_session_id and StudentEnrollment.objects.filter(
+                student__user=user, student_id__in=selected, academic_session_id=banner.target_session_id,
+                status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+                student__status=Student.StatusChoices.ACTIVE,
+            ).exists():
+                return True
+            return bool(banner.include_linked_parents and 'PARENT' in role_names and StudentGuardian.objects.filter(
+                student_id__in=selected, guardian=user, receives_notifications=True,
+                student__status=Student.StatusChoices.ACTIVE,
+                student__enrollments__academic_session_id=banner.target_session_id,
+                student__enrollments__status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+                guardian__is_active=True, guardian__roles__name='PARENT',
+            ).exists())
+        roles = set(banner.audience_roles or [])
+        if 'ALL' in roles:
+            if role_names & {'PARENT', 'STAFF', 'ADMIN', 'SUPER_ADMIN'} or user.is_superuser:
+                return True
+            current = self._current_session()
+            return bool('STUDENT' in role_names and current and StudentEnrollment.objects.filter(
+                student__user=user, academic_session=current,
+                status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+                student__status=Student.StatusChoices.ACTIVE,
+            ).exists())
+        if 'PARENT' in roles and 'PARENT' in role_names: return True
+        if 'STAFF' in roles and 'STAFF' in role_names: return True
+        if 'ADMIN' in roles and (role_names & {'ADMIN', 'SUPER_ADMIN'} or user.is_superuser): return True
+        if 'STUDENT' in roles and 'STUDENT' in role_names:
+            current = self._current_session()
+            return bool(current and StudentEnrollment.objects.filter(
+                student__user=user, academic_session=current,
+                status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+                student__status=Student.StatusChoices.ACTIVE,
+            ).exists())
+        return False
+
+    def _dispatch_banner_notifications(self, banner):
+        """Create idempotent inbox entries and durable push outbox rows once."""
+        channels = banner.notification_channels or {}
+        if not channels.get('in_app') and not channels.get('web_push'):
+            if banner.notification_dispatched_at is None:
+                PortalAnnouncementBanner.objects.filter(pk=banner.pk, notification_dispatched_at__isnull=True).update(notification_dispatched_at=timezone.now())
+            return {'notification_count': 0, 'push_delivery_count': 0}
+        with transaction.atomic():
+            locked = PortalAnnouncementBanner.objects.select_for_update().get(pk=banner.pk)
+            if locked.notification_dispatched_at:
+                return get_portal_announcement_push_summary(locked)
+            recipients = list(self._eligible_user_queryset(locked).values_list('pk', flat=True))
+            result = queue_portal_announcement_notifications(
+                locked, recipients,
+                send_in_app=bool(channels.get('in_app')),
+                send_push=bool(channels.get('web_push')),
+            )
+            locked.notification_dispatched_at = timezone.now()
+            locked.save(update_fields=['notification_dispatched_at', 'updated_at'])
+            return result
+
+    def _dispatch_due_announcement_notifications(self):
+        now = timezone.now()
+        due = PortalAnnouncementBanner.objects.filter(
+            status='PUBLISHED', starts_at__lte=now, notification_dispatched_at__isnull=True,
+        ).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now)).order_by('starts_at')[:100]
+        for banner in due:
+            self._dispatch_banner_notifications(banner)
+
+    def list(self, request):
+        if request.query_params.get('active_for_me') == 'true':
+            # Opportunistic dispatch ensures scheduled in-app notices are queued
+            # when the portal is active, even if no scheduler is configured.
+            self._dispatch_due_announcement_notifications()
+            now = timezone.now()
+            banners = PortalAnnouncementBanner.objects.filter(status='PUBLISHED', starts_at__lte=now).filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now)).annotate(priority=Case(When(banner_type='URGENT', then=Value(0)), When(banner_type='IMPORTANT', then=Value(1)), When(banner_type='INFO', then=Value(2)), default=Value(3), output_field=IntegerField())).order_by('priority', '-created_at')
+            visible = []
+            for banner in banners:
+                matched = self._user_is_targeted(banner, request.user)
+                if not matched:
+                    continue
+                state, _ = PortalAnnouncementResponse.objects.get_or_create(banner=banner, user=request.user)
+                if state.viewed_at is None:
+                    state.viewed_at = now
+                    state.save(update_fields=['viewed_at', 'updated_at'])
+                if state:
+                    if state.acknowledged_at:
+                        continue
+                    if banner.dismissal_policy == 'DISMISS_ONCE' and state.dismissed_at:
+                        continue
+                    if banner.dismissal_policy == 'REMIND_LATER' and state.snoozed_until and state.snoozed_until > now:
+                        continue
+                visible.append(self._serialize(banner, request.user, request))
+            return Response(visible)
+
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can manage Portal Announcements.')
+        return Response([self._serialize(item, request=request) for item in PortalAnnouncementBanner.objects.select_related('created_by').all()[:200]])
+
+    def create(self, request):
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can create Portal Announcements.')
+        serializer = PortalAnnouncementCreateSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
+        channels = data.get('notification_channels') or {}
+        if channels.get('web_push') and not (
+            getattr(settings, 'WEB_PUSH_VAPID_PUBLIC_KEY', '')
+            and getattr(settings, 'WEB_PUSH_VAPID_PRIVATE_KEY', '')
+            and getattr(settings, 'WEB_PUSH_VAPID_SUBJECT', '')
+        ):
+            raise ValidationError({'notification_channels': 'Browser push is not configured. Configure the VAPID public key, private key and subject, or turn off browser push.'})
+        session = None
+        student_ids = []
+        audience = data.get('audience', [])
+        if data['audience_mode'] == 'STUDENT_SELECTION':
+            session, rows = self._eligible_selected_students(data['student_selection'])
+            student_ids = [str(row.student_id) for row in rows]
+            audience = ['STUDENT']
+        elif 'STUDENT' in audience or 'ALL' in audience:
+            session = self._current_session()
+            if session is None:
+                raise ValidationError({'audience': 'Configure the active academic session before targeting students or Everyone.'})
+        banner = PortalAnnouncementBanner.objects.create(
+            created_by=request.user, title=data['title'].strip(), message=data['message'].strip(),
+            subtitle=data.get('subtitle', '').strip(), template_style=data.get('template_style', 'ILLUSTRATED'),
+            background_color=data.get('background_color', '#123C68'), foreground_color=data.get('foreground_color', '#FFFFFF'),
+            cover_image=data.get('cover_image'), attachment=data.get('attachment'),
+            banner_type=data['banner_type'], audience_mode=data['audience_mode'], audience_roles=audience,
+            target_student_ids=student_ids, target_session_id=str(session.pk) if session else '',
+            target_session_name=session.name if session else '', include_linked_parents=data['include_linked_parents'],
+            target_url=data['target_url'].strip(), action_label=data['action_label'].strip(),
+            dismissal_policy=data['dismissal_policy'], remind_after_hours=data.get('remind_after_hours', 24),
+            notification_channels=channels, starts_at=data['starts_at'], expires_at=data['expires_at'],
+            status=data['status'],
+        )
+        if banner.status == 'PUBLISHED' and banner.starts_at <= timezone.now():
+            self._dispatch_banner_notifications(banner)
+        result = self._serialize(banner, request=request)
+        return Response(result, status=status.HTTP_201_CREATED)
+
+    def retrieve(self, request, pk=None):
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can view banner management details.')
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk)
+        return Response(self._serialize(banner, request=request))
+
+    @action(detail=True, methods=['get'], url_path='open')
+    def open_for_user(self, request, pk=None):
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk, status='PUBLISHED')
+        now = timezone.now()
+        if banner.starts_at > now or (banner.expires_at and banner.expires_at <= now):
+            raise ValidationError({'detail': 'This announcement is no longer available.'})
+        if not self._user_is_targeted(banner, request.user):
+            raise PermissionDenied('This announcement is not addressed to your account.')
+        return Response(self._serialize(banner, request.user, request))
+
+    @action(detail=True, methods=['post'], url_path='dismiss')
+    def dismiss(self, request, pk=None):
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk, status='PUBLISHED')
+        if not self._user_is_targeted(banner, request.user):
+            raise PermissionDenied('This announcement is not addressed to your account.')
+        response, _ = PortalAnnouncementResponse.objects.get_or_create(banner=banner, user=request.user)
+        if banner.dismissal_policy == 'ACKNOWLEDGEMENT':
+            raise ValidationError({'detail': 'This notice requires acknowledgement. Use the acknowledge action.'})
+        if banner.dismissal_policy == 'REMIND_LATER':
+            response.snoozed_until = timezone.now() + timedelta(hours=banner.remind_after_hours)
+            response.dismissed_at = timezone.now()
+            response.save(update_fields=['snoozed_until', 'dismissed_at', 'updated_at'])
+        else:
+            response.dismissed_at = timezone.now()
+            response.save(update_fields=['dismissed_at', 'updated_at'])
+        return Response({'success': True})
+
+    @action(detail=True, methods=['post'], url_path='acknowledge')
+    def acknowledge(self, request, pk=None):
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk, status='PUBLISHED')
+        if not self._user_is_targeted(banner, request.user):
+            raise PermissionDenied('This announcement is not addressed to your account.')
+        response, _ = PortalAnnouncementResponse.objects.get_or_create(banner=banner, user=request.user)
+        response.acknowledged_at = timezone.now()
+        response.dismissed_at = response.dismissed_at or timezone.now()
+        response.save(update_fields=['acknowledged_at', 'dismissed_at', 'updated_at'])
+        return Response({'success': True, 'acknowledged_at': response.acknowledged_at.isoformat()})
+
+    @action(detail=True, methods=['get'], url_path='analytics')
+    def analytics(self, request, pk=None):
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can view announcement analytics.')
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk)
+        eligible = self._eligible_user_queryset(banner)
+        eligible_count = eligible.count()
+        recipients = eligible.prefetch_related('roles').order_by('last_name', 'first_name')
+        recipient_page = list(recipients[:200])
+        page_user_ids = [row.pk for row in recipient_page]
+        responses = PortalAnnouncementResponse.objects.filter(banner=banner, user__in=eligible)
+        response_by_user = {str(row.user_id): row for row in responses.filter(user_id__in=page_user_ids)}
+        rows = []
+        for recipient in recipient_page:
+            response = response_by_user.get(str(recipient.pk))
+            role_names = [role.name for role in recipient.roles.all()]
+            role = next((name for name in ['STUDENT', 'PARENT', 'STAFF', 'ADMIN', 'SUPER_ADMIN'] if name in role_names), 'USER')
+            rows.append({
+                'user_id': str(recipient.pk),
+                'name': recipient.get_full_name() or getattr(recipient, 'login_id', str(recipient.pk)),
+                'role': role,
+                'viewed_at': response.viewed_at.isoformat() if response and response.viewed_at else None,
+                'dismissed_at': response.dismissed_at.isoformat() if response and response.dismissed_at else None,
+                'snoozed_until': response.snoozed_until.isoformat() if response and response.snoozed_until else None,
+                'acknowledged_at': response.acknowledged_at.isoformat() if response and response.acknowledged_at else None,
+            })
+        viewed = responses.filter(viewed_at__isnull=False).count()
+        acknowledged = responses.filter(acknowledged_at__isnull=False).count()
+        dismissed = responses.filter(dismissed_at__isnull=False, acknowledged_at__isnull=True, snoozed_until__isnull=True).count()
+        return Response({
+            'announcement_id': str(banner.pk),
+            'eligible_count': eligible_count,
+            'viewed_count': viewed,
+            'not_viewed_count': max(eligible_count - viewed, 0),
+            'acknowledged_count': acknowledged,
+            'dismissed_count': dismissed,
+            'snoozed_count': responses.filter(snoozed_until__gt=timezone.now()).count(),
+            'recipients': rows,
+            'recipients_truncated': eligible_count > 200,
+        })
+
+    @action(detail=True, methods=['post'], url_path='process-push-batch')
+    def process_push_batch(self, request, pk=None):
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can process announcement push deliveries.')
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk)
+        if not (banner.notification_channels or {}).get('web_push'):
+            raise ValidationError({'detail': 'Browser push was not selected for this announcement.'})
+        if banner.notification_dispatched_at is None and banner.status == 'PUBLISHED' and banner.starts_at <= timezone.now():
+            self._dispatch_banner_notifications(banner)
+        summary = process_portal_announcement_push_batch(banner, batch_size=10)
+        result = self._serialize(banner, request=request)
+        result.update(summary)
+        return Response(result)
+
+    @action(detail=True, methods=['post'], url_path='retry-failed-push')
+    def retry_failed_push(self, request, pk=None):
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can retry announcement push deliveries.')
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk)
+        reset_count = retry_portal_announcement_failed_pushes(banner)
+        summary = process_portal_announcement_push_batch(banner, batch_size=10) if reset_count else get_portal_announcement_push_summary(banner)
+        result = self._serialize(banner, request=request)
+        result.update(summary)
+        result['retried_count'] = reset_count
+        return Response(result)
+
+    @action(detail=True, methods=['post'], url_path='archive')
+    def archive(self, request, pk=None):
+        if not self._is_admin(request):
+            raise PermissionDenied('Only administrators can archive banners.')
+        banner = get_object_or_404(PortalAnnouncementBanner, pk=pk)
+        banner.status = 'ARCHIVED'
+        banner.save(update_fields=['status', 'updated_at'])
+        return Response(self._serialize(banner, request=request))

@@ -340,8 +340,29 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
     permission_classes = [permissions.IsAuthenticated, IsStaffAdminOrReadOnly]
     filterset_class = TeacherAssignmentFilter
     filter_backends = [DjangoFilterBackend, SearchFilter, OrderingFilter]
-    search_fields = ['staff__first_name', 'staff__last_name', 'class_obj__name', 'subject__name']
+    # Include the staff login ID so searches such as STF/2026/0001 resolve
+    # through the same search box as teacher names, classes and subjects.
+    search_fields = [
+        'staff__first_name', 'staff__last_name', 'staff__user__login_id',
+        'staff__user__email', 'class_obj__name', 'subject__name',
+    ]
     ordering_fields = ['academic_session', 'class_obj__display_order']
+
+    @action(
+        detail=False,
+        methods=['get'],
+        url_path='search',
+        permission_classes=[permissions.IsAuthenticated, IsAdminOrSuperAdmin],
+    )
+    def search(self, request):
+        """Admin-only paginated assignment search endpoint.
+
+        The frontend uses /staff/assignments/search/ for its explicit search
+        workflow. Keep it as a named route instead of relying on the generic
+        router list endpoint, and reuse DRF's normal filtering, SearchFilter,
+        ordering and pagination behaviour.
+        """
+        return self.list(request)
 
     @action(
         detail=False,
