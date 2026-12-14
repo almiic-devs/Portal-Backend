@@ -5,6 +5,10 @@ from .reports import (
     _principal_stamp_png_bytes,
     _chairman_approval_stamp_assets,
     _chairman_approval_stamp_png_bytes,
+    _report_card_school_logo_bytes,
+    _report_card_watermark_bytes,
+    _report_card_principal_stamp_bytes,
+    _report_card_exam_stamp_bytes,
     generate_bulk_report_cards_pdf_response,
     generate_report_card_pdf_response,
 )
@@ -85,8 +89,10 @@ class ReportCardStampTests(SimpleTestCase):
                 for index in range(6)
             ],
             "_media_files": {
-                "principal_stamp": _principal_stamp_png_bytes(),
-                "chairman_approval_stamp": _chairman_approval_stamp_png_bytes(),
+                "school_logo": _report_card_school_logo_bytes(),
+                "school_logo_watermark": _report_card_watermark_bytes(),
+                "principal_stamp": _report_card_principal_stamp_bytes(),
+                "chairman_approval_stamp": _report_card_exam_stamp_bytes(),
             },
         }
 
@@ -103,6 +109,17 @@ class ReportCardStampTests(SimpleTestCase):
         self.assertIn(b"APPROVED", self.chairman_svg_bytes)
         self.assertIn(b"EXAMINATION COMMITTEE", self.chairman_svg_bytes)
         self.assertTrue(self.chairman_png_path.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+    def test_supplied_school_logo_and_official_stamps_are_bundled(self):
+        logo = _report_card_school_logo_bytes()
+        principal_stamp = _report_card_principal_stamp_bytes()
+        exam_stamp = _report_card_exam_stamp_bytes()
+        watermark = _report_card_watermark_bytes()
+
+        self.assertTrue(logo and logo.startswith(b"\\xff\\xd8"))
+        self.assertTrue(principal_stamp and principal_stamp.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
+        self.assertTrue(exam_stamp and exam_stamp.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
+        self.assertTrue(watermark and watermark.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
 
     def test_colour_report_card_pdf_renders_with_stamp_and_multiple_subjects(self):
         response = generate_report_card_pdf_response(

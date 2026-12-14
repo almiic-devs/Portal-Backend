@@ -81,6 +81,103 @@ def _chairman_approval_stamp_png_bytes():
         return None
 
 
+
+def _report_card_assets_dir():
+    return (
+        Path(__file__).resolve().parents[1]
+        / "academics"
+        / "static"
+        / "academics"
+    )
+
+
+def _read_bundled_report_asset(filename):
+    path = _report_card_assets_dir() / filename
+    try:
+        return path.read_bytes()
+    except OSError:
+        logger.warning("Bundled report-card asset %s could not be read.", filename, exc_info=True)
+        return None
+
+
+@lru_cache(maxsize=1)
+def _report_card_school_logo_bytes():
+    """Use the transparent school crest supplied as school_nobg.png."""
+    return _read_bundled_report_asset("almiic-report-card-logo.png")
+
+
+@lru_cache(maxsize=1)
+def _report_card_principal_stamp_bytes():
+    """Use the supplied blue general stamp for the principal's approval."""
+    return _prepare_report_stamp(
+        _read_bundled_report_asset("almiic-general-stamp.png"),
+        rotation_degrees=-3,
+        opacity=0.90,
+    )
+
+
+@lru_cache(maxsize=1)
+def _report_card_exam_stamp_bytes():
+    """Use the supplied red exam committee stamp for the chairman's approval."""
+    return _prepare_report_stamp(
+        _read_bundled_report_asset("almiic-exam-stamp.png"),
+        rotation_degrees=2,
+        opacity=0.90,
+    )
+
+
+@lru_cache(maxsize=2)
+def _prepare_report_stamp(source_bytes, rotation_degrees=0, opacity=1.0):
+    if not source_bytes:
+        return None
+    try:
+        from PIL import Image
+        image = Image.open(io.BytesIO(source_bytes)).convert("RGBA")
+        resampling = getattr(Image, "Resampling", Image)
+        image = image.rotate(
+            rotation_degrees,
+            resample=getattr(resampling, "BICUBIC"),
+            expand=True,
+            fillcolor=(255, 255, 255, 0),
+        )
+        alpha = image.getchannel("A")
+        alpha = alpha.point(lambda value: max(0, min(255, int(value * opacity))))
+        image.putalpha(alpha)
+        output = io.BytesIO()
+        image.save(output, format="PNG", optimize=True)
+        return output.getvalue()
+    except Exception:
+        logger.warning("A supplied report-card stamp could not be prepared; using its original image.", exc_info=True)
+        return source_bytes
+
+
+@lru_cache(maxsize=1)
+def _report_card_watermark_bytes():
+    """Create a low-contrast monochrome watermark from the school's supplied crest."""
+    source_bytes = _report_card_school_logo_bytes()
+    if not source_bytes:
+        return None
+    try:
+        from PIL import Image, ImageOps
+        with Image.open(io.BytesIO(source_bytes)) as source:
+            original = source.convert("RGBA")
+            original_alpha = original.getchannel("A")
+            grayscale = ImageOps.grayscale(original.convert("RGB"))
+            watermark = ImageOps.colorize(
+                grayscale,
+                black="#8FA0B2",
+                white="#FFFFFF",
+            ).convert("RGBA")
+        # Preserve the crest's transparent background and reduce only the
+        # visible logo pixels to a faint watermark opacity.
+        watermark.putalpha(original_alpha.point(lambda value: value * 12 // 255))
+        output = io.BytesIO()
+        watermark.save(output, format="PNG", optimize=True)
+        return output.getvalue()
+    except Exception:
+        logger.warning("The school-logo report-card watermark could not be prepared.", exc_info=True)
+        return None
+
 def _field_url(field):
     try:
         return field.url if field and field.name else None
@@ -216,7 +313,9 @@ def build_report_card_payload(
     student = enrollment.student
     term = summary.academic_term
     session = enrollment.academic_session
-    report_date = timezone.localdate()
+    # Keep the age and issue-date presentation stable for a published result.
+    # Unpublished previews continue to use the current local date.
+    report_date = summary.published_at.date() if summary.published_at else timezone.localdate()
 
     if subject_results is None:
         subject_results = (
@@ -582,12 +681,13 @@ def build_report_card_payload(
         # Private FieldFile objects are used only by the PDF renderer. They are
         # read through their storage backend and removed before public JSON output.
         "_media_files": {
-            "school_logo": _field_source(settings_obj.logo),
+            "school_logo": _report_card_school_logo_bytes() or _field_source(settings_obj.logo),
+            "school_logo_watermark": _report_card_watermark_bytes(),
             "student_photo": _field_source(student.passport_photograph),
             "principal_signature": _field_source(settings_obj.principal_signature),
             "chairman_signature": _field_source(settings_obj.examination_committee_chairman_signature),
-            "principal_stamp": _principal_stamp_png_bytes(),
-            "chairman_approval_stamp": _chairman_approval_stamp_png_bytes(),
+            "principal_stamp": _report_card_principal_stamp_bytes() or _principal_stamp_png_bytes(),
+            "chairman_approval_stamp": _report_card_exam_stamp_bytes() or _chairman_approval_stamp_png_bytes(),
         },
     }
 
@@ -764,6 +864,8 @@ def generate_report_card_pdf_response(
     small_style = style("MIICNewSmall", fontName="Helvetica", fontSize=5.2, leading=5.8, textColor=muted)
     summary_label_style = style("MIICNewSummaryLabel", fontName="Helvetica-Bold", fontSize=4.5, leading=5.1, textColor=muted, alignment=1)
     summary_value_style = style("MIICNewSummaryValue", fontName="Times-Bold", fontSize=9.0, leading=9.6, textColor=navy, alignment=1)
+    summary_average_label_style = style("MIICNewSummaryAverageLabel", fontName="Helvetica-Bold", fontSize=4.6, leading=5.2, textColor=white, alignment=1)
+    summary_average_value_style = style("MIICNewSummaryAverageValue", fontName="Times-Bold", fontSize=10.5, leading=11.2, textColor=gold, alignment=1)
     table_header_style = style("MIICNewTableHeader", fontName="Helvetica-Bold", fontSize=4.8, leading=5.2, textColor=white, alignment=1)
     trait_style = style("MIICNewTrait", fontName="Helvetica", fontSize=5.3, leading=5.8, textColor=ink)
     trait_header_style = style("MIICNewTraitHead", fontName="Helvetica-Bold", fontSize=4.8, leading=5.2, textColor=white)
@@ -840,6 +942,34 @@ def generate_report_card_pdf_response(
         canvas.saveState()
         canvas.setFillColor(white)
         canvas.rect(0, 0, page_width, page_height, fill=1, stroke=0)
+
+        # Use the approved school crest as a subtle, monochrome watermark.
+        # This is drawn before report content and never obscures marks or text.
+        watermark_bytes = media_files.get("school_logo_watermark") or _report_card_watermark_bytes()
+        if watermark_bytes:
+            try:
+                watermark_reader = ImageReader(io.BytesIO(watermark_bytes))
+                logo_width, logo_height = watermark_reader.getSize()
+                watermark_box = 155 * mm
+                scale = min(watermark_box / max(logo_width, 1), watermark_box / max(logo_height, 1))
+                watermark_width = logo_width * scale
+                watermark_height = logo_height * scale
+                canvas.saveState()
+                try:
+                    canvas.drawImage(
+                        watermark_reader,
+                        (page_width - watermark_width) / 2,
+                        (page_height - watermark_height) / 2,
+                        width=watermark_width,
+                        height=watermark_height,
+                        preserveAspectRatio=True,
+                        mask="auto",
+                    )
+                finally:
+                    canvas.restoreState()
+            except Exception:
+                logger.warning("Unable to draw the supplied school-logo watermark.", exc_info=True)
+
         canvas.setFillColor(navy)
         canvas.rect(0, page_height - 2.1 * mm, page_width * .62, 2.1 * mm, fill=1, stroke=0)
         canvas.setFillColor(green)
@@ -857,7 +987,7 @@ def generate_report_card_pdf_response(
         canvas.restoreState()
 
     # 1. School identity and official session meta.
-    logo = image_or_placeholder(media_files.get("school_logo"), 18 * mm, 18 * mm, "SCHOOL\nLOGO", is_black_white)
+    logo = image_or_placeholder(media_files.get("school_logo"), 22 * mm, 22 * mm, "SCHOOL\nLOGO", is_black_white)
     contacts = [school.get("school_address") or ""]
     if school.get("school_phone"):
         contacts.append(f"Tel: {school.get('school_phone')}")
@@ -867,7 +997,7 @@ def generate_report_card_pdf_response(
         [Paragraph("KNOWLEDGE · CHARACTER · SERVICE", motto_style)],
         [Paragraph(escape(str(school.get("school_name") or "AL-MAWRID ISLAMIC INTERNATIONAL COLLEGE").upper()), school_name_style)],
         [Paragraph(escape("  •  ".join(value for value in contacts if value)), contact_style)],
-    ], colWidths=[usable_width - 18 * mm - 35 * mm])
+    ], colWidths=[usable_width - 22 * mm - 35 * mm])
     identity.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
         ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), .5),
@@ -878,7 +1008,7 @@ def generate_report_card_pdf_response(
         [Paragraph(escape(str(academic.get("session") or "—")), meta_value_style)],
         [Paragraph(escape(str(academic.get("term") or "—")), meta_term_style)],
     ], colWidths=[35 * mm])
-    header = Table([[logo, identity, meta]], colWidths=[18 * mm, usable_width - 18 * mm - 35 * mm, 35 * mm])
+    header = Table([[logo, identity, meta]], colWidths=[22 * mm, usable_width - 22 * mm - 35 * mm, 35 * mm])
     header.setStyle(TableStyle([
         ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LINEBELOW", (0, 0), (-1, -1), .7, line),
         ("LINEBEFORE", (2, 0), (2, 0), .5, line), ("LEFTPADDING", (0, 0), (-1, -1), 2),
@@ -1034,11 +1164,15 @@ def generate_report_card_pdf_response(
     summary_cells = []
     summary_width = usable_width / len(summary_items)
     for index, (label, value) in enumerate(summary_items):
-        cell = Table([[P(label, summary_label_style)], [P(value, summary_value_style)]], colWidths=[summary_width])
+        is_average = index == 2
+        label_style = summary_average_label_style if is_average else summary_label_style
+        value_style = summary_average_value_style if is_average else summary_value_style
+        accent = gold if is_average else navy
+        cell = Table([[P(label, label_style)], [P(value, value_style)]], colWidths=[summary_width])
         cell.setStyle(TableStyle([
-            ("BACKGROUND", (0, 0), (-1, -1), green if index == 2 else pale),
-            ("BOX", (0, 0), (-1, -1), .35, line), ("LINEABOVE", (0, 0), (-1, 0), 1.3, green if index == 2 else navy),
-            ("TEXTCOLOR", (0, 0), (-1, -1), white if index == 2 else ink),
+            ("BACKGROUND", (0, 0), (-1, -1), navy if is_average else pale),
+            ("BOX", (0, 0), (-1, -1), .45, gold if is_average else line),
+            ("LINEABOVE", (0, 0), (-1, 0), 1.3, accent),
             ("TOPPADDING", (0, 0), (-1, -1), 1.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2),
             ("LEFTPADDING", (0, 0), (-1, -1), 1), ("RIGHTPADDING", (0, 0), (-1, -1), 1),
         ]))
@@ -1104,14 +1238,14 @@ def generate_report_card_pdf_response(
     # recreated from the school's supplied report-card reference.
     approval_width = usable_width / 2 - 1 * mm
     signature_style = style("MIICApprovalName", fontName="Helvetica-Bold", fontSize=5.6, leading=6, textColor=ink)
-    principal_stamp_size = 11 * mm
-    chairman_stamp_size = 22 * mm
+    principal_stamp_size = 18 * mm
+    chairman_stamp_size = 19 * mm
 
     def approval_signature(
         role, name, source, width, stamp_source=None, stamp_label="APPROVAL STAMP",
         stamp_size=22 * mm,
     ):
-        signature_image = image_or_placeholder(source, 35 * mm, 8 * mm, "SIGNATURE", is_black_white) if source else Table([[""]], colWidths=[35 * mm], rowHeights=[8 * mm])
+        signature_image = image_or_placeholder(source, 35 * mm, 6 * mm, "SIGNATURE", is_black_white) if source else Table([[""]], colWidths=[35 * mm], rowHeights=[6 * mm])
         if not source:
             signature_image.setStyle(TableStyle([("LINEBELOW", (0, 0), (-1, -1), .5, muted)]))
         text_width = width - stamp_size - 2 * mm if stamp_source else width
@@ -1122,7 +1256,7 @@ def generate_report_card_pdf_response(
         sign_text.setStyle(TableStyle([
             ("ALIGN", (0, 0), (-1, -1), "LEFT"), ("VALIGN", (0, 0), (-1, -1), "BOTTOM"),
             ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
-            ("TOPPADDING", (0, 0), (-1, -1), .5), ("BOTTOMPADDING", (0, 0), (-1, -1), .5),
+            ("TOPPADDING", (0, 0), (-1, -1), .25), ("BOTTOMPADDING", (0, 0), (-1, -1), .25),
         ]))
         if stamp_source:
             seal = image_or_placeholder(stamp_source, stamp_size, stamp_size, stamp_label, is_black_white)
@@ -1154,12 +1288,12 @@ def generate_report_card_pdf_response(
             ("LEFTPADDING", (0, 0), (-1, -1), 2), ("RIGHTPADDING", (0, 0), (-1, -1), 2),
             ("TOPPADDING", (0, 0), (-1, -1), 1.2), ("BOTTOMPADDING", (0, 0), (-1, -1), 1.2),
         ]))
-        card = Table([[heading], [inner]], colWidths=[approval_width], rowHeights=[5.5 * mm, 45.5 * mm])
+        card = Table([[heading], [inner]], colWidths=[approval_width], rowHeights=[5.5 * mm, 22.5 * mm])
         card.setStyle(TableStyle([
-            ("BOX", (0, 0), (-1, -1), .4, line), ("BACKGROUND", (0, 1), (-1, -1), white),
-            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 2),
-            ("RIGHTPADDING", (0, 0), (-1, -1), 2), ("TOPPADDING", (0, 0), (-1, -1), .5),
-            ("BOTTOMPADDING", (0, 0), (-1, -1), .5),
+            ("BACKGROUND", (0, 1), (-1, -1), white),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"), ("LEFTPADDING", (0, 0), (-1, -1), 1),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 1), ("TOPPADDING", (0, 0), (-1, -1), .25),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), .25),
         ]))
         return card
     principal_card = approval_card("REVIEWED & ENDORSED BY · PRINCIPAL", "01", principal_inner, navy)
@@ -1176,11 +1310,33 @@ def generate_report_card_pdf_response(
         [P("DATE ISSUED", label_style), P(issued, value_style)],
         [P("STATUS", label_style), P(remarks.get("status") or "—", value_style)],
     ], colWidths=[14 * mm, 18 * mm])
+    verification_data = report_data.get("verification") or {}
+    verification_qr_bytes = media_files.get("verification_qr")
+    if verification_qr_bytes:
+        verification_visual = RLImage(
+            io.BytesIO(verification_qr_bytes),
+            width=24 * mm,
+            height=24 * mm,
+            kind="proportional",
+        )
+        verification_visual.hAlign = "CENTER"
+        verification_visual_width = 26 * mm
+    else:
+        verification_visual = Paragraph("<b>✓</b>", style("MIICVerifyIcon", fontName="Helvetica-Bold", fontSize=10, leading=10, textColor=white, alignment=1))
+        verification_visual_width = 8 * mm
+    verification_copy = [
+        P("SCAN TO VERIFY · OFFICIAL ACADEMIC RECORD" if verification_qr_bytes else "ACADEMIC RECORD VERIFICATION", style("MIICVerifyTitle", fontName="Helvetica-Bold", fontSize=5.1, leading=5.7, textColor=navy)),
+        P("This published result can be checked against the school's current official record.", small_style),
+        P("If the QR code cannot be scanned, visit portal.almawrid.com.ng/verify-result and enter the serial number.", small_style),
+    ]
+    if verification_data.get("serial_number"):
+        fingerprint_text = f" · FP: {verification_data['fingerprint_short']}" if verification_data.get("fingerprint_short") else ""
+        verification_copy.append(P(f"SERIAL: {verification_data['serial_number']}{fingerprint_text}", style("MIICVerifySerial", fontName="Helvetica-Bold", fontSize=4.2, leading=4.6, textColor=green)))
     verification = Table([[
-        Paragraph("<b>✓</b>", style("MIICVerifyIcon", fontName="Helvetica-Bold", fontSize=10, leading=10, textColor=white, alignment=1)),
-        [P("ACADEMIC RECORD VERIFICATION", style("MIICVerifyTitle", fontName="Helvetica-Bold", fontSize=5.1, leading=5.7, textColor=navy)), P("This report is valid only when duly signed and stamped by the authorised school officials above.", small_style)],
+        verification_visual,
+        verification_copy,
         verification_meta,
-    ]], colWidths=[8 * mm, usable_width - 40 * mm, 32 * mm])
+    ]], colWidths=[verification_visual_width, usable_width - verification_visual_width - 32 * mm, 32 * mm])
     verification.setStyle(TableStyle([
         ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FBF7E9") if not is_black_white else pale),
         ("BACKGROUND", (0, 0), (0, 0), gold), ("BOX", (0, 0), (-1, -1), .4, gold),
@@ -1252,6 +1408,11 @@ def generate_report_card_pdf_response(
     response = HttpResponse(buffer.getvalue(), content_type="application/pdf")
     response["Content-Disposition"] = f'attachment; filename="{admission_no}_{exam_label}_report_card.pdf"'
     response["X-Report-Card-Color-Mode"] = "black_white" if is_black_white else "colour"
+    verification_data = report_data.get("verification") or {}
+    if verification_data.get("serial_number"):
+        response["X-Report-Card-Serial"] = verification_data["serial_number"]
+    if verification_data.get("record_fingerprint"):
+        response["X-Report-Card-Fingerprint"] = verification_data["record_fingerprint"]
     return response
 def generate_bulk_report_cards_pdf_response(report_data_list, *, color_mode: str = "colour") -> HttpResponse:
     """Generate one PDF containing one A4 report-card page per student."""

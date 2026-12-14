@@ -110,6 +110,7 @@ from .services import (
     reject_score_correction_request,
 )
 from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
+from .report_card_verification import build_report_card_verification
 from .reports import (
     build_report_card_payload,
     build_bulk_report_card_payloads,
@@ -1634,6 +1635,15 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
     def report_card(self, request, pk=None):
         summary = self.get_object()
         payload = build_report_card_payload(summary)
+
+        # Every published report version receives one stable public serial and
+        # opaque token. The token URL points to the frontend's public page,
+        # which is deliberately outside the mandatory-install route gate.
+        verification, verification_qr_bytes = build_report_card_verification(summary, payload)
+        if verification:
+            payload["verification"] = verification
+            if verification_qr_bytes:
+                payload.setdefault("_media_files", {})["verification_qr"] = verification_qr_bytes
 
         # Convert stored media URLs to absolute URLs for HTML preview and
         # browser rendering outside the API host.

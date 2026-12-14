@@ -21,6 +21,9 @@ environ.Env.read_env(os.path.join(BASE_DIR, '.env'))
 # Quick-start development settings - unsuitable for production
 SECRET_KEY = env('SECRET_KEY')
 
+# Public frontend origin used in report-card QR verification links. Override in local .env when testing locally.
+PUBLIC_PORTAL_URL = env('PUBLIC_PORTAL_URL', default='https://portal.almawrid.com.ng').strip().rstrip('/')
+
 # Application definition
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -168,7 +171,8 @@ REST_FRAMEWORK = {
     'PAGE_SIZE': 20,
     'DEFAULT_SCHEMA_CLASS': 'drf_spectacular.openapi.AutoSchema',
     'DEFAULT_THROTTLE_RATES': {
-        'login': '20/minute',
+        'login': '30/minute',
+        'public_result_verification': '30/minute',
     },
 }
 

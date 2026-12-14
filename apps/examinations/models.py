@@ -1,4 +1,5 @@
 from decimal import Decimal
+import secrets
 from django.db import models
 from django.conf import settings
 from django.core.exceptions import ValidationError
@@ -749,3 +750,47 @@ class ResultPublicationHold(TimeStampedUUIDModel):
 
     def __str__(self):
         return f'{self.student} — {self.academic_term} ({self.status})'
+
+
+
+def generate_report_card_public_token():
+    """Generate a high-entropy, URL-safe public verification token."""
+    return secrets.token_urlsafe(24)
+
+
+class ReportCardVerificationRecord(TimeStampedUUIDModel):
+    """Immutable identity for one published version of a student report card.
+
+    A new row is created when a result is republished with a new published_at
+    timestamp. Earlier rows remain available so public verification can report
+    that an older printed copy has been superseded or revoked.
+    """
+
+    summary = models.ForeignKey(
+        StudentTermSummary,
+        on_delete=models.PROTECT,
+        related_name='verification_records',
+    )
+    published_at = models.DateTimeField()
+    serial_number = models.CharField(max_length=32, unique=True)
+    public_token = models.CharField(
+        max_length=48,
+        unique=True,
+        default=generate_report_card_public_token,
+        editable=False,
+    )
+    record_fingerprint = models.CharField(max_length=64)
+
+    class Meta:
+        verbose_name = 'Report Card Verification Record'
+        verbose_name_plural = 'Report Card Verification Records'
+        ordering = ['-published_at']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['summary', 'published_at'],
+                name='uniq_report_card_verification_version',
+            ),
+        ]
+
+    def __str__(self):
+        return self.serial_number
