@@ -138,13 +138,14 @@ class ClassSubjectSerializer(serializers.ModelSerializer):
     subject_name = serializers.ReadOnlyField(source='subject.name')
     subject_code = serializers.ReadOnlyField(source='subject.code')
     subject_category = serializers.ReadOnlyField(source='subject.category')
+    subject_is_active = serializers.BooleanField(source='subject.is_active', read_only=True)
 
     class Meta:
         model = ClassSubject
         fields = [
             'id', 'academic_session', 'academic_session_name',
             'class_obj', 'class_name', 'subject', 'subject_name',
-            'subject_code', 'subject_category', 'is_compulsory',
+            'subject_code', 'subject_category', 'subject_is_active', 'is_compulsory',
             'choice_group', 'choice_group_min_select', 'choice_group_max_select',
             'available_tracks', 'required_for_tracks', 'display_order',
             'is_active', 'created_at', 'updated_at',

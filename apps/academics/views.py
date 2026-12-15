@@ -35,6 +35,7 @@ from .serializers import (
     ClassSubjectSerializer,
     ClassSessionCurriculumSerializer,
 )
+from .compulsory_registration import reconcile_compulsory_registrations
 from .filters import (
     AcademicSessionFilter,
     AcademicTermFilter,
@@ -920,11 +921,14 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
                     updated_at=now,
                 )
 
+    @transaction.atomic
     def perform_create(self, serializer):
         instance = serializer.save()
         instance.class_obj.get_or_create_session_curriculum(instance.academic_session)
         available_tracks = self._expanded_available_tracks(instance.available_tracks)
         self._synchronise_enrollments(instance, tracks=available_tracks)
+        if not getattr(self, '_saving_full_curriculum', False):
+            reconcile_compulsory_registrations(instance.class_obj, instance.academic_session)
 
     @transaction.atomic
     def perform_update(self, serializer):
@@ -1019,6 +1023,9 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
                 if required_tracks_changed:
                     affected_tracks |= old_required_tracks ^ set(next_required_tracks or [])
             self._synchronise_enrollments(updated, tracks=affected_tracks)
+        if not getattr(self, '_saving_full_curriculum', False):
+            # Even a no-op PATCH can heal existing missing subscriptions.
+            reconcile_compulsory_registrations(updated.class_obj, updated.academic_session)
 
     @action(detail=True, methods=['get'], url_path='removal-impact')
     def removal_impact(self, request, pk=None):
@@ -1079,6 +1086,8 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         existing_by_subject = {str(row.subject_id): row for row in existing_rows}
         desired_ids = set(str(subject_id) for subject_id in subject_ids)
 
+        self._saving_full_curriculum = True
+
         # All operations run inside this outer transaction. If one removal or
         # update is unsafe, every change in this curriculum save is rolled back.
         for row in existing_rows:
@@ -1119,13 +1128,30 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
                 serializer.is_valid(raise_exception=True)
                 self.perform_create(serializer)
 
+        # Reconcile the final curriculum even if none of its rules changed.
+        # Never auto-confirm midway through a multi-subject curriculum edit.
+        reconciliation = reconcile_compulsory_registrations(class_obj, session)
+        self._saving_full_curriculum = False
         return Response({
             'success': True,
             'message': 'Class curriculum saved successfully.',
+            'compulsory_registration_sync': reconciliation,
             'academic_session': str(session.pk),
             'class_obj': str(class_obj.pk),
             'assignment_count': len(assignments),
         })
+
+    @action(detail=False, methods=['post'], url_path='reconcile-compulsory')
+    @transaction.atomic
+    def reconcile_compulsory(self, request):
+        """Repair inherited registrations without changing the saved curriculum."""
+        session_id = request.data.get('academic_session')
+        class_id = request.data.get('class_obj')
+        if not session_id or not class_id:
+            raise ValidationError('Both academic_session and class_obj are required.')
+        session = get_object_or_404(AcademicSession, pk=session_id)
+        class_obj = get_object_or_404(Class, pk=class_id, is_active=True)
+        return Response(reconcile_compulsory_registrations(class_obj, session))
 
     @transaction.atomic
     def perform_destroy(self, instance):
@@ -1146,3 +1172,5 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         # The deleted link still carries its class/session identifiers, allowing
         # the remaining curriculum to be synchronised only for tracks that lost it.
         self._synchronise_enrollments(instance, tracks=affected_tracks, removed=True)
+        if not getattr(self, '_saving_full_curriculum', False):
+            reconcile_compulsory_registrations(instance.class_obj, instance.academic_session)
