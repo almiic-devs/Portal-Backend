@@ -506,9 +506,18 @@ class ClassSubject(TimeStampedUUIDModel):
             raise ValidationError({'required_for_tracks': 'A subject cannot be compulsory for a track where it is unavailable.'})
 
     def is_available_for_track(self, track):
+        # Junior Secondary has one common curriculum across all class arms.
+        # Track metadata may remain on legacy JSS rows, but it must never
+        # prevent a JSS student from receiving or viewing a class subject.
+        if self.class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
+            return True
         return not self.available_tracks or track in self.available_tracks
 
     def is_required_for_track(self, track):
+        # JSS compulsory status is class-wide, not dependent on the student's
+        # stored academic_track. Senior Secondary keeps track-specific rules.
+        if self.class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY:
+            return self.is_compulsory or 'GENERAL' in (self.required_for_tracks or [])
         return self.is_compulsory or track in (self.required_for_tracks or [])
 
     def save(self, *args, **kwargs):
