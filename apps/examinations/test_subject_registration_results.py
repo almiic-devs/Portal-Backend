@@ -26,6 +26,7 @@ from .services import (
     transition_class_result_workflow,
 )
 from .views import StudentScoreViewSet
+from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 
 
 class SubjectRegistrationResultWorkflowTests(TestCase):
@@ -167,6 +168,23 @@ class SubjectRegistrationResultWorkflowTests(TestCase):
             submitted_at=timezone.now() if status == StudentScore.ScoreSubmissionStatus.SUBMITTED else None,
         )
 
+    def complete_report_card_details(self):
+        for summary in StudentTermSummary.objects.filter(
+            academic_term=self.term,
+            student_enrollment__class_obj=self.class_obj,
+        ):
+            summary.attendance_total_school_days = 60
+            summary.attendance_days_present = 57
+            summary.attendance_days_absent = 3
+            summary.affective_assessment = {trait: 4 for trait in AFFECTIVE_TRAITS}
+            summary.psychomotor_assessment = {trait: 4 for trait in PSYCHOMOTOR_TRAITS}
+            summary.teacher_remarks = 'A diligent learner making steady progress.'
+            summary.save(update_fields=[
+                'attendance_total_school_days', 'attendance_days_present',
+                'attendance_days_absent', 'affective_assessment',
+                'psychomotor_assessment', 'teacher_remarks', 'updated_at',
+            ])
+
     def test_score_sheet_only_returns_students_registered_for_selected_subject(self):
         request = APIRequestFactory().get('/api/v1/examinations/scores/score-sheet/', {
             'academic_term': str(self.term.id),
@@ -281,6 +299,7 @@ class SubjectRegistrationResultWorkflowTests(TestCase):
             class_id=self.class_obj.id,
             user=self.admin_user,
         )
+        self.complete_report_card_details()
 
         approved_count = transition_class_result_workflow(
             academic_term_id=self.term.id,
@@ -300,6 +319,34 @@ class SubjectRegistrationResultWorkflowTests(TestCase):
         self.assertEqual(summary_b.status, ResultWorkflowStatus.APPROVED)
         self.assertEqual(summary_a.subjects_offered, 2)
         self.assertEqual(summary_b.subjects_offered, 1)
+
+    def test_result_approval_rejects_incomplete_supplementary_report_card_details(self):
+        self.create_score(self.enrollment_a, self.math, 80)
+        self.create_score(self.enrollment_a, self.english, 90)
+        self.create_score(self.enrollment_b, self.math, 70)
+        compute_class_term_results(
+            academic_term_id=self.term.id,
+            class_id=self.class_obj.id,
+            user=self.admin_user,
+        )
+
+        with self.assertRaises(ValidationError) as context:
+            transition_class_result_workflow(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                target_status=ResultWorkflowStatus.APPROVED,
+                user=self.admin_user,
+            )
+
+        self.assertIn('incomplete supplementary details', str(context.exception).lower())
+        self.assertEqual(
+            StudentTermSummary.objects.filter(
+                academic_term=self.term,
+                student_enrollment__class_obj=self.class_obj,
+                status=ResultWorkflowStatus.UNDER_REVIEW,
+            ).count(),
+            2,
+        )
 
     def test_result_approval_rejects_subject_results_not_in_confirmed_registration(self):
         self.create_score(self.enrollment_a, self.math, 80)

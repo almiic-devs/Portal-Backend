@@ -325,6 +325,57 @@ class SubmitSubjectScoresTests(TestCase):
         self.assertEqual(result.status, ResultWorkflowStatus.DRAFT)
         self.assertEqual(summary.status, ResultWorkflowStatus.DRAFT)
 
+    @patch('apps.examinations.services.log_audit_event')
+    def test_score_entry_in_another_arm_cannot_invalidate_a_published_arm(self, _log_audit_event):
+        StudentTermSummary.objects.create(
+            student_enrollment=self.score_a.student_enrollment,
+            academic_term=self.term,
+            status=ResultWorkflowStatus.PUBLISHED,
+        )
+
+        arm_b_teacher_user = User.objects.create_user(
+            login_id='STF-TEST-ARM-B',
+            email='teacher-arm-b@example.invalid',
+            password='A-Strong-Test-Password-123',
+        )
+        staff_role, _ = Role.objects.get_or_create(name=Role.RoleChoices.STAFF)
+        arm_b_teacher_user.roles.add(staff_role)
+        arm_b_teacher = Staff.objects.create(
+            user=arm_b_teacher_user,
+            first_name='Arm B',
+            last_name='Teacher',
+            gender='FEMALE',
+        )
+        TeacherAssignment.objects.create(
+            staff=arm_b_teacher,
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            class_arm=self.arm_b,
+            subject=self.subject,
+            assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
+            is_active=True,
+        )
+
+        with self.assertRaises(ValidationError):
+            record_bulk_student_scores({
+                'academic_term': self.term.id,
+                'class_obj': self.class_obj.id,
+                'class_arm': self.arm_b.id,
+                'subject': self.subject.id,
+                'assessment_component': self.component.id,
+                'scores': [{
+                    'student_enrollment': self.score_b.student_enrollment_id,
+                    'score': Decimal('9.00'),
+                    'is_absent': False,
+                    'is_exempted': False,
+                }],
+            }, arm_b_teacher_user)
+
+        self.score_a.refresh_from_db()
+        self.score_b.refresh_from_db()
+        self.assertEqual(self.score_a.status, StudentScore.ScoreSubmissionStatus.DRAFT)
+        self.assertEqual(self.score_b.score, Decimal('8.00'))
+
     def test_arm_assigned_teacher_cannot_omit_arm_to_access_whole_class(self):
         from rest_framework.exceptions import PermissionDenied
 
@@ -380,6 +431,15 @@ class SubmitSubjectScoresTests(TestCase):
         with self.assertRaises(ValidationError):
             StudentScoreViewSet._assert_score_context_editable(
                 self.score_a.student_enrollment,
+                self.term,
+                self.subject,
+            )
+
+        # A published result in arm A must also protect arm B because the
+        # invalidation routine recalculates the complete class result set.
+        with self.assertRaises(ValidationError):
+            StudentScoreViewSet._assert_score_context_editable(
+                self.score_b.student_enrollment,
                 self.term,
                 self.subject,
             )

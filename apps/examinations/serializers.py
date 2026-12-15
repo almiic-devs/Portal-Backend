@@ -16,6 +16,7 @@ from .models import (
     ResultPublicationHold,
 )
 from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
+from .report_card_utils import report_card_details_complete
 
 
 def _validate_model_clean(instance):
@@ -436,20 +437,7 @@ class StudentTermSummarySerializer(serializers.ModelSerializer):
         return StudentResultSerializer(results, many=True).data
 
     def get_report_card_details_complete(self, obj) -> bool:
-        total_days = (
-            obj.examination.total_school_days
-            if obj.examination_id and obj.examination.total_school_days is not None
-            else obj.attendance_total_school_days
-        )
-        absent_days = obj.attendance_days_absent
-        if absent_days is None and total_days is not None and obj.attendance_days_present is not None:
-            absent_days = total_days - obj.attendance_days_present
-        attendance_complete = total_days is not None and absent_days is not None
-        affective = obj.affective_assessment or {}
-        psychomotor = obj.psychomotor_assessment or {}
-        affective_complete = all(str(affective.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in AFFECTIVE_TRAITS)
-        psychomotor_complete = all(str(psychomotor.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in PSYCHOMOTOR_TRAITS)
-        return attendance_complete and affective_complete and psychomotor_complete and bool((obj.teacher_remarks or '').strip())
+        return report_card_details_complete(obj)
 
 
 class ReportCardAssessmentUpdateSerializer(serializers.Serializer):

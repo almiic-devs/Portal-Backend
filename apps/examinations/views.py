@@ -1,6 +1,6 @@
 # apps/examinations/views.py
 from rest_framework import viewsets, permissions, status, mixins
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import MethodNotAllowed, ValidationError
 from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.pagination import PageNumberPagination
@@ -108,8 +108,10 @@ from .services import (
     request_score_correction,
     approve_score_correction_request,
     reject_score_correction_request,
+    lock_class_result_scope_for_score_change,
 )
 from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
+from .report_card_utils import report_card_details_complete
 from .report_card_verification import build_report_card_verification
 from .reports import (
     build_report_card_payload,
@@ -630,6 +632,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             },
         }, status=status.HTTP_200_OK)
 
+    @transaction.atomic
     def perform_create(self, serializer):
         enrollment = serializer.validated_data['student_enrollment']
         academic_term = serializer.validated_data['academic_term']
@@ -643,6 +646,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             score.student_enrollment, score.academic_term, self.request.user
         )
 
+    @transaction.atomic
     def perform_update(self, serializer):
         instance = serializer.instance
         old_enrollment = instance.student_enrollment
@@ -674,6 +678,7 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
                 score.student_enrollment, score.academic_term, self.request.user
             )
 
+    @transaction.atomic
     def perform_destroy(self, instance):
         self._assert_score_context_editable(
             instance.student_enrollment,
@@ -689,28 +694,11 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
 
     @staticmethod
     def _assert_score_context_editable(enrollment, academic_term, subject):
-        locked_statuses = [
-            ResultWorkflowStatus.APPROVED,
-            ResultWorkflowStatus.PUBLISHED,
-            ResultWorkflowStatus.LOCKED,
-        ]
-        if StudentResult.objects.filter(
-            student_enrollment=enrollment,
-            academic_term=academic_term,
-            subject=subject,
-            status__in=locked_statuses,
-        ).exists():
-            raise ValidationError(
-                'Scores cannot be changed while the corresponding result is approved, published or locked. Reopen the result first.'
-            )
-        if StudentTermSummary.objects.filter(
-            student_enrollment=enrollment,
-            academic_term=academic_term,
-            status__in=locked_statuses,
-        ).exists():
-            raise ValidationError(
-                'Scores cannot be changed while the student term summary is approved, published or locked. Reopen the result first.'
-            )
+        lock_class_result_scope_for_score_change(
+            academic_session_id=enrollment.academic_session_id,
+            class_obj_id=enrollment.class_obj_id,
+            academic_term_id=academic_term.id,
+        )
 
     def get_queryset(self):
         user = self.request.user
@@ -1042,20 +1030,30 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             return qs
 
         if has_role(user, 'STAFF') and hasattr(user, 'staff_profile'):
-            assignments = TeacherAssignment.objects.filter(
-                staff=user.staff_profile,
+            # A complete term summary exposes every subject mark, overall
+            # average, position and report-card remarks. Only an assigned
+            # class teacher may see it; subject teachers and supervisors must
+            # use their narrower workspaces.
+            class_teacher_assignment = TeacherAssignment.objects.filter(
+                staff_id=user.staff_profile.pk,
+                academic_session_id=OuterRef('student_enrollment__academic_session_id'),
+                class_obj_id=OuterRef('student_enrollment__class_obj_id'),
                 is_active=True,
-            ).values_list('academic_session_id', 'class_obj_id', 'class_arm_id')
-            assignment_scope = Q(pk__in=[])
-            for session_id, class_id, class_arm_id in assignments:
-                scope = Q(
-                    student_enrollment__academic_session_id=session_id,
-                    student_enrollment__class_obj_id=class_id,
+                staff__user__is_active=True,
+                class_obj__is_active=True,
+            ).filter(
+                Q(class_arm__isnull=True)
+                | Q(
+                    class_arm_id=OuterRef('student_enrollment__class_arm_id'),
+                    class_arm__is_active=True,
                 )
-                if class_arm_id:
-                    scope &= Q(student_enrollment__class_arm_id=class_arm_id)
-                assignment_scope |= scope
-            return qs.filter(assignment_scope)
+            ).filter(
+                Q(is_class_teacher=True)
+                | Q(assignment_type=TeacherAssignment.AssignmentType.CLASS_TEACHER)
+            )
+            return qs.annotate(
+                _has_class_teacher_assignment=Exists(class_teacher_assignment)
+            ).filter(_has_class_teacher_assignment=True)
 
         if has_role(user, 'STUDENT') and hasattr(user, 'student_profile'):
             active_holds = ResultPublicationHold.objects.filter(
@@ -1083,6 +1081,82 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             )
 
         return qs.none()
+
+    def create(self, request, *args, **kwargs):
+        raise MethodNotAllowed(request.method)
+
+    def update(self, request, *args, **kwargs):
+        # Full replacement is not a supported way to change a computed result.
+        raise MethodNotAllowed(request.method)
+
+    def destroy(self, request, *args, **kwargs):
+        # Summary rows are created by the computation service and must never
+        # be removed through the generic CRUD endpoint.
+        raise MethodNotAllowed(request.method)
+
+    def partial_update(self, request, *args, **kwargs):
+        """Allow audited administrator-only remark edits while still in review."""
+        summary = self.get_object()
+        allowed_fields = {'teacher_remarks', 'principal_remarks'}
+        supplied_fields = set(request.data.keys())
+        unsupported_fields = supplied_fields - allowed_fields
+        if unsupported_fields:
+            raise ValidationError({
+                'detail': (
+                    'Only teacher_remarks and principal_remarks may be edited '
+                    'through this endpoint. Use the dedicated report-card assessment workflow '
+                    'for attendance and trait ratings.'
+                ),
+                'unsupported_fields': sorted(unsupported_fields),
+            })
+        if not supplied_fields:
+            raise ValidationError({'detail': 'Provide at least one remark field to update.'})
+
+        with transaction.atomic():
+            summary = StudentTermSummary.objects.select_for_update(of=('self',)).select_related(
+                'student_enrollment__student'
+            ).get(pk=summary.pk)
+            if summary.status in (
+                ResultWorkflowStatus.APPROVED,
+                ResultWorkflowStatus.PUBLISHED,
+                ResultWorkflowStatus.LOCKED,
+            ):
+                raise ValidationError(
+                    'Reopen the class result for review before editing report-card remarks.'
+                )
+
+            serializer = self.get_serializer(summary, data=request.data, partial=True)
+            serializer.is_valid(raise_exception=True)
+            previous_values = {
+                field: getattr(summary, field) or ''
+                for field in serializer.validated_data
+            }
+            updated_summary = serializer.save()
+            new_values = {
+                field: getattr(updated_summary, field) or ''
+                for field in serializer.validated_data
+            }
+            student = summary.student_enrollment.student
+            student_name = f'{student.last_name}, {student.first_name} {student.middle_name or ""}'.strip()
+            log_audit_event(
+                action=AuditAction.UPDATE,
+                category=AuditCategory.EXAMINATIONS,
+                description=f'Updated administrator report-card remarks for {student_name}.',
+                actor=request.user,
+                affected_object=updated_summary,
+                previous_values=previous_values,
+                new_values=new_values,
+                metadata={
+                    'academic_term_id': str(summary.academic_term_id),
+                    'academic_session_id': str(summary.student_enrollment.academic_session_id),
+                    'class_id': str(summary.student_enrollment.class_obj_id),
+                    'class_arm_id': str(summary.student_enrollment.class_arm_id)
+                    if summary.student_enrollment.class_arm_id else None,
+                    'updated_fields': list(serializer.validated_data.keys()),
+                },
+            )
+
+        return Response(self.get_serializer(updated_summary).data, status=status.HTTP_200_OK)
 
     @extend_schema(
         tags=['Examinations - Results & Report Cards'],
@@ -1178,13 +1252,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             'days_present': days_present,
             'days_absent': days_absent,
         }
-        details_complete = (
-            attendance['total_school_days'] is not None
-            and attendance['days_absent'] is not None
-            and all(str(affective.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in AFFECTIVE_TRAITS)
-            and all(str(psychomotor.get(trait, '')).strip() in {'1', '2', '3', '4', '5'} for trait in PSYCHOMOTOR_TRAITS)
-            and bool((summary.teacher_remarks or '').strip())
-        )
+        details_complete = report_card_details_complete(summary)
         return Response({
             'success': True,
             'message': 'Report-card supplementary details saved successfully.',

@@ -23,6 +23,7 @@ from .models import (
     StudentTermSummary,
     ResultWorkflowAudit,
 )
+from .report_card_utils import report_card_details_complete
 
 
 def is_admin_user(user) -> bool:
@@ -511,6 +512,48 @@ def verify_teacher_subject_authority(user, academic_session, class_obj, subject,
     return True
 
 
+def lock_class_result_scope_for_score_change(
+    *, academic_session_id, class_obj_id, academic_term_id
+):
+    """Lock and protect every result row for the class/session/term.
+
+    Score changes invalidate class-wide result data. Checking only the
+    selected arm would allow a teacher in an unpublished arm to invalidate a
+    different arm that has already been approved or published. This helper
+    deliberately checks every arm and uses the same lock order as the result
+    workflow transition: term summaries first, then subject results.
+
+    Callers must already be inside ``transaction.atomic``.
+    """
+    scope = {
+        'student_enrollment__academic_session_id': academic_session_id,
+        'student_enrollment__class_obj_id': class_obj_id,
+        'academic_term_id': academic_term_id,
+    }
+
+    summary_statuses = list(
+        StudentTermSummary.objects.select_for_update(of=('self',))
+        .filter(**scope)
+        .order_by('pk')
+        .values_list('status', flat=True)
+    )
+    result_statuses = list(
+        StudentResult.objects.select_for_update(of=('self',))
+        .filter(**scope)
+        .order_by('pk')
+        .values_list('status', flat=True)
+    )
+
+    if any(status in LOCKED_RESULT_STATES for status in summary_statuses + result_statuses):
+        raise ValidationError(
+            'Scores for this class and term cannot be changed while results in any arm '
+            'are approved, published or locked. Reopen the protected arm(s) first. '
+            'A score change requires the class results to be recomputed.'
+        )
+
+    return summary_statuses, result_statuses
+
+
 @transaction.atomic
 def invalidate_results_after_score_change(enrollment, academic_term, user):
     """
@@ -520,6 +563,11 @@ def invalidate_results_after_score_change(enrollment, academic_term, user):
     so the complete class/session/term result set is marked DRAFT and must be
     recomputed before it can be approved or published.
     """
+    summary_statuses, result_statuses = lock_class_result_scope_for_score_change(
+        academic_session_id=enrollment.academic_session_id,
+        class_obj_id=enrollment.class_obj_id,
+        academic_term_id=academic_term.id,
+    )
     class_scope = StudentEnrollment.objects.filter(
         academic_session=enrollment.academic_session,
         class_obj=enrollment.class_obj,
@@ -531,9 +579,9 @@ def invalidate_results_after_score_change(enrollment, academic_term, user):
         ResultWorkflowStatus.LOCKED,
     ]
 
-    # APPROVED/PUBLISHED/LOCKED should already be blocked by the caller. Keep
-    # them in this defensive list so unexpected direct service use cannot
-    # leave a stale published result after a score write.
+    # Protected states are rejected by the class-wide lock above. Keep them in
+    # the defensive list so this function never silently strips publication
+    # metadata if a future caller bypasses the normal score-edit checks.
     results_qs = StudentResult.objects.filter(
         student_enrollment__in=class_scope,
         academic_term=academic_term,
@@ -555,19 +603,23 @@ def invalidate_results_after_score_change(enrollment, academic_term, user):
     )
 
     if result_count or summary_count:
-        ResultWorkflowAudit.objects.create(
-            academic_session=enrollment.academic_session,
-            academic_term=academic_term,
-            class_obj=enrollment.class_obj,
-            class_arm=None,
-            previous_status=ResultWorkflowStatus.UNDER_REVIEW,
-            new_status=ResultWorkflowStatus.DRAFT,
-            performed_by=user,
-            reason=(
-                "Underlying assessment scores changed. The class result set was "
-                "invalidated and must be recomputed before approval or publication."
-            ),
-        )
+        previous_statuses = set(summary_statuses + result_statuses)
+        for previous_status in sorted(previous_statuses):
+            if previous_status not in stale_states:
+                continue
+            ResultWorkflowAudit.objects.create(
+                academic_session=enrollment.academic_session,
+                academic_term=academic_term,
+                class_obj=enrollment.class_obj,
+                class_arm=None,
+                previous_status=previous_status,
+                new_status=ResultWorkflowStatus.DRAFT,
+                performed_by=user,
+                reason=(
+                    "Underlying assessment scores changed. The class result set was "
+                    "invalidated and must be recomputed before approval or publication."
+                ),
+            )
         log_audit_event(
             action=AuditAction.UPDATE,
             category=AuditCategory.EXAMINATIONS,
@@ -582,6 +634,7 @@ def invalidate_results_after_score_change(enrollment, academic_term, user):
                 "class_id": str(enrollment.class_obj_id),
                 "invalidated_subject_results": result_count,
                 "invalidated_term_summaries": summary_count,
+                "previous_statuses": sorted(previous_statuses),
                 "recompute_required": True,
             },
         )
@@ -740,10 +793,12 @@ def _assert_score_correction_context_reopened(score):
     # Match the lock order used by transition_class_result_workflow
     # (summaries first, then subject results) to avoid lock-order deadlocks.
     summary_statuses = set(
-        StudentTermSummary.objects.select_for_update(of=('self',)).filter(**scope).values_list('status', flat=True)
+        StudentTermSummary.objects.select_for_update(of=('self',))
+        .filter(**scope).order_by('pk').values_list('status', flat=True)
     )
     result_statuses = set(
-        StudentResult.objects.select_for_update(of=('self',)).filter(**scope).values_list('status', flat=True)
+        StudentResult.objects.select_for_update(of=('self',))
+        .filter(**scope).order_by('pk').values_list('status', flat=True)
     )
     if protected_statuses and (
         result_statuses.intersection(protected_statuses)
@@ -1213,32 +1268,13 @@ def record_bulk_student_scores(validated_data, user):
             "subject": f"Subject '{subject.name}' is not actively assigned to class '{class_obj.name}'."
         })
 
-    locked_statuses = [
-        ResultWorkflowStatus.APPROVED,
-        ResultWorkflowStatus.PUBLISHED,
-        ResultWorkflowStatus.LOCKED,
-    ]
-    locked_results = StudentResult.objects.filter(
-        student_enrollment__academic_session=academic_session,
-        student_enrollment__class_obj=class_obj,
-        academic_term=academic_term,
-        subject=subject,
-        status__in=locked_statuses,
+    # Result invalidation is class-wide, so every arm is checked and locked
+    # even when this score sheet targets one selected arm.
+    lock_class_result_scope_for_score_change(
+        academic_session_id=academic_session.id,
+        class_obj_id=class_obj.id,
+        academic_term_id=academic_term.id,
     )
-    locked_summaries = StudentTermSummary.objects.filter(
-        student_enrollment__academic_session=academic_session,
-        student_enrollment__class_obj=class_obj,
-        academic_term=academic_term,
-        status__in=locked_statuses,
-    )
-    if class_arm:
-        locked_results = locked_results.filter(student_enrollment__class_arm=class_arm)
-        locked_summaries = locked_summaries.filter(student_enrollment__class_arm=class_arm)
-    if locked_results.exists() or locked_summaries.exists():
-        raise ValidationError(
-            "Results for this subject/class have already been approved or published. "
-            "An administrator must reopen the result workflow before scores can be changed."
-        )
 
     active_enrollment_statuses = [
         StudentEnrollment.EnrollmentStatus.ENROLLED,
@@ -2331,13 +2367,13 @@ def transition_class_result_workflow(
         class_obj=class_obj,
         status__in=active_enrollment_statuses,
     )
-    summaries_qs = StudentTermSummary.objects.select_for_update().filter(
+    summaries_qs = StudentTermSummary.objects.select_for_update(of=('self',)).filter(
         student_enrollment__academic_session=academic_session,
         student_enrollment__class_obj=class_obj,
         student_enrollment__status__in=active_enrollment_statuses,
         academic_term=academic_term,
     )
-    results_qs = StudentResult.objects.select_for_update().filter(
+    results_qs = StudentResult.objects.select_for_update(of=('self',)).filter(
         student_enrollment__academic_session=academic_session,
         student_enrollment__class_obj=class_obj,
         student_enrollment__status__in=active_enrollment_statuses,
@@ -2356,19 +2392,29 @@ def transition_class_result_workflow(
         results_qs = results_qs.filter(student_enrollment__class_arm=class_arm)
         scores_qs = scores_qs.filter(student_enrollment__class_arm=class_arm)
 
-    if not summaries_qs.exists():
+    # Materialise and lock rows in a stable order. Score mutations use this
+    # same summary-then-subject-result lock order, preventing a score save from
+    # racing a publication transition and invalidating a newly published set.
+    summary_rows = list(
+        summaries_qs.select_related('examination', 'student_enrollment__student').order_by('pk')
+    )
+    result_rows = list(
+        results_qs.select_related('subject').order_by('pk')
+    )
+
+    if not summary_rows:
         raise ValidationError(
             'No computed term summaries were found for this class and term. Run result computation first.'
         )
 
-    statuses = set(summaries_qs.values_list('status', flat=True))
+    statuses = {summary.status for summary in summary_rows}
     if len(statuses) != 1:
         raise ValidationError(
             'The selected class/arm contains mixed result workflow statuses. '
             'Reconcile the individual records before applying a class-wide transition.'
         )
     current_status = next(iter(statuses))
-    result_statuses = set(results_qs.values_list('status', flat=True))
+    result_statuses = {result.status for result in result_rows}
     if result_statuses and result_statuses != {current_status}:
         raise ValidationError(
             'Subject result records and student term summaries have inconsistent workflow statuses. '
@@ -2469,13 +2515,8 @@ def transition_class_result_workflow(
                 f'have no eligible confirmed subject registrations. {sample}.'
             )
 
-        if not summaries_qs.exists():
-            raise ValidationError(
-                'No computed term summaries were found for this class and term. Run result computation first.'
-            )
-
         expected_summaries = len(active_enrollments)
-        actual_summaries = summaries_qs.count()
+        actual_summaries = len(summary_rows)
         if actual_summaries != expected_summaries:
             raise ValidationError({
                 'results': (
@@ -2484,7 +2525,6 @@ def transition_class_result_workflow(
                 )
             })
 
-        result_rows = list(results_qs.select_related('subject'))
         actual_pairs = {
             (row.student_enrollment_id, row.subject_id) for row in result_rows
         }
@@ -2564,8 +2604,27 @@ def transition_class_result_workflow(
         )
         pass_mark = get_pass_mark_for_scope(academic_session, class_obj.education_level)
         summaries_by_enrollment = {
-            summary.student_enrollment_id: summary for summary in summaries_qs
+            summary.student_enrollment_id: summary for summary in summary_rows
         }
+
+        incomplete_report_cards = [
+            summary for summary in summary_rows
+            if not report_card_details_complete(summary)
+        ]
+        if incomplete_report_cards:
+            sample_names = ', '.join(
+                str(item.student_enrollment.student)
+                for item in incomplete_report_cards[:5]
+            )
+            raise ValidationError({
+                'report_card_details': (
+                    f'Cannot approve or publish results: {len(incomplete_report_cards)} '
+                    'student report card(s) have incomplete supplementary details. '
+                    'Complete attendance, all affective and psychomotor ratings, and '
+                    f'class-teacher remarks before continuing. {sample_names}.'
+                ),
+                'incomplete_count': len(incomplete_report_cards),
+            })
 
         for enrollment in active_enrollments:
             student_pairs = [
