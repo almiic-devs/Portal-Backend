@@ -219,7 +219,7 @@ class ReportCardSupplementaryAssessmentTests(TestCase):
         self.assertEqual([item['name'] for item in payload['assessment_components']], ['C.A', 'Assignment', 'Examination'])
         self.assertEqual(
             [item['value'] for item in payload['subjects'][0]['component_scores']],
-            ['8 / 10', '9 / 10', '65 / 70'],
+            ['8', '9', '65'],
         )
         self.assertEqual(payload['student_info']['date_of_birth'], 'NIL')
         self.assertEqual(payload['subjects'][0]['total_score'], '90.00')

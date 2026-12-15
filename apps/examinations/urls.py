@@ -14,6 +14,7 @@ from .views import (
 )
 from .monitoring_views import ScoreSubmissionMonitorView
 from .public_verification_views import PublicReportCardVerificationView
+from .subject_performance_views import SubjectPerformanceAnalyticsView
 
 router = DefaultRouter()
 router.register(r'exams', ExaminationViewSet, basename='examination')
@@ -31,6 +32,7 @@ app_name = 'examinations'
 
 urlpatterns = [
     path('scores/submission-monitor/', ScoreSubmissionMonitorView.as_view(), name='score-submission-monitor'),
+    path('scores/subject-gradebook/', SubjectPerformanceAnalyticsView.as_view(), name='subject-performance-gradebook'),
     path('public/verify-result/', PublicReportCardVerificationView.as_view(), name='public-report-card-verify-serial'),
     path('public/verify-result/<str:token>/', PublicReportCardVerificationView.as_view(), name='public-report-card-verify-token'),
     path('', include(router.urls)),

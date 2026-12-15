@@ -383,7 +383,10 @@ def build_report_card_payload(
             elif score_item["raw_score"] is None:
                 display_value = "—"
             else:
-                display_value = f'{_format_report_mark(score_item["raw_score"])} / {_format_report_mark(score_item["max_score"])}'
+                # Result sheets display the student's obtained mark only.
+                # The component maximum remains available in the column header
+                # and in the payload for context; it is not repeated per student.
+                display_value = _format_report_mark(score_item["raw_score"])
             component_scores.append({
                 "component_id": str(component.id),
                 "value": display_value,
@@ -1074,7 +1077,7 @@ def generate_report_card_pdf_response(
     ]))
 
     # 3. Subject table: render every configured assessment component separately.
-    # Component cells show raw marks/max marks; the final mark is the weighted
+    # Component cells show the raw marks obtained; the final mark is the weighted
     # result calculated by the examination engine.
     subject_count = len(subjects)
     rendered_count = max(subject_count, 1)
