@@ -335,7 +335,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
     ordering_fields = ['class_obj__display_order', 'display_order']
 
     def get_permissions(self):
-        if getattr(self, 'action', None) in {'removal_impact', 'availability_impact'}:
+        if getattr(self, 'action', None) in {'removal_impact', 'availability_impact', 'apply_junior_subject_to_all'}:
             return [IsAdminOrSuperAdmin()]
         return super().get_permissions()
 
@@ -838,21 +838,11 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         if not track_filter:
             return
 
-        enrollment_filter = {
-            'academic_session_id': instance.academic_session_id,
-            'class_obj_id': instance.class_obj_id,
-            'status__in': active_statuses,
-        }
-        # JSS uses the single GENERAL curriculum. Include every active JSS
-        # enrollment even if an old record retains a senior-school track.
-        is_junior = instance.class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY
-        if is_junior:
-            if 'GENERAL' not in track_filter:
-                return
-        else:
-            enrollment_filter['academic_track__in'] = track_filter
         enrollments = list(StudentEnrollment.objects.filter(
-            **enrollment_filter,
+            academic_session_id=instance.academic_session_id,
+            class_obj_id=instance.class_obj_id,
+            status__in=active_statuses,
+            academic_track__in=track_filter,
         ).select_related('class_obj', 'academic_session'))
         if not enrollments:
             return
@@ -866,12 +856,11 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         now = timezone.now()
 
         for enrollment in enrollments:
-            effective_track = 'GENERAL' if is_junior else enrollment.academic_track
             instance_available = (
                 not removed
                 and instance.is_active
                 and instance.subject.is_active
-                and instance.is_available_for_track(effective_track)
+                and instance.is_available_for_track(enrollment.academic_track)
             )
             if not instance_available:
                 deleted_count, _ = StudentEnrollmentSubject.objects.filter(
@@ -885,7 +874,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
                         subjects_confirmed=False,
                         updated_at=now,
                     )
-            elif instance.is_required_for_track(effective_track):
+            elif instance.is_required_for_track(enrollment.academic_track):
                 StudentEnrollmentSubject.objects.get_or_create(
                     student_enrollment=enrollment,
                     class_subject=instance,
@@ -893,11 +882,11 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
 
             track_links = [
                 link for link in applicable_links
-                if link.is_available_for_track(effective_track)
+                if link.is_available_for_track(enrollment.academic_track)
             ]
             required_links = [
                 link for link in track_links
-                if link.is_required_for_track(effective_track)
+                if link.is_required_for_track(enrollment.academic_track)
             ]
             if required_links:
                 StudentEnrollmentSubject.objects.bulk_create(
@@ -1163,6 +1152,101 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         session = get_object_or_404(AcademicSession, pk=session_id)
         class_obj = get_object_or_404(Class, pk=class_id, is_active=True)
         return Response(reconcile_compulsory_registrations(class_obj, session))
+
+    @action(detail=False, methods=['post'], url_path='apply-junior-subject-to-all')
+    @transaction.atomic
+    def apply_junior_subject_to_all(self, request):
+        """One-off, class-wide JSS subject assignment across every active class arm.
+
+        This deliberately avoids the full curriculum synchronisation path. It creates
+        or normalises one active compulsory class-subject link, then bulk-adds that
+        link to current ENROLLED/REPEATING enrolments. Existing registrations and
+        result/score records are left untouched. Enrollment confirmation flags are
+        also left untouched because this action must not approve unrelated choices.
+        """
+        from apps.students.models import StudentEnrollment, StudentEnrollmentSubject
+
+        session_id = request.data.get('academic_session')
+        class_id = request.data.get('class_obj')
+        subject_id = request.data.get('subject')
+        if not session_id or not class_id or not subject_id:
+            raise ValidationError('academic_session, class_obj and subject are required.')
+
+        session = get_object_or_404(AcademicSession, pk=session_id)
+        class_obj = get_object_or_404(Class, pk=class_id, is_active=True)
+        if class_obj.education_level != Class.EducationLevel.JUNIOR_SECONDARY:
+            raise ValidationError('This one-off action is only available for Junior Secondary classes.')
+        subject = get_object_or_404(Subject, pk=subject_id, is_active=True)
+
+        class_subject, created = ClassSubject.objects.get_or_create(
+            academic_session=session,
+            class_obj=class_obj,
+            subject=subject,
+            defaults={
+                'is_compulsory': True,
+                'choice_group': '',
+                'choice_group_min_select': 0,
+                'choice_group_max_select': 1,
+                'available_tracks': [],
+                'required_for_tracks': [],
+                'display_order': ClassSubject.objects.filter(
+                    academic_session=session, class_obj=class_obj,
+                ).count() + 1,
+                'is_active': True,
+            },
+        )
+        if not created:
+            # The explicit Super Admin action makes this subject compulsory for
+            # the whole JSS class, irrespective of legacy track restrictions.
+            class_subject.is_compulsory = True
+            class_subject.choice_group = ''
+            class_subject.choice_group_min_select = 0
+            class_subject.choice_group_max_select = 1
+            class_subject.available_tracks = []
+            class_subject.required_for_tracks = []
+            class_subject.is_active = True
+            class_subject.save()
+
+        active_statuses = [
+            StudentEnrollment.EnrollmentStatus.ENROLLED,
+            StudentEnrollment.EnrollmentStatus.REPEATING,
+        ]
+        enrollment_ids = list(StudentEnrollment.objects.filter(
+            academic_session=session,
+            class_obj=class_obj,
+            status__in=active_statuses,
+        ).values_list('pk', flat=True))
+
+        existing_ids = set(StudentEnrollmentSubject.objects.filter(
+            student_enrollment_id__in=enrollment_ids,
+            class_subject=class_subject,
+        ).values_list('student_enrollment_id', flat=True))
+        missing_ids = [enrollment_id for enrollment_id in enrollment_ids if enrollment_id not in existing_ids]
+        StudentEnrollmentSubject.objects.bulk_create(
+            [
+                StudentEnrollmentSubject(
+                    student_enrollment_id=enrollment_id,
+                    class_subject=class_subject,
+                )
+                for enrollment_id in missing_ids
+            ],
+            ignore_conflicts=True,
+            batch_size=500,
+        )
+
+        return Response({
+            'success': True,
+            'message': f'{subject.name} has been applied to active {class_obj.name} enrolments.',
+            'subject': str(subject.pk),
+            'subject_name': subject.name,
+            'class_subject': str(class_subject.pk),
+            'class_subject_created': created,
+            'enrollments_checked': len(enrollment_ids),
+            'registrations_added': len(missing_ids),
+            'already_registered': len(existing_ids),
+            'class_arms_included': True,
+            'enrollment_statuses': active_statuses,
+        })
 
     @transaction.atomic
     def perform_destroy(self, instance):

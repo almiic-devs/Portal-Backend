@@ -120,6 +120,38 @@ class CompulsoryRegistrationRegressionTests(TestCase):
         self.assertTrue(new_student.subject_registrations.filter(class_subject=link).exists())
         self.assertTrue(new_student.subjects_confirmed)
 
+    def test_one_off_junior_subject_assignment_covers_all_arms_and_tracks(self):
+        link = self.link(required=('GENERAL',))
+        science = self.enroll('QUICK-SCIENCE', track='SCIENCE', arm=self.arm_a)
+        arts = self.enroll('QUICK-ARTS', track='ARTS', arm=self.arm_b)
+        science_before = (science.subjects_submitted, science.subjects_confirmed)
+        arts_before = (arts.subjects_submitted, arts.subjects_confirmed)
+
+        response = self.client.post(
+            reverse('academics:class-subject-apply-junior-subject-to-all'),
+            {
+                'academic_session': str(self.session.pk),
+                'class_obj': str(self.junior.pk),
+                'subject': str(self.subject.pk),
+            }, format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data['enrollments_checked'], 2)
+        self.assertEqual(response.data['registrations_added'], 2)
+        self.assertTrue(StudentEnrollmentSubject.objects.filter(
+            student_enrollment=science, class_subject=link,
+        ).exists())
+        self.assertTrue(StudentEnrollmentSubject.objects.filter(
+            student_enrollment=arts, class_subject=link,
+        ).exists())
+        link.refresh_from_db()
+        self.assertTrue(link.is_compulsory)
+        self.assertEqual(link.available_tracks, [])
+        science.refresh_from_db()
+        arts.refresh_from_db()
+        self.assertEqual((science.subjects_submitted, science.subjects_confirmed), science_before)
+        self.assertEqual((arts.subjects_submitted, arts.subjects_confirmed), arts_before)
+
     def test_repair_is_additive_idempotent_and_scoped(self):
         link = self.link()
         inactive_link = self.link(
