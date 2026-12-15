@@ -518,3 +518,74 @@ class ClassSubject(TimeStampedUUIDModel):
     def __str__(self) -> str:
         compulsory_str = "Compulsory" if self.is_compulsory else "Elective"
         return f"{self.class_obj.name} -> {self.subject.name} ({compulsory_str})"
+
+class TermCurriculumDraft(TimeStampedUUIDModel):
+    """Versioned planning snapshot, deliberately not used by live registrations.
+
+    A separate activation/release model will be introduced with term-level
+    registration and assessment integration. Drafts never override a session.
+    """
+    academic_term = models.ForeignKey(
+        AcademicTerm, on_delete=models.CASCADE, related_name='curriculum_drafts',
+    )
+    class_obj = models.ForeignKey(
+        Class, on_delete=models.CASCADE, related_name='term_curriculum_drafts',
+    )
+    revision = models.PositiveIntegerField(default=1)
+    minimum_subject_count = models.PositiveSmallIntegerField(default=1)
+    minimum_subjects_by_track = models.JSONField(default=dict, blank=True)
+    # Versioned, validated snapshot of subject UUIDs, labels, and proposed rules.
+    # No foreign key to ClassSubject: removing a session offering must not
+    # silently change historical plans or block existing session operations.
+    subject_rules = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['academic_term', 'class_obj'],
+                name='uniq_term_curriculum_draft',
+            ),
+        ]
+
+
+class TermRegistrationPreparation(TimeStampedUUIDModel):
+    """Isolated preparation for one saved curriculum revision; never live."""
+    draft = models.ForeignKey(
+        TermCurriculumDraft, on_delete=models.CASCADE, related_name='registration_preparations',
+    )
+    draft_revision = models.PositiveIntegerField()
+    minimum_subject_count = models.PositiveSmallIntegerField()
+    minimum_subjects_by_track = models.JSONField(default=dict, blank=True)
+    subject_rules = models.JSONField(default=list, blank=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['draft', 'draft_revision'], name='uniq_term_prep_draft_revision',
+            ),
+        ]
+
+
+class StagedTermRegistration(TimeStampedUUIDModel):
+    """Proposed subject selection, scoped by a preparation and enrollment.
+
+    No FK to ClassSubject and no change to the session registration flags.
+    Cascade cleanup deliberately does not add a new enrollment deletion blocker.
+    """
+    preparation = models.ForeignKey(
+        TermRegistrationPreparation, on_delete=models.CASCADE, related_name='registrations',
+    )
+    student_enrollment = models.ForeignKey(
+        'students.StudentEnrollment', on_delete=models.CASCADE, related_name='staged_term_registrations',
+    )
+    academic_track = models.CharField(max_length=20)
+    selected_subjects = models.JSONField(default=list, blank=True)
+    confirmed = models.BooleanField(default=False)
+    revision = models.PositiveIntegerField(default=1)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['preparation', 'student_enrollment'], name='uniq_term_prep_enrollment',
+            ),
+        ]

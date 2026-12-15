@@ -838,11 +838,21 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         if not track_filter:
             return
 
+        enrollment_filter = {
+            'academic_session_id': instance.academic_session_id,
+            'class_obj_id': instance.class_obj_id,
+            'status__in': active_statuses,
+        }
+        # JSS uses the single GENERAL curriculum. Include every active JSS
+        # enrollment even if an old record retains a senior-school track.
+        is_junior = instance.class_obj.education_level == Class.EducationLevel.JUNIOR_SECONDARY
+        if is_junior:
+            if 'GENERAL' not in track_filter:
+                return
+        else:
+            enrollment_filter['academic_track__in'] = track_filter
         enrollments = list(StudentEnrollment.objects.filter(
-            academic_session_id=instance.academic_session_id,
-            class_obj_id=instance.class_obj_id,
-            status__in=active_statuses,
-            academic_track__in=track_filter,
+            **enrollment_filter,
         ).select_related('class_obj', 'academic_session'))
         if not enrollments:
             return
@@ -856,11 +866,12 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
         now = timezone.now()
 
         for enrollment in enrollments:
+            effective_track = 'GENERAL' if is_junior else enrollment.academic_track
             instance_available = (
                 not removed
                 and instance.is_active
                 and instance.subject.is_active
-                and instance.is_available_for_track(enrollment.academic_track)
+                and instance.is_available_for_track(effective_track)
             )
             if not instance_available:
                 deleted_count, _ = StudentEnrollmentSubject.objects.filter(
@@ -874,7 +885,7 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
                         subjects_confirmed=False,
                         updated_at=now,
                     )
-            elif instance.is_required_for_track(enrollment.academic_track):
+            elif instance.is_required_for_track(effective_track):
                 StudentEnrollmentSubject.objects.get_or_create(
                     student_enrollment=enrollment,
                     class_subject=instance,
@@ -882,11 +893,11 @@ class ClassSubjectViewSet(viewsets.ModelViewSet):
 
             track_links = [
                 link for link in applicable_links
-                if link.is_available_for_track(enrollment.academic_track)
+                if link.is_available_for_track(effective_track)
             ]
             required_links = [
                 link for link in track_links
-                if link.is_required_for_track(enrollment.academic_track)
+                if link.is_required_for_track(effective_track)
             ]
             if required_links:
                 StudentEnrollmentSubject.objects.bulk_create(

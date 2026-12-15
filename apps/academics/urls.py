@@ -1,6 +1,8 @@
 # apps/academics/urls.py
 from django.urls import path, include
 from rest_framework.routers import DefaultRouter
+from .term_curriculum_views import TermCurriculumDraftView
+from .term_registration_views import TermRegistrationPreparationView
 from .views import (
     SchoolSettingsView,
     AcademicSessionViewSet,
@@ -24,5 +26,7 @@ app_name = 'academics'
 
 urlpatterns = [
     path('settings/', SchoolSettingsView.as_view(), name='school-settings'),
+    path('term-curriculum-draft/', TermCurriculumDraftView.as_view(), name='term-curriculum-draft'),
+    path('term-registration-preparation/', TermRegistrationPreparationView.as_view(), name='term-registration-preparation'),
     path('', include(router.urls)),
 ]

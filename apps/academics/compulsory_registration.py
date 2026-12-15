@@ -11,8 +11,10 @@ from .models import ClassSubject
 def reconcile_compulsory_registrations(class_obj, academic_session, *, dry_run=False):
     """Fill missing required registrations without editing scores or electives.
 
-    Track-specific rules apply equally to GENERAL, SCIENCE, ARTS and
-    COMMERCIAL. Automatic approval is only for curricula with no elective
+    Junior Secondary enrollments use GENERAL regardless of stale stored
+    track values; Senior Secondary retains SCIENCE, ARTS, COMMERCIAL and
+    GENERAL track-specific rules. Automatic approval is only for curricula
+    with no elective
     decisions and enough compulsory subjects to satisfy the session minimum.
     """
     from apps.students.models import StudentEnrollment, StudentEnrollmentSubject
@@ -31,8 +33,18 @@ def reconcile_compulsory_registrations(class_obj, academic_session, *, dry_run=F
         is_active=True,
         subject__is_active=True,
     ))
+    # Junior Secondary has one curriculum: GENERAL. Some legacy or promoted
+    # enrollment rows may still carry a senior-school track value, so never
+    # let that stale value prevent a JSS student from inheriting a JSS
+    # compulsory subject. Senior Secondary remains track-specific.
+    is_junior = class_obj.education_level == class_obj.EducationLevel.JUNIOR_SECONDARY
+    effective_tracks = {
+        row.pk: ('GENERAL' if is_junior else row.academic_track)
+        for row in enrollments
+    }
+
     links_by_track = {}
-    for track in {row.academic_track for row in enrollments}:
+    for track in set(effective_tracks.values()):
         available = [link for link in links if link.is_available_for_track(track)]
         required = [link for link in available if link.is_required_for_track(track)]
         required_ids = {link.pk for link in required}
@@ -55,8 +67,9 @@ def reconcile_compulsory_registrations(class_obj, academic_session, *, dry_run=F
     pending = 0
     track_counts = defaultdict(int)
     for row in enrollments:
-        track_counts[row.academic_track] += 1
-        required_ids, fully_compulsory = links_by_track[row.academic_track]
+        effective_track = effective_tracks[row.pk]
+        track_counts[effective_track] += 1
+        required_ids, fully_compulsory = links_by_track[effective_track]
         current_ids = existing_by_enrollment[row.pk]
         missing_ids = required_ids - current_ids
         missing.extend(

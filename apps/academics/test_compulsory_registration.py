@@ -76,6 +76,62 @@ class CompulsoryRegistrationRegressionTests(TestCase):
         self.assertTrue(new_student.subjects_confirmed)
         self.assertTrue(new_student.subject_registrations.filter(class_subject=link).exists())
 
+    def test_junior_general_compulsory_subject_inherits_even_with_stale_track_value(self):
+        link = self.link(required=())
+        general_student = self.enroll('JSS-GENERAL', arm=self.arm_a, track='GENERAL')
+        stale_track_student = self.enroll('JSS-STALE-SCIENCE', arm=self.arm_b, track='SCIENCE')
+        stale_track_student_b = self.enroll('JSS-STALE-ARTS', arm=self.arm_a, track='ARTS')
+
+        response = self.client.patch(
+            reverse('academics:class-subject-detail', args=[link.pk]),
+            {'required_for_tracks': ['GENERAL']}, format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+
+        for enrollment in (general_student, stale_track_student, stale_track_student_b):
+            self.assertTrue(
+                enrollment.subject_registrations.filter(class_subject=link).exists(),
+                f'{enrollment.student} should inherit the JSS General compulsory subject',
+            )
+
+        sync = reconcile_compulsory_registrations(self.junior, self.session, dry_run=True)
+        self.assertEqual(sync['enrollments_by_track'], {'GENERAL': 3})
+        self.assertEqual(sync['registrations_to_add'], 0)
+
+    def test_live_class_subject_registration_bulk_save_syncs_jss_general_track(self):
+        link = self.link(required=())
+        students = [
+            self.enroll('BULK-GENERAL', track='GENERAL', arm=self.arm_a),
+            self.enroll('BULK-STALE-SCIENCE', track='SCIENCE', arm=self.arm_b),
+            self.enroll('BULK-STALE-ARTS', track='ARTS', arm=self.arm_a),
+        ]
+        response = self.client.post(
+            reverse('academics:class-subject-sync-curriculum'),
+            {
+                'academic_session': str(self.session.pk),
+                'class_obj': str(self.junior.pk),
+                'assignments': [{
+                    'subject': str(link.subject_id),
+                    'is_compulsory': False,
+                    'choice_group': '',
+                    'choice_group_min_select': 0,
+                    'choice_group_max_select': 1,
+                    'available_tracks': ['GENERAL'],
+                    'required_for_tracks': ['GENERAL'],
+                    'display_order': 0,
+                    'is_active': True,
+                }],
+            },
+            format='json',
+        )
+        self.assertEqual(response.status_code, 200, response.data)
+        for enrollment in students:
+            self.assertTrue(
+                enrollment.subject_registrations.filter(class_subject=link).exists(),
+                f'{enrollment.student} should inherit the JSS General compulsory subject',
+            )
+        self.assertEqual(response.data['compulsory_registration_sync']['registrations_added'], 0)
+
     def test_new_general_compulsory_offering_subscribes_existing_juniors(self):
         student = self.enroll('BEFORE-CREATE')
         response = self.client.post(
