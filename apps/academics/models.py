@@ -1,4 +1,5 @@
 from django.db import models, transaction
+from django.conf import settings
 from django.core.exceptions import ValidationError
 from apps.core.models import TimeStampedUUIDModel
 
@@ -598,3 +599,146 @@ class StagedTermRegistration(TimeStampedUUIDModel):
                 fields=['preparation', 'student_enrollment'], name='uniq_term_prep_enrollment',
             ),
         ]
+
+
+class TermSubjectOffering(TimeStampedUUIDModel):
+    """Live subject offering for one class in one academic term.
+
+    This is intentionally separate from ClassSubject, which remains the
+    legacy session-level offering during the controlled migration.
+    """
+    academic_term = models.ForeignKey(
+        AcademicTerm, on_delete=models.PROTECT, related_name='subject_offerings',
+    )
+    class_obj = models.ForeignKey(
+        Class, on_delete=models.PROTECT, related_name='term_subject_offerings',
+    )
+    subject = models.ForeignKey(
+        Subject, on_delete=models.PROTECT, related_name='term_subject_offerings',
+    )
+    is_assessed = models.BooleanField(default=True)
+    is_compulsory = models.BooleanField(default=False)
+    available_tracks = models.JSONField(default=list, blank=True)
+    required_for_tracks = models.JSONField(default=list, blank=True)
+    choice_group = models.CharField(max_length=80, blank=True, default='')
+    choice_group_min_select = models.PositiveSmallIntegerField(default=0)
+    choice_group_max_select = models.PositiveSmallIntegerField(default=1)
+    display_order = models.PositiveIntegerField(default=0)
+    curriculum_revision = models.PositiveIntegerField(default=1)
+    is_active = models.BooleanField(default=True)
+
+    class Meta:
+        ordering = ['academic_term', 'class_obj', 'display_order', 'subject__name']
+        constraints = [
+            models.UniqueConstraint(
+                fields=['academic_term', 'class_obj', 'subject'],
+                name='uniq_term_class_subject_offer',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['academic_term', 'class_obj', 'is_active'], name='term_offer_scope_idx'),
+            models.Index(fields=['subject', 'academic_term', 'is_active'], name='term_offer_subject_idx'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.academic_term_id and self.class_obj_id and self.academic_term.session_id is None:
+            raise ValidationError({'academic_term': 'The academic term must belong to an academic session.'})
+        if self.choice_group and self.is_compulsory:
+            raise ValidationError({'is_compulsory': 'A subject in an elective choice group cannot be compulsory for every student.'})
+        if self.choice_group_min_select > self.choice_group_max_select:
+            raise ValidationError({'choice_group_min_select': 'The minimum cannot exceed the maximum.'})
+        if not self.choice_group and self.choice_group_min_select != 0:
+            raise ValidationError({'choice_group_min_select': 'A minimum selection only applies to a choice group.'})
+        allowed = {'GENERAL', 'SCIENCE', 'ARTS', 'COMMERCIAL'}
+        for field_name in ('available_tracks', 'required_for_tracks'):
+            value = getattr(self, field_name) or []
+            if not isinstance(value, list) or set(value) - allowed:
+                raise ValidationError({field_name: 'Track selections contain invalid values.'})
+        if self.available_tracks and not set(self.required_for_tracks or []).issubset(set(self.available_tracks)):
+            raise ValidationError({'required_for_tracks': 'A subject cannot be compulsory where it is unavailable.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+
+class TermStudentRegistration(TimeStampedUUIDModel):
+    """A student's independent registration container for one academic term."""
+    class Status(models.TextChoices):
+        DRAFT = 'DRAFT', 'Draft'
+        SUBMITTED = 'SUBMITTED', 'Submitted'
+        CONFIRMED = 'CONFIRMED', 'Confirmed'
+
+    academic_term = models.ForeignKey(
+        AcademicTerm, on_delete=models.PROTECT, related_name='student_registrations',
+    )
+    student_enrollment = models.ForeignKey(
+        'students.StudentEnrollment', on_delete=models.PROTECT, related_name='term_subject_registrations',
+    )
+    academic_track = models.CharField(max_length=20, default='GENERAL')
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT)
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    confirmed_at = models.DateTimeField(null=True, blank=True)
+    confirmed_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='+',
+    )
+    source = models.CharField(max_length=20, default='CURRICULUM', choices=[
+        ('CURRICULUM', 'Curriculum'), ('MIGRATION', 'Migration'), ('ADMIN', 'Administrator'),
+    ])
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['academic_term', 'student_enrollment'],
+                name='uniq_term_student_registration',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['academic_term', 'status'], name='term_reg_status_idx'),
+            models.Index(fields=['student_enrollment', 'academic_term'], name='term_reg_enr_term_idx'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.academic_term_id and self.student_enrollment_id:
+            enrollment = self.student_enrollment
+            if enrollment.academic_session_id != self.academic_term.session_id:
+                raise ValidationError({'academic_term': 'The term must belong to the student enrollment session.'})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
+
+
+class TermStudentSubject(TimeStampedUUIDModel):
+    """A selected subject within a student's registration for one term."""
+    registration = models.ForeignKey(
+        TermStudentRegistration, on_delete=models.CASCADE, related_name='subjects',
+    )
+    offering = models.ForeignKey(
+        TermSubjectOffering, on_delete=models.PROTECT, related_name='student_selections',
+    )
+    is_compulsory_snapshot = models.BooleanField(default=False)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['registration', 'offering'], name='uniq_term_registration_subject',
+            ),
+        ]
+        indexes = [
+            models.Index(fields=['offering', 'registration'], name='term_subj_selection_idx'),
+        ]
+
+    def clean(self):
+        super().clean()
+        if self.registration_id and self.offering_id:
+            if self.registration.academic_term_id != self.offering.academic_term_id:
+                raise ValidationError({'offering': 'The subject offering must belong to the same academic term.'})
+            if self.registration.student_enrollment.class_obj_id != self.offering.class_obj_id:
+                raise ValidationError({"offering": "The subject offering must belong to the student's enrolled class."})
+
+    def save(self, *args, **kwargs):
+        self.full_clean()
+        super().save(*args, **kwargs)
