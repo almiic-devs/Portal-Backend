@@ -1478,6 +1478,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             class_id=data['class_obj'],
             user=request.user,
             class_arm_id=data.get('class_arm'),
+            allow_incomplete_assessments=data.get('allow_incomplete_assessments', False),
         )
         return Response({
             "success": True,
@@ -1511,6 +1512,7 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
             user=request.user,
             class_arm_id=data.get('class_arm'),
             reason=data.get('reason', ''),
+            allow_incomplete_assessments=data.get('allow_incomplete_assessments', False),
         )
         return Response({
             "success": True,

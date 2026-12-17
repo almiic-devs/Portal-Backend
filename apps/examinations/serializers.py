@@ -336,6 +336,7 @@ class ClassResultComputeSerializer(serializers.Serializer):
     academic_term = serializers.UUIDField(required=True)
     class_obj = serializers.UUIDField(required=True)
     class_arm = serializers.UUIDField(required=False, allow_null=True)
+    allow_incomplete_assessments = serializers.BooleanField(required=False, default=False)
 
 
 class ClassResultWorkflowSerializer(serializers.Serializer):
@@ -344,6 +345,7 @@ class ClassResultWorkflowSerializer(serializers.Serializer):
     class_arm = serializers.UUIDField(required=False, allow_null=True)
     target_status = serializers.ChoiceField(choices=ResultWorkflowStatus.choices, required=True)
     reason = serializers.CharField(required=False, allow_blank=True)
+    allow_incomplete_assessments = serializers.BooleanField(required=False, default=False)
 
 
 class ClassResultComputationResetSerializer(serializers.Serializer):

@@ -1687,7 +1687,7 @@ def _assign_standard_rankings(records, score_field: str, position_field: str, pe
 
 
 @transaction.atomic
-def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=None):
+def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=None, allow_incomplete_assessments=False):
     """Compute a class/term result set with batched reads and writes.
 
     Calculation rules are intentionally preserved:
@@ -1707,6 +1707,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         raise PermissionDenied(
             'Only administrators can trigger full class result computations.'
         )
+    if allow_incomplete_assessments and not is_super_admin_account(user):
+        raise PermissionDenied('Only SUPER_ADMIN can compute results with incomplete assessments.')
 
     academic_term = AcademicTerm.objects.select_related('session').get(
         pk=academic_term_id
@@ -1887,10 +1889,10 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     draft_count = sum(
         1 for pair in draft_score_pairs if pair in registered_pairs
     )
-    if draft_count:
+    if draft_count and not allow_incomplete_assessments:
         raise ValidationError(
             f'Draft score records remain ({draft_count}). Submit all registered subject score sheets '
-            'before computing class results.'
+            'before computing class results. SUPER_ADMIN may explicitly override this assessment-completeness check.'
         )
 
     now = timezone.now()
@@ -2216,7 +2218,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
         reason=(
             f'Computed term results for {len(summaries)} student(s); '
             f'{len(registered_pairs)} student-subject registration(s) across '
-            f'{len(subjects)} distinct subject(s) were included. Pass mark: {pass_mark}%.'
+            f'{len(subjects)} distinct subject(s) were included. Pass mark: {pass_mark}%. '
+            f'Incomplete-assessment override: {"YES" if allow_incomplete_assessments else "NO"}.'
         ),
     )
 
@@ -2237,6 +2240,7 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
             'subjects_count': len(subjects),
             'registered_student_subject_pairs': len(registered_pairs),
             'incomplete_subject_results': incomplete_count,
+            'incomplete_assessment_override': bool(allow_incomplete_assessments),
             'pass_mark': str(pass_mark),
             'education_level': class_obj.education_level,
             'created_subject_results': len(new_results),
@@ -2390,7 +2394,7 @@ def reset_class_term_result_computation(*, academic_term_id, class_id, user, rea
 
 @transaction.atomic
 def transition_class_result_workflow(
-    academic_term_id, class_id, target_status, user, class_arm_id=None, reason=""
+    academic_term_id, class_id, target_status, user, class_arm_id=None, reason="", allow_incomplete_assessments=False
 ):
     """
     Enforce class/arm-wide result workflow transitions.
@@ -2404,6 +2408,8 @@ def transition_class_result_workflow(
         raise PermissionDenied(
             "Only authorized administrators can approve, publish, lock or reopen results."
         )
+    if allow_incomplete_assessments and not is_super_admin_account(user):
+        raise PermissionDenied('Only SUPER_ADMIN can approve or publish results with incomplete assessments.')
 
     academic_term = AcademicTerm.objects.select_related('session').get(
         pk=academic_term_id
@@ -2630,12 +2636,12 @@ def transition_class_result_workflow(
             (row.student_enrollment_id, row.subject_id): row for row in result_rows
         }
         incomplete_count = sum(1 for row in result_rows if row.is_incomplete)
-        if incomplete_count:
+        if incomplete_count and not allow_incomplete_assessments:
             raise ValidationError({
                 'results': (
                     f'Cannot approve or publish while {incomplete_count} subject result(s) '
                     'are incomplete. Complete and submit the missing assessment entries, '
-                    'then recompute results.'
+                    'then recompute results. SUPER_ADMIN may explicitly override this assessment-completeness check.'
                 ),
                 'incomplete_count': incomplete_count,
             })
@@ -2678,9 +2684,9 @@ def transition_class_result_workflow(
             1 for score_row in score_rows
             if score_row.status == StudentScore.ScoreSubmissionStatus.DRAFT
         )
-        if draft_count:
+        if draft_count and not allow_incomplete_assessments:
             raise ValidationError({
-                'scores': f'Cannot approve or publish while {draft_count} draft score record(s) remain.'
+                'scores': f'Cannot approve or publish while {draft_count} draft score record(s) remain. SUPER_ADMIN may explicitly override this assessment-completeness check.'
             })
 
         grading_scales = _load_grading_scales_for_scope(
@@ -2690,12 +2696,19 @@ def transition_class_result_workflow(
         summaries_by_enrollment = {
             summary.student_enrollment_id: summary for summary in summary_rows
         }
+        rankable_summary_count = sum(
+            1 for enrollment in active_enrollments
+            if all(
+                not result_by_pair[pair].is_incomplete
+                for pair in expected_pairs if pair[0] == enrollment.id
+            )
+        )
 
         incomplete_report_cards = [
             summary for summary in summary_rows
             if not report_card_details_complete(summary)
         ]
-        if incomplete_report_cards:
+        if incomplete_report_cards and not allow_incomplete_assessments:
             sample_names = ', '.join(
                 str(item.student_enrollment.student)
                 for item in incomplete_report_cards[:5]
@@ -2705,7 +2718,8 @@ def transition_class_result_workflow(
                     f'Cannot approve or publish results: {len(incomplete_report_cards)} '
                     'student report card(s) have incomplete supplementary details. '
                     'Complete attendance, all affective and psychomotor ratings, and '
-                    f'class-teacher remarks before continuing. {sample_names}.'
+                    f'class-teacher remarks before continuing. {sample_names}. '
+                    'SUPER_ADMIN may explicitly override this completeness check.'
                 ),
                 'incomplete_count': len(incomplete_report_cards),
             })
@@ -2730,6 +2744,11 @@ def transition_class_result_workflow(
                 })
 
             for result in student_results:
+                # A SUPER_ADMIN override permits only records already identified as
+                # incomplete to bypass score/grade reconciliation. Complete records
+                # continue through every normal integrity check.
+                if result.is_incomplete and allow_incomplete_assessments:
+                    continue
                 if not (result.grade or '').strip() or not (result.remark or '').strip():
                     raise ValidationError({
                         'grading_scale': (
@@ -2837,25 +2856,28 @@ def transition_class_result_workflow(
                         )
                     })
 
+            rankable_results = [
+                result for result in student_results if not result.is_incomplete
+            ]
             expected_total_score = sum(
-                (result.total_score for result in student_results), Decimal('0.00')
+                (result.total_score for result in rankable_results), Decimal('0.00')
             ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
             expected_average = (
-                expected_total_score / Decimal(expected_subject_count)
-            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                expected_total_score / Decimal(len(rankable_results))
+            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) if rankable_results else Decimal('0.00')
             expected_gpa = (
-                sum((result.grade_point for result in student_results), Decimal('0.00'))
-                / Decimal(expected_subject_count)
-            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+                sum((result.grade_point for result in rankable_results), Decimal('0.00'))
+                / Decimal(len(rankable_results))
+            ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP) if rankable_results else Decimal('0.00')
             expected_passed = sum(
-                1 for result in student_results if result.total_score >= pass_mark
+                1 for result in rankable_results if result.total_score >= pass_mark
             )
             if (
                 summary.total_score != expected_total_score
                 or summary.average_score != expected_average
                 or summary.gpa != expected_gpa
                 or summary.subjects_passed != expected_passed
-                or summary.total_students_in_class != len(active_enrollments)
+                or summary.total_students_in_class != rankable_summary_count
             ):
                 raise ValidationError({
                     'results': (
@@ -2898,8 +2920,15 @@ def transition_class_result_workflow(
         previous_status=current_status,
         new_status=target_status,
         performed_by=user,
-        reason=reason.strip() if reason and reason.strip()
-        else f"Transitioned {count} student result(s) to {target_status}.",
+        reason=(
+            (reason.strip() if reason and reason.strip()
+             else f"Transitioned {count} student result(s) to {target_status}.")
+            + (
+                f" SUPER_ADMIN incomplete-assessment override used ({incomplete_count} incomplete subject result(s))."
+                if target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+                and allow_incomplete_assessments else ""
+            )
+        ),
     )
 
     action_map = {
@@ -2924,6 +2953,15 @@ def transition_class_result_workflow(
             "target_status": target_status,
             "updated_count": count,
             "reason": reason,
+            "incomplete_assessment_override": bool(
+                allow_incomplete_assessments
+                and target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+            ),
+            "incomplete_subject_results": (
+                incomplete_count
+                if target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+                else 0
+            ),
         },
     )
     if target_status == ResultWorkflowStatus.PUBLISHED:
