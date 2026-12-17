@@ -11,9 +11,22 @@ from django.db import transaction
 from apps.academics.models import (
     AcademicSession, AcademicTerm, ClassSubject, Class,
     TermSubjectOffering, TermStudentRegistration, TermStudentSubject,
+    TermCurriculumRelease, TermRegistrationPreparation,
 )
 from apps.students.models import StudentEnrollment
 from apps.examinations.models import AssessmentComponent
+
+
+def _protected_scope(term, class_obj):
+    return (
+        TermCurriculumRelease.objects.filter(academic_term=term, class_obj=class_obj).exists()
+        or (
+            TermRegistrationPreparation.objects.filter(
+                draft__academic_term=term, draft__class_obj=class_obj,
+            ).exists()
+            and TermSubjectOffering.objects.filter(academic_term=term, class_obj=class_obj).exists()
+        )
+    )
 
 
 class Command(BaseCommand):
@@ -64,11 +77,15 @@ class Command(BaseCommand):
             "existing_term_registrations_skipped": 0, "classes_without_subjects": 0,
             "offerings_assessed": 0, "offerings_not_assessed": 0,
             "existing_registrations_subjects_to_add": 0,
+            "protected_prepared_or_released_classes_skipped": 0,
         }
         class_plans = []
         registration_plans = []
 
         for class_obj in class_qs:
+            if _protected_scope(term, class_obj):
+                totals["protected_prepared_or_released_classes_skipped"] += 1
+                continue
             links = list(ClassSubject.objects.filter(
                 academic_session=session, class_obj=class_obj,
                 is_active=True, subject__is_active=True,
@@ -147,6 +164,12 @@ class Command(BaseCommand):
 
         if options["apply"]:
             with transaction.atomic():
+                # Do not let a historical import extend a Phase 2 prepared or
+                # production-released term curriculum with session subjects.
+                for class_id in sorted({c.pk for c, *_ in class_plans}):
+                    locked_class = Class.objects.select_for_update().get(pk=class_id)
+                    if _protected_scope(term, locked_class):
+                        raise CommandError("A class curriculum was prepared or released during the migration. No records changed; rerun the dry run.")
                 # First create every missing offering, even when every student
                 # already has a term registration from an earlier partial apply.
                 for class_obj, links, class_has_assessment, offering_by_subject in class_plans:

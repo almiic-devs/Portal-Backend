@@ -742,3 +742,32 @@ class TermStudentSubject(TimeStampedUUIDModel):
     def save(self, *args, **kwargs):
         self.full_clean()
         super().save(*args, **kwargs)
+
+
+class TermCurriculumRelease(TimeStampedUUIDModel):
+    """Durable, one-way curriculum switch for exactly one class and term.
+
+    Created only by the controlled release command; not exposed for editing
+    in the portal. The existence of this row selects the term pathway even
+    with DEBUG disabled, including when that term later becomes historical.
+    """
+    academic_term = models.ForeignKey(
+        AcademicTerm, on_delete=models.PROTECT, related_name='curriculum_releases',
+    )
+    class_obj = models.ForeignKey(
+        Class, on_delete=models.PROTECT, related_name='term_curriculum_releases',
+    )
+    preparation = models.ForeignKey(
+        TermRegistrationPreparation, on_delete=models.PROTECT, related_name='curriculum_releases',
+    )
+    approved_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='+',
+    )
+    approved_by_identifier = models.CharField(max_length=254)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=['academic_term', 'class_obj'], name='uniq_term_curriculum_release',
+            ),
+        ]

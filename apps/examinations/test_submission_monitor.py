@@ -1,12 +1,15 @@
 from datetime import date
 from decimal import Decimal
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from apps.accounts.models import Role, User
-from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
+from apps.academics.models import (
+    AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject,
+    TermSubjectOffering, TermStudentRegistration, TermStudentSubject,
+)
 from apps.staff.models import Staff, TeacherAssignment
 from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
 
@@ -185,6 +188,10 @@ class ScoreSubmissionMonitorTests(TestCase):
         self.assertEqual(arm_b["status"], "READY_TO_SUBMIT")
 
     def test_monitor_excludes_unavailable_and_unconfirmed_track_students_from_subject_totals(self):
+        # Track restrictions apply to senior secondary, not JSS. Exercise
+        # the intended rule rather than defeating JSS's common curriculum.
+        self.class_obj.education_level = Class.EducationLevel.SENIOR_SECONDARY
+        self.class_obj.save(update_fields=['education_level'])
         class_subject = ClassSubject.objects.get(
             academic_session=self.session,
             class_obj=self.class_obj,
@@ -207,6 +214,131 @@ class ScoreSubmissionMonitorTests(TestCase):
             student_enrollment=science_enrollment,
             class_subject=class_subject,
         ).exists())
+        science_enrollment.refresh_from_db()
+        self.assertFalse(science_enrollment.subjects_confirmed)
+
+    def test_junior_monitor_keeps_common_curriculum_despite_stale_tracks(self):
+        class_subject = ClassSubject.objects.get(
+            academic_session=self.session,
+            class_obj=self.class_obj,
+            subject=self.subject,
+        )
+        class_subject.available_tracks = ['ARTS', 'COMMERCIAL', 'GENERAL']
+        class_subject.save(update_fields=['available_tracks'])
+        science_enrollment = self.create_enrollment(
+            'MON-STU-SCI', 'Science', self.arm_a,
+            track=StudentEnrollment.AcademicTrack.SCIENCE,
+        )
+
+        data = build_score_submission_monitor(self.term, self.class_obj)
+        arm_a = next(row for row in data['subjects'] if row['class_arm_name'] == 'A')
+        self.assertEqual(data['active_students_count'], 4)
+        self.assertEqual(data['unconfirmed_students_count'], 0)
+        self.assertEqual(arm_a['expected_students'], 3)
+        self.assertTrue(StudentEnrollmentSubject.objects.filter(
+            student_enrollment=science_enrollment,
+            class_subject=class_subject,
+        ).exists())
+
+    def test_term_monitor_uses_confirmed_term_registrations_and_term_offerings(self):
+        offering = TermSubjectOffering.objects.create(
+            academic_term=self.term, class_obj=self.class_obj, subject=self.subject,
+            is_assessed=True, is_compulsory=True,
+        )
+        for enrollment in (self.enrollment_a1, self.enrollment_a2, self.enrollment_b1):
+            registration = TermStudentRegistration.objects.create(
+                academic_term=self.term,
+                student_enrollment=enrollment,
+                academic_track=enrollment.academic_track,
+                status=TermStudentRegistration.Status.CONFIRMED,
+            )
+            TermStudentSubject.objects.create(
+                registration=registration, offering=offering,
+                is_compulsory_snapshot=True,
+            )
+
+        # Legacy confirmation must not be required for a confirmed term.
+        StudentEnrollment.objects.filter(
+            pk__in=[self.enrollment_a1.pk, self.enrollment_a2.pk, self.enrollment_b1.pk],
+        ).update(subjects_submitted=False, subjects_confirmed=False)
+        scope = f'{self.term.pk}:{self.class_obj.pk}'
+        with override_settings(DEBUG=True, TERM_SUBJECT_SCORE_ENTRY_SCOPES=[scope]):
+            data = build_score_submission_monitor(self.term, self.class_obj)
+
+        self.assertEqual(data["active_subjects_count"], 1)
+        self.assertEqual(data["unconfirmed_students_count"], 0)
+        by_arm = {row["class_arm_name"]: row for row in data["subjects"]}
+        self.assertEqual(by_arm["A"]["expected_students"], 2)
+        self.assertEqual(by_arm["A"]["expected_entries"], 4)
+        self.assertEqual(by_arm["A"]["saved_entries"], 3)
+        self.assertEqual(by_arm["B"]["expected_students"], 1)
+        self.assertEqual(by_arm["B"]["expected_entries"], 2)
+        self.assertEqual(by_arm["B"]["saved_entries"], 2)
+
+    def test_term_monitor_counts_pending_registrations_even_without_assessed_offerings(self):
+        TermSubjectOffering.objects.create(
+            academic_term=self.term, class_obj=self.class_obj, subject=self.subject,
+            is_assessed=False, is_compulsory=True,
+        )
+        TermStudentRegistration.objects.create(
+            academic_term=self.term, student_enrollment=self.enrollment_a1,
+            status=TermStudentRegistration.Status.CONFIRMED,
+        )
+        TermStudentRegistration.objects.create(
+            academic_term=self.term, student_enrollment=self.enrollment_a2,
+            status=TermStudentRegistration.Status.DRAFT,
+        )
+        # B1 has no term registration. All three legacy registrations are
+        # confirmed, but only A1 is confirmed for this term.
+        scope = f'{self.term.pk}:{self.class_obj.pk}'
+        with override_settings(DEBUG=True, TERM_SUBJECT_SCORE_ENTRY_SCOPES=[scope]):
+            data = build_score_submission_monitor(self.term, self.class_obj)
+            arm_b = build_score_submission_monitor(self.term, self.class_obj, self.arm_b)
+
+        self.assertEqual(data['active_subjects_count'], 0)
+        self.assertEqual(data['active_students_count'], 3)
+        self.assertEqual(data['unconfirmed_students_count'], 2)
+        self.assertEqual(data['totals']['saved_entries'], 0)
+        self.assertEqual(arm_b['unconfirmed_students_count'], 1)
+
+    def test_term_monitor_excludes_scores_outside_term_track_snapshot(self):
+        self.class_obj.education_level = Class.EducationLevel.SENIOR_SECONDARY
+        self.class_obj.save(update_fields=['education_level'])
+        offering = TermSubjectOffering.objects.create(
+            academic_term=self.term, class_obj=self.class_obj, subject=self.subject,
+            is_assessed=True, available_tracks=['GENERAL'],
+        )
+        # A2's saved CA exists but its term track excludes this offering.
+        # Its legacy enrollment track is GENERAL, so the test also checks
+        # that monitoring uses the independent term snapshot.
+        for enrollment, track in (
+            (self.enrollment_a1, 'GENERAL'),
+            (self.enrollment_a2, 'SCIENCE'),
+        ):
+            registration = TermStudentRegistration.objects.create(
+                academic_term=self.term, student_enrollment=enrollment,
+                academic_track=track, status=TermStudentRegistration.Status.CONFIRMED,
+            )
+            TermStudentSubject.objects.create(registration=registration, offering=offering)
+        # B1 is unconfirmed and cannot contribute scores.
+        TermStudentRegistration.objects.create(
+            academic_term=self.term, student_enrollment=self.enrollment_b1,
+            academic_track='SCIENCE', status=TermStudentRegistration.Status.SUBMITTED,
+        )
+        scores = list(StudentScore.objects.order_by('pk').values())
+        scope = f'{self.term.pk}:{self.class_obj.pk}'
+        with override_settings(DEBUG=True, TERM_SUBJECT_SCORE_ENTRY_SCOPES=[scope]):
+            data = build_score_submission_monitor(self.term, self.class_obj)
+
+        self.assertEqual(data['unconfirmed_students_count'], 1)
+        by_arm = {row['class_arm_name']: row for row in data['subjects']}
+        self.assertEqual(by_arm['A']['expected_students'], 1)
+        self.assertEqual(by_arm['A']['expected_entries'], 2)
+        self.assertEqual(by_arm['A']['saved_entries'], 2)
+        self.assertEqual(by_arm['A']['submitted_entries'], 1)
+        self.assertEqual(by_arm['A']['status'], 'READY_TO_SUBMIT')
+        self.assertEqual(by_arm['B']['saved_entries'], 0)
+        self.assertEqual(list(StudentScore.objects.order_by('pk').values()), scores)
 
     def test_monitor_can_be_scoped_to_one_arm(self):
         data = build_score_submission_monitor(self.term, self.class_obj, self.arm_b)

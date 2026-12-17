@@ -24,6 +24,12 @@ SECRET_KEY = env('SECRET_KEY')
 # Public frontend origin used in report-card QR verification links. Override in local .env when testing locally.
 PUBLIC_PORTAL_URL = env('PUBLIC_PORTAL_URL', default='https://portal.almawrid.com.ng').strip().rstrip('/')
 
+# Pilot only: explicitly select class/term UUID pairs for term-based score entry.
+# Leaving this empty preserves the existing session-based live workflow.
+# Do not enable in production before result computation and monitoring are migrated.
+TERM_SUBJECT_SCORE_ENTRY_SCOPES = env.list('TERM_SUBJECT_SCORE_ENTRY_SCOPES', default=[])
+
+
 # Application definition
 INSTALLED_APPS = [
     'django.contrib.admin',

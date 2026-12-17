@@ -5,15 +5,21 @@ from statistics import median
 
 from django.db.models import Q
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.academics.models import AcademicTerm, Class, ClassArm, ClassSubject, Subject
+from .term_subjects import (
+    term_curriculum_is_active, get_term_offering,
+    get_confirmed_term_subject_enrollment_ids,
+    get_unconfirmed_term_subject_enrollment_ids,
+)
 from apps.students.models import StudentEnrollment, StudentEnrollmentSubject
 from .models import (
-    AssessmentCategory,
+    AssessmentCategory, AssessmentComponent,
     GradingScale,
     StudentResult,
     StudentScore,
@@ -108,76 +114,130 @@ class SubjectPerformanceAnalyticsView(APIView):
 
         if class_arm and class_arm.class_obj_id != class_obj.id:
             raise ValidationError({"class_arm": "The selected class arm does not belong to this class."})
-        if not class_obj.is_active or not subject.is_active:
+        historical = request.query_params.get("historical") == "1"
+        if historical and (term.is_current or term.end_date >= timezone.localdate()):
+            raise ValidationError({"detail": "Recorded-history mode is only available after the term has ended and is no longer current."})
+        if not historical and (not class_obj.is_active or not subject.is_active):
             raise ValidationError({"detail": "Only active classes and subjects can be analysed."})
 
         # This is the authoritative security boundary. A class teacher,
         # administrator, or subject teacher assigned elsewhere cannot widen
         # access by changing query-string identifiers.
         verify_teacher_subject_authority(
-            request.user, term.session, class_obj, subject, class_arm
+            request.user, term.session, class_obj, subject, class_arm, historical=historical
         )
 
-        class_subject = ClassSubject.objects.filter(
-            academic_session=term.session,
-            class_obj=class_obj,
-            subject=subject,
-            is_active=True,
-            subject__is_active=True,
-        ).first()
-        if class_subject is None:
-            raise ValidationError({"subject": "This subject is not active for the selected class and session."})
+        if historical:
+            # Only recorded evidence, never current session selections or
+            # confirmation flags. Restrict by the exact authorized enrollment
+            # class, session and arm. Withdrawn/graduated students are included.
+            enrollment_scope = StudentEnrollment.objects.filter(
+                academic_session_id=term.session_id, class_obj=class_obj,
+            )
+            if class_arm:
+                enrollment_scope = enrollment_scope.filter(class_arm=class_arm)
+            score_evidence = StudentScore.objects.filter(
+                student_enrollment__in=enrollment_scope, academic_term=term, subject=subject,
+            )
+            result_evidence = StudentResult.objects.filter(
+                student_enrollment__in=enrollment_scope, academic_term=term, subject=subject,
+            )
+            eligible_enrollments = list(enrollment_scope.filter(
+                Q(pk__in=score_evidence.values('student_enrollment_id'))
+                | Q(pk__in=result_evidence.values('student_enrollment_id'))
+            ).select_related('student__user', 'class_arm').order_by('student__last_name', 'student__first_name', 'pk'))
+            if not eligible_enrollments:
+                raise ValidationError({"detail": "There are no saved marks or results for this historical scope."})
+            # Include even inactive components when they have actual saved
+            # scores. Their per-score maximum and weight snapshots are used.
+            components = list(AssessmentComponent.objects.filter(
+                pk__in=score_evidence.values('assessment_component_id'),
+            ).order_by('display_order', 'code'))
+            component_weight_total = sum((c.weight_percentage for c in components), Decimal('0.00'))
+            configuration_valid = component_weight_total == Decimal('100.00')
+            unconfirmed_count = 0
+        else:
+            use_term_registrations = term_curriculum_is_active(term, class_obj)
+            term_offering = None
+            class_subject = None
+            if use_term_registrations:
+                term_offering = get_term_offering(term, class_obj, subject)
+                if term_offering is None or not term_offering.is_assessed:
+                    raise ValidationError({
+                        "subject": "This subject is not an active assessed offering for the selected class and term."
+                    })
+            else:
+                class_subject = ClassSubject.objects.filter(
+                    academic_session=term.session,
+                    class_obj=class_obj,
+                    subject=subject,
+                    is_active=True,
+                    subject__is_active=True,
+                ).first()
+                if class_subject is None:
+                    raise ValidationError({"subject": "This subject is not active for the selected class and session."})
 
-        components = list(get_applicable_components(term.session, term, class_obj))
-        if not components:
-            raise ValidationError({
-                "detail": "No active assessment components are configured for this class and term."
-            })
+            components = list(get_applicable_components(term.session, term, class_obj))
+            if not components:
+                raise ValidationError({
+                    "detail": "No active assessment components are configured for this class and term."
+                })
 
-        component_weight_total = sum(
-            (component.weight_percentage for component in components),
-            Decimal("0.00"),
-        )
-        configuration_valid = component_weight_total == Decimal("100.00")
+            component_weight_total = sum(
+                (component.weight_percentage for component in components),
+                Decimal("0.00"),
+            )
+            configuration_valid = component_weight_total == Decimal("100.00")
 
-        enrollments_qs = StudentEnrollment.objects.filter(
-            academic_session=term.session,
-            class_obj=class_obj,
-            status__in=ACTIVE_ENROLLMENT_STATUSES,
-        ).select_related("student__user", "class_arm").order_by(
-            "student__last_name", "student__first_name", "student__middle_name"
-        )
-        if class_arm:
-            enrollments_qs = enrollments_qs.filter(class_arm=class_arm)
-        all_enrollments = list(enrollments_qs)
+            enrollments_qs = StudentEnrollment.objects.filter(
+                academic_session=term.session,
+                class_obj=class_obj,
+                status__in=ACTIVE_ENROLLMENT_STATUSES,
+            ).select_related("student__user", "class_arm").order_by(
+                "student__last_name", "student__first_name", "student__middle_name"
+            )
+            if class_arm:
+                enrollments_qs = enrollments_qs.filter(class_arm=class_arm)
+            all_enrollments = list(enrollments_qs)
 
-        if not all_enrollments:
-            raise ValidationError({"detail": "There are no active student enrolments in the selected class/arm."})
+            if not all_enrollments:
+                raise ValidationError({"detail": "There are no active student enrolments in the selected class/arm."})
 
-        unconfirmed_count = sum(
-            1 for enrollment in all_enrollments
-            if class_subject.is_available_for_track(enrollment.academic_track)
-            and (not enrollment.subjects_submitted or not enrollment.subjects_confirmed)
-        )
-
-        enrollment_ids = [row.id for row in all_enrollments]
-        registrations = StudentEnrollmentSubject.objects.filter(
-            student_enrollment_id__in=enrollment_ids,
-            class_subject=class_subject,
-        ).values_list("student_enrollment_id", flat=True)
-        registered_ids = set(registrations)
-
-        eligible_enrollments = [
-            enrollment for enrollment in all_enrollments
-            if enrollment.subjects_submitted
-            and enrollment.subjects_confirmed
-            and enrollment.id in registered_ids
-            and class_subject.is_available_for_track(enrollment.academic_track)
-        ]
-        if not eligible_enrollments:
-            raise ValidationError({
-                "detail": "No confirmed students are currently registered for this subject."
-            })
+            enrollment_ids = [row.id for row in all_enrollments]
+            if use_term_registrations:
+                registered_ids = get_confirmed_term_subject_enrollment_ids(
+                    term, class_obj, term_offering, enrollment_ids=enrollment_ids,
+                )
+                unconfirmed_ids = get_unconfirmed_term_subject_enrollment_ids(
+                    term, class_obj, term_offering, enrollment_ids=enrollment_ids,
+                )
+                unconfirmed_count = len(unconfirmed_ids)
+                eligible_enrollments = [
+                    enrollment for enrollment in all_enrollments
+                    if enrollment.id in registered_ids
+                ]
+            else:
+                unconfirmed_count = sum(
+                    1 for enrollment in all_enrollments
+                    if class_subject.is_available_for_track(enrollment.academic_track)
+                    and (not enrollment.subjects_submitted or not enrollment.subjects_confirmed)
+                )
+                registrations = StudentEnrollmentSubject.objects.filter(
+                    student_enrollment_id__in=enrollment_ids,
+                    class_subject=class_subject,
+                ).values_list("student_enrollment_id", flat=True)
+                registered_ids = set(registrations)
+                eligible_enrollments = [
+                    enrollment for enrollment in all_enrollments
+                    if enrollment.subjects_submitted
+                    and enrollment.subjects_confirmed
+                    and enrollment.id in registered_ids
+                    and class_subject.is_available_for_track(enrollment.academic_track)
+                ]
+            if not eligible_enrollments:
+                raise ValidationError({
+                    "detail": "No confirmed students are currently registered for this subject."
+                })
 
         eligible_ids = [row.id for row in eligible_enrollments]
         component_ids = [row.id for row in components]
@@ -327,7 +387,7 @@ class SubjectPerformanceAnalyticsView(APIView):
             raw_total = ca_total + exam_total
             remaining_weight = Decimal("100.00") - exempted_weight
             calculable = (
-                configuration_valid
+                (configuration_valid or historical)
                 and student_all_submitted
                 and not student_missing
                 and snapshot_weight_total == Decimal("100.00")
@@ -363,6 +423,19 @@ class SubjectPerformanceAnalyticsView(APIView):
                     grade = scale.grade_letter if scale else None
                     grade_point = scale.grade_point if scale else None
                     remark = scale.remark if scale else None
+
+            if historical and official and official.status in COMPUTED_RESULT_STATES:
+                result_status = official.status
+                result_source = "COMPUTED"
+                if not official.is_incomplete:
+                    total_score = official.total_score
+                    grade = official.grade
+                    grade_point = official.grade_point
+                    remark = official.remark
+                    ca_total = official.ca_total
+                    exam_total = official.exam_score
+                else:
+                    total_score = grade = grade_point = remark = None
 
             passed = total_score is not None and total_score >= pass_mark
             row_status = (
@@ -529,6 +602,7 @@ class SubjectPerformanceAnalyticsView(APIView):
             "data": {
                 "academic_context": {
                     "academic_term": str(term.id),
+                    "historical": historical,
                     "term_name": term.get_name_display() if hasattr(term, "get_name_display") else str(term),
                     "academic_session": str(term.session_id),
                     "session_name": term.session.name,

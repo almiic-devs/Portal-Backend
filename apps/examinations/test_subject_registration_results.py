@@ -1,13 +1,16 @@
 from datetime import date
 from decimal import Decimal
 
-from django.test import TestCase
+from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.exceptions import ValidationError
 from rest_framework.test import APIRequestFactory, force_authenticate
 
 from apps.accounts.models import Role, User
-from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassSubject, Subject
+from apps.academics.models import (
+    AcademicSession, AcademicTerm, Class, ClassSubject, Subject,
+    TermSubjectOffering, TermStudentRegistration, TermStudentSubject,
+)
 from apps.staff.models import Staff, TeacherAssignment
 from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
 
@@ -288,6 +291,83 @@ class SubjectRegistrationResultWorkflowTests(TestCase):
         self.assertEqual(summary_b.subjects_offered, 1)
         self.assertEqual(summary_a.average_score, Decimal('85.00'))
         self.assertEqual(summary_b.average_score, Decimal('70.00'))
+
+    def test_term_registration_drives_computation_and_approval_without_legacy_flags(self):
+        math_offering = TermSubjectOffering.objects.create(
+            academic_term=self.term, class_obj=self.class_obj, subject=self.math,
+            is_assessed=True, is_compulsory=True,
+        )
+        english_offering = TermSubjectOffering.objects.create(
+            academic_term=self.term, class_obj=self.class_obj, subject=self.english,
+            is_assessed=True, is_compulsory=False,
+        )
+        registrations = {}
+        for enrollment in (self.enrollment_a, self.enrollment_b):
+            enrollment.subjects_submitted = False
+            enrollment.subjects_confirmed = False
+            enrollment.save(update_fields=[
+                'subjects_submitted', 'subjects_confirmed', 'updated_at',
+            ])
+            registrations[enrollment.id] = TermStudentRegistration.objects.create(
+                academic_term=self.term,
+                student_enrollment=enrollment,
+                academic_track=enrollment.academic_track,
+                status=TermStudentRegistration.Status.CONFIRMED,
+            )
+            TermStudentSubject.objects.create(
+                registration=registrations[enrollment.id],
+                offering=math_offering,
+                is_compulsory_snapshot=True,
+            )
+        TermStudentSubject.objects.create(
+            registration=registrations[self.enrollment_a.id],
+            offering=english_offering,
+        )
+
+        self.create_score(self.enrollment_a, self.math, 80)
+        self.create_score(self.enrollment_a, self.english, 90)
+        self.create_score(self.enrollment_b, self.math, 70)
+
+        scope = f'{self.term.pk}:{self.class_obj.pk}'
+        with override_settings(DEBUG=True, TERM_SUBJECT_SCORE_ENTRY_SCOPES=[scope]):
+            summaries = compute_class_term_results(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=self.admin_user,
+            )
+            self.assertEqual(len(summaries), 2)
+            self.assertEqual(StudentResult.objects.filter(academic_term=self.term).count(), 3)
+            self.assertEqual(
+                set(StudentResult.objects.filter(
+                    student_enrollment=self.enrollment_a,
+                    academic_term=self.term,
+                ).values_list('subject_id', flat=True)),
+                {self.math.id, self.english.id},
+            )
+            self.assertEqual(
+                set(StudentResult.objects.filter(
+                    student_enrollment=self.enrollment_b,
+                    academic_term=self.term,
+                ).values_list('subject_id', flat=True)),
+                {self.math.id},
+            )
+
+            self.complete_report_card_details()
+            approved_count = transition_class_result_workflow(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                target_status=ResultWorkflowStatus.APPROVED,
+                user=self.admin_user,
+            )
+
+        self.assertEqual(approved_count, 2)
+        self.assertEqual(
+            StudentTermSummary.objects.filter(
+                academic_term=self.term,
+                status=ResultWorkflowStatus.APPROVED,
+            ).count(),
+            2,
+        )
 
     def test_result_approval_accepts_different_confirmed_subject_combinations(self):
         self.create_score(self.enrollment_a, self.math, 80)

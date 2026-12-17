@@ -726,9 +726,27 @@ def validate_enrollment_subject_selection(enrollment, requested_ids, for_submiss
     return applicable_by_subject, requested_ids
 
 
+def legacy_registration_is_read_only(enrollment):
+    from apps.academics.models import TermCurriculumRelease
+    return TermCurriculumRelease.objects.filter(
+        class_obj_id=enrollment.class_obj_id,
+        academic_term__session_id=enrollment.academic_session_id,
+        academic_term__is_current=True,
+    ).exists()
+
+
+def assert_legacy_registration_writable(enrollment):
+    if legacy_registration_is_read_only(enrollment):
+        raise ValidationError(
+            'The current class and term use independent term registrations. '
+            'Use the Term registrations workspace; legacy session records are read-only.'
+        )
+
+
 @transaction.atomic
 def update_enrollment_subject_selection(enrollment, subject_ids, admin_user=None, admin_override=False):
     """Save a draft selection or an administrator's post-submission correction."""
+    assert_legacy_registration_writable(enrollment)
     admin_override = admin_override or admin_user is not None
     from apps.examinations.models import (
         ResultWorkflowStatus,
@@ -857,6 +875,7 @@ def update_enrollment_subject_selection(enrollment, subject_ids, admin_user=None
 @transaction.atomic
 def submit_enrollment_subject_selection(enrollment, submitted_by=None):
     """Validate and lock a student/parent-submitted subject selection."""
+    assert_legacy_registration_writable(enrollment)
     if enrollment.subjects_submitted:
         raise ValidationError('This subject registration has already been submitted.')
     if enrollment.status not in [
@@ -879,6 +898,7 @@ def submit_enrollment_subject_selection(enrollment, submitted_by=None):
 @transaction.atomic
 def confirm_enrollment_subject_selection(enrollment, admin_user=None):
     """Administrator-confirm a valid submitted, draft or system-inherited combination."""
+    assert_legacy_registration_writable(enrollment)
     if enrollment.status not in [
         StudentEnrollment.EnrollmentStatus.ENROLLED,
         StudentEnrollment.EnrollmentStatus.REPEATING,

@@ -1,6 +1,7 @@
 from rest_framework import serializers
 from django.core.exceptions import ValidationError as DjangoValidationError
-from apps.academics.models import ClassSubject
+from apps.academics.models import ClassSubject, TermSubjectOffering
+from .term_subjects import term_curriculum_is_active, get_term_offering, get_confirmed_term_subject_enrollment_ids
 from apps.students.models import StudentEnrollmentSubject
 from .models import (
     Examination,
@@ -238,28 +239,26 @@ class StudentScoreSerializer(serializers.ModelSerializer):
                 'assessment_component': 'Assessment component is restricted to a different class.'
             })
 
-        class_subject = ClassSubject.objects.filter(
-            academic_session=enrollment.academic_session,
-            class_obj=enrollment.class_obj,
-            subject=subject,
-            is_active=True,
-            subject__is_active=True,
-        ).first()
-        if class_subject is None or not class_subject.is_available_for_track(enrollment.academic_track):
-            raise serializers.ValidationError({
-                'subject': 'The selected subject is not available for the student\'s academic track.'
-            })
-        if not enrollment.subjects_submitted or not enrollment.subjects_confirmed:
-            raise serializers.ValidationError({
-                'student_enrollment': 'The student subject registration must be submitted and administrator-confirmed before score entry.'
-            })
-        if not StudentEnrollmentSubject.objects.filter(
-            student_enrollment=enrollment,
-            class_subject=class_subject,
-        ).exists():
-            raise serializers.ValidationError({
-                'student_enrollment': 'The student is not registered for this subject.'
-            })
+        if term_curriculum_is_active(academic_term, enrollment.class_obj):
+            offering = get_term_offering(academic_term, enrollment.class_obj, subject)
+            if offering is None or not offering.is_assessed:
+                raise serializers.ValidationError({'subject': 'The subject is not offered and assessed for this class and term.'})
+            eligible_ids = get_confirmed_term_subject_enrollment_ids(
+                academic_term, enrollment.class_obj, offering, enrollment_ids=[enrollment.id],
+            )
+            if enrollment.id not in eligible_ids:
+                raise serializers.ValidationError({'student_enrollment': 'The student does not have a confirmed registration for this subject in the selected term.'})
+        else:
+            class_subject = ClassSubject.objects.filter(
+                academic_session=enrollment.academic_session, class_obj=enrollment.class_obj,
+                subject=subject, is_active=True, subject__is_active=True,
+            ).first()
+            if class_subject is None or not class_subject.is_available_for_track(enrollment.academic_track):
+                raise serializers.ValidationError({'subject': 'The selected subject is not available for the student\'s academic track.'})
+            if not enrollment.subjects_submitted or not enrollment.subjects_confirmed:
+                raise serializers.ValidationError({'student_enrollment': 'The student subject registration must be submitted and administrator-confirmed before score entry.'})
+            if not StudentEnrollmentSubject.objects.filter(student_enrollment=enrollment, class_subject=class_subject).exists():
+                raise serializers.ValidationError({'student_enrollment': 'The student is not registered for this subject.'})
 
         if instance.score is not None:
             maximum_allowed = instance.max_score_snapshot or component.maximum_score

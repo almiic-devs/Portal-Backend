@@ -96,6 +96,9 @@ class StaffScoreSheetAccessTests(TestCase):
         self.assertEqual(response.data['data']['rows'][0]['student_enrollment'], str(self.enrollment.id))
 
     def test_score_sheet_excludes_students_without_confirmed_track_subject_registration(self):
+        # Track restrictions apply to Senior Secondary, not the common JSS curriculum.
+        self.class_obj.education_level = Class.EducationLevel.SENIOR_SECONDARY
+        self.class_obj.save(update_fields=['education_level'])
         # Restrict Mathematics to the other tracks before enrolling a Science student.
         class_subject = ClassSubject.objects.get(
             academic_session=self.session,

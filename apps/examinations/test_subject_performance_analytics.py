@@ -3,10 +3,13 @@ from decimal import Decimal
 
 from django.utils import timezone
 from rest_framework.test import APIRequestFactory, force_authenticate
-from django.test import TestCase
+from django.test import TestCase, override_settings
 
 from apps.accounts.models import Role, User
-from apps.academics.models import AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject
+from apps.academics.models import (
+    AcademicSession, AcademicTerm, Class, ClassArm, ClassSubject, Subject,
+    TermSubjectOffering, TermStudentRegistration, TermStudentSubject,
+)
 from apps.staff.models import Staff, TeacherAssignment
 from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
 from .models import AssessmentCategory, AssessmentComponent, GradingScale, StudentScore
@@ -202,6 +205,40 @@ class SubjectPerformanceAnalyticsTests(TestCase):
         )
         self.assertTrue(data["workflow"]["is_fully_submitted"])
         self.assertEqual(data["workflow"]["stage"], "SUBMITTED")
+
+    def test_term_gradebook_uses_confirmed_term_registration_without_legacy_flags(self):
+        offering = TermSubjectOffering.objects.create(
+            academic_term=self.term, class_obj=self.class_obj, subject=self.subject,
+            is_assessed=True, is_compulsory=True,
+        )
+        for enrollment in (self.student_a, self.student_b):
+            StudentEnrollment.objects.filter(pk=enrollment.pk).update(
+                subjects_submitted=False, subjects_confirmed=False,
+            )
+            registration = TermStudentRegistration.objects.create(
+                academic_term=self.term,
+                student_enrollment=enrollment,
+                academic_track=enrollment.academic_track,
+                status=TermStudentRegistration.Status.CONFIRMED,
+            )
+            TermStudentSubject.objects.create(
+                registration=registration, offering=offering,
+                is_compulsory_snapshot=True,
+            )
+
+        scope = f'{self.term.pk}:{self.class_obj.pk}'
+        with override_settings(DEBUG=True, TERM_SUBJECT_SCORE_ENTRY_SCOPES=[scope]):
+            response = self.request_gradebook(arm=self.arm_a)
+
+        self.assertEqual(response.status_code, 200, response.data)
+        data = response.data["data"]
+        self.assertEqual(data["summary"]["registered_students"], 2)
+        self.assertEqual(data["summary"]["complete_students"], 2)
+        self.assertEqual(
+            {row["admission_number"] for row in data["students"]},
+            {"STU-ANALYTICS-A", "STU-ANALYTICS-B"},
+        )
+        self.assertEqual(data["workflow"]["unconfirmed_enrollments"], 0)
 
     def test_teacher_cannot_request_another_arm(self):
         response = self.request_gradebook(arm=self.arm_b)

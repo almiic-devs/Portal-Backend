@@ -10,7 +10,8 @@ from rest_framework.test import APIClient
 from apps.accounts.models import User
 from apps.academics.models import (
     AcademicSession, AcademicTerm, Class, ClassSubject, Subject,
-    StagedTermRegistration, TermRegistrationPreparation,
+    StagedTermRegistration, TermRegistrationPreparation, TermStudentRegistration,
+    TermStudentSubject, TermSubjectOffering,
 )
 from apps.examinations.models import AssessmentComponent, StudentResult, StudentScore, StudentTermSummary
 from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
@@ -35,6 +36,7 @@ class TermRegistrationPreparationTests(TestCase):
         self.client.force_authenticate(self.admin)
         self.draft_url = reverse('academics:term-curriculum-draft')
         self.url = reverse('academics:term-registration-preparation')
+        self.activation_url = reverse('academics:term-registration-activation')
         self.enrollment = self.enroll('STAGE-STUDENT')
         StudentEnrollmentSubject.objects.create(student_enrollment=self.enrollment, class_subject=self.french)
         StudentEnrollment.objects.filter(pk=self.enrollment.pk).update(subjects_confirmed=True, subjects_submitted=True)
@@ -79,7 +81,7 @@ class TermRegistrationPreparationTests(TestCase):
         return self.client.put(self.url, {**self.scope(), 'draft_revision': revision, 'enrollment': row['enrollment'], 'revision': row['revision'], 'selected_subjects': subjects}, format='json')
 
     def test_get_read_only_then_prepare_without_mutating_session_or_score(self):
-        component = AssessmentComponent.objects.create(academic_session=self.session, academic_term=self.first, class_obj=self.class_obj, code='CA1', name='CA1')
+        component = AssessmentComponent.objects.create(academic_session=self.session, academic_term=self.first, class_obj=self.class_obj, code='CA1', name='CA1', weight_percentage=Decimal('10.00'))
         score = StudentScore.objects.create(student_enrollment=self.enrollment, academic_term=self.first, subject=self.maths.subject, assessment_component=component, score=Decimal('8.00'), status='SUBMITTED')
         result = StudentResult.objects.create(student_enrollment=self.enrollment, academic_term=self.first, subject=self.maths.subject, total_score=Decimal('80.00'), status='PUBLISHED')
         summary = StudentTermSummary.objects.create(student_enrollment=self.enrollment, academic_term=self.first, status='PUBLISHED', average_score=Decimal('80.00'))
@@ -111,6 +113,52 @@ class TermRegistrationPreparationTests(TestCase):
         self.assertEqual(summary.status, 'PUBLISHED')
         self.assertEqual(summary.average_score, Decimal('80.00'))
         self.assertEqual(StagedTermRegistration.objects.count(), 1)
+
+    def test_activation_promotes_confirmed_staging_without_touching_legacy_or_scores(self):
+        component = AssessmentComponent.objects.create(academic_session=self.session, academic_term=self.first, class_obj=self.class_obj, code='CA1', name='CA1', weight_percentage=Decimal('10.00'))
+        score = StudentScore.objects.create(student_enrollment=self.enrollment, academic_term=self.first, subject=self.maths.subject, assessment_component=component, score=Decimal('8.00'), status='SUBMITTED')
+        self.enrollment.refresh_from_db()
+        legacy_before = list(self.enrollment.subject_registrations.values_list('id', 'class_subject_id'))
+        legacy_confirmation_before = (
+            self.enrollment.subjects_submitted,
+            self.enrollment.subjects_confirmed,
+        )
+        revision = self.save_draft()
+        prepared = self.generate(revision)
+        row = prepared.data['students'][0]
+        selected = [str(link.subject_id) for link in (self.maths, self.tech, self.french)]
+        confirmed = self.confirm(revision, row, selected)
+        self.assertEqual(confirmed.status_code, 200, confirmed.data)
+        activated = self.client.post(self.activation_url, {**self.scope(), 'draft_revision': revision}, format='json')
+        self.assertEqual(activated.status_code, 201, activated.data)
+        self.assertTrue(activated.data['activated'])
+        self.assertEqual(TermSubjectOffering.objects.filter(academic_term=self.second, class_obj=self.class_obj).count(), 4)
+        live = TermStudentRegistration.objects.get(academic_term=self.second, student_enrollment=self.enrollment)
+        self.assertEqual(live.status, TermStudentRegistration.Status.CONFIRMED)
+        self.assertEqual(set(live.subjects.values_list('offering__subject_id', flat=True)), {self.maths.subject_id, self.tech.subject_id, self.french.subject_id})
+        self.assertEqual(live.subjects.count(), 3)
+        self.assertEqual(list(self.enrollment.subject_registrations.values_list('id', 'class_subject_id')), legacy_before)
+        score.refresh_from_db()
+        self.assertEqual(score.score, Decimal('8.00'))
+        self.assertEqual(score.status, 'SUBMITTED')
+        self.enrollment.refresh_from_db()
+        self.assertEqual(
+            (self.enrollment.subjects_submitted, self.enrollment.subjects_confirmed),
+            legacy_confirmation_before,
+            'Term activation must not alter legacy session-level confirmation flags.',
+        )
+        blocked_edit = self.confirm(revision, confirmed.data['students'][0], selected)
+        self.assertEqual(blocked_edit.status_code, 409)
+        blocked_refresh = self.generate(revision)
+        self.assertEqual(blocked_refresh.status_code, 409)
+
+    def test_activation_requires_every_student_to_be_confirmed(self):
+        revision = self.save_draft()
+        self.generate(revision)
+        response = self.client.post(self.activation_url, {**self.scope(), 'draft_revision': revision}, format='json')
+        self.assertEqual(response.status_code, 409)
+        self.assertFalse(TermStudentRegistration.objects.filter(academic_term=self.second).exists())
+        self.assertFalse(TermSubjectOffering.objects.filter(academic_term=self.second).exists())
 
     def test_current_or_assessed_term_cannot_prepare(self):
         revision = self.save_draft(self.first)
@@ -161,7 +209,7 @@ class TermRegistrationPreparationTests(TestCase):
         row = response.data['students'][0]
         self.assertEqual(row['state'], 'READY')
         self.assertEqual(set(row['selected_subjects']), {str(self.maths.subject_id), str(self.tech.subject_id)})
-        component = AssessmentComponent.objects.create(academic_session=self.session, academic_term=self.second, class_obj=self.class_obj, code='CA1', name='CA1')
+        component = AssessmentComponent.objects.create(academic_session=self.session, academic_term=self.second, class_obj=self.class_obj, code='CA1', name='CA1', weight_percentage=Decimal('10.00'))
         StudentScore.objects.create(student_enrollment=self.enrollment, academic_term=self.second, subject=self.maths.subject, assessment_component=component, score=Decimal('5.00'), status='DRAFT')
         self.assertEqual(self.generate(revision).status_code, 409)
         self.assertEqual(self.confirm(revision, row, row['selected_subjects']).status_code, 409)

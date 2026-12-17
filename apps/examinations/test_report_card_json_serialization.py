@@ -34,7 +34,7 @@ class ReportCardJsonMediaSerializationTests(SimpleTestCase):
 
         with patch(
             "apps.examinations.views.StudentTermSummaryViewSet.get_object",
-            return_value=object(),
+            return_value=SimpleNamespace(status="UNDER_REVIEW", published_at=None),
         ), patch(
             "apps.examinations.views.build_report_card_payload",
             return_value=payload,

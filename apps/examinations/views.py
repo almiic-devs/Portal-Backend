@@ -26,7 +26,12 @@ from apps.accounts.permissions import IsAdminOrSuperAdmin
 from apps.audit.models import AuditAction, AuditCategory
 from apps.audit.services import log_audit_event
 from apps.accounts.role_utils import has_role, has_any_role
-from apps.academics.models import AcademicTerm, Class, ClassArm, Subject
+from apps.academics.models import AcademicTerm, Class, ClassArm, Subject, ClassSubject
+from .term_subjects import (
+    term_curriculum_is_active, get_term_offering,
+    get_confirmed_term_subject_enrollment_ids,
+    get_unconfirmed_term_subject_enrollment_ids,
+)
 from apps.students.models import StudentGuardian, StudentEnrollment, StudentEnrollmentSubject
 from apps.staff.models import TeacherAssignment
 from .models import (
@@ -289,7 +294,11 @@ class AssessmentComponentViewSet(viewsets.ModelViewSet):
         verify_teacher_subject_authority(
             request.user, academic_term.session, class_obj, subject, class_arm
         )
-        if not class_obj.class_subjects.filter(academic_session=academic_term.session, subject=subject, is_active=True, subject__is_active=True).exists():
+        if term_curriculum_is_active(academic_term, class_obj):
+            offering = get_term_offering(academic_term, class_obj, subject)
+            if offering is None or not offering.is_assessed:
+                raise ValidationError({'subject': 'The selected subject is not offered and assessed for this class and term.'})
+        elif not class_obj.class_subjects.filter(academic_session=academic_term.session, subject=subject, is_active=True, subject__is_active=True).exists():
             raise ValidationError({'subject': 'The selected subject is not active for this class.'})
 
         components = get_applicable_components(
@@ -489,14 +498,21 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             academic_term.session, academic_term, class_obj
         ).filter(pk=component.pk).exists():
             raise ValidationError({"assessment_component": "Component is not active for this class and term."})
-        class_subject = class_obj.class_subjects.filter(
-            academic_session=academic_term.session,
-            subject=subject,
-            is_active=True,
-            subject__is_active=True,
-        ).first()
-        if class_subject is None:
-            raise ValidationError({"subject": "The selected subject is not active for this class."})
+        use_term_registrations = term_curriculum_is_active(academic_term, class_obj)
+        term_offering = get_term_offering(academic_term, class_obj, subject) if use_term_registrations else None
+        class_subject = None
+        if use_term_registrations:
+            if term_offering is None:
+                raise ValidationError({"subject": "The selected subject is not offered for this class and term."})
+            if not term_offering.is_assessed:
+                raise ValidationError({"subject": "This subject is not enabled for assessment in the selected term."})
+        else:
+            class_subject = class_obj.class_subjects.filter(
+                academic_session=academic_term.session, subject=subject,
+                is_active=True, subject__is_active=True,
+            ).first()
+            if class_subject is None:
+                raise ValidationError({"subject": "The selected subject is not active for this class."})
 
         verify_teacher_subject_authority(
             request.user, academic_term.session, class_obj, subject, class_arm
@@ -523,36 +539,37 @@ class StudentScoreViewSet(viewsets.ModelViewSet):
             enrollments = enrollments.filter(class_arm=class_arm)
 
         all_enrollment_rows = list(enrollments)
-        unconfirmed_enrollment_count = sum(
-            1 for enrollment in all_enrollment_rows
-            if class_subject.is_available_for_track(enrollment.academic_track)
-            and (not enrollment.subjects_submitted or not enrollment.subjects_confirmed)
-        )
-        subject_registrations = StudentEnrollmentSubject.objects.filter(
-            student_enrollment_id__in=[row.id for row in all_enrollment_rows],
-            class_subject__academic_session=academic_term.session,
-            class_subject__class_obj=class_obj,
-            class_subject__subject=subject,
-            class_subject__is_active=True,
-            class_subject__subject__is_active=True,
-        ).select_related('class_subject__subject')
-        track_by_enrollment = {
-            enrollment.id: enrollment.academic_track
-            for enrollment in all_enrollment_rows
-        }
-        registered_enrollment_ids = {
-            registration.student_enrollment_id
-            for registration in subject_registrations
-            if registration.class_subject.is_available_for_track(
-                track_by_enrollment.get(registration.student_enrollment_id)
+        if use_term_registrations:
+            scoped_ids = [row.id for row in all_enrollment_rows]
+            unconfirmed_ids = get_unconfirmed_term_subject_enrollment_ids(
+                academic_term, class_obj, term_offering, enrollment_ids=scoped_ids,
             )
-        }
-        enrollment_rows = [
-            enrollment for enrollment in all_enrollment_rows
-            if enrollment.subjects_submitted
-            and enrollment.subjects_confirmed
-            and enrollment.id in registered_enrollment_ids
-        ]
+            registered_enrollment_ids = get_confirmed_term_subject_enrollment_ids(
+                academic_term, class_obj, term_offering, enrollment_ids=scoped_ids,
+            )
+            unconfirmed_enrollment_count = len(unconfirmed_ids)
+            enrollment_rows = [row for row in all_enrollment_rows
+                               if row.id in registered_enrollment_ids]
+        else:
+            unconfirmed_enrollment_count = sum(
+                1 for enrollment in all_enrollment_rows
+                if class_subject.is_available_for_track(enrollment.academic_track)
+                and (not enrollment.subjects_submitted or not enrollment.subjects_confirmed)
+            )
+            subject_registrations = StudentEnrollmentSubject.objects.filter(
+                student_enrollment_id__in=[row.id for row in all_enrollment_rows],
+                class_subject__academic_session=academic_term.session,
+                class_subject__class_obj=class_obj, class_subject__subject=subject,
+                class_subject__is_active=True, class_subject__subject__is_active=True,
+            ).select_related('class_subject__subject')
+            track_by_enrollment = {enrollment.id: enrollment.academic_track for enrollment in all_enrollment_rows}
+            registered_enrollment_ids = {
+                registration.student_enrollment_id for registration in subject_registrations
+                if registration.class_subject.is_available_for_track(track_by_enrollment.get(registration.student_enrollment_id))
+            }
+            enrollment_rows = [enrollment for enrollment in all_enrollment_rows
+                               if enrollment.subjects_submitted and enrollment.subjects_confirmed
+                               and enrollment.id in registered_enrollment_ids]
         # Only retrieve saved marks for confirmed students registered for this
         # subject and eligible under the selected track's curriculum.
         existing_scores_qs = StudentScore.objects.filter(
@@ -1842,6 +1859,9 @@ class ResultPublicationHoldViewSet(viewsets.ModelViewSet):
         session_name = (request.query_params.get('academic_session_name') or '').strip()
         if session_name:
             holds = holds.filter(academic_term__session__name__iexact=session_name)
+        term_id = _validated_uuid_query_param(request, 'academic_term', required=False)
+        if term_id:
+            holds = holds.filter(academic_term_id=term_id)
 
         results = [{
             'id': str(hold.pk),

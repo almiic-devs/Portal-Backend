@@ -6,7 +6,7 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
-from .models import AcademicTerm, Class, ClassSessionCurriculum, ClassSubject, TermCurriculumDraft
+from .models import AcademicTerm, Class, ClassSessionCurriculum, ClassSubject, TermCurriculumDraft, TermCurriculumRelease, TermSubjectOffering, TermRegistrationPreparation
 from .term_curriculum import TRACKS, available_tracks, curriculum_summary
 
 
@@ -102,6 +102,19 @@ def _scope(data, *, lock=False):
     return class_obj, term
 
 
+def _curriculum_locked(class_obj, term):
+    if TermCurriculumRelease.objects.filter(academic_term=term, class_obj=class_obj).exists():
+        return True
+    # A Phase 2 preparation that has already been promoted must not be
+    # replaced by an unrelated revision, even before production release.
+    return (
+        TermSubjectOffering.objects.filter(academic_term=term, class_obj=class_obj).exists()
+        and TermRegistrationPreparation.objects.filter(
+            draft__academic_term=term, draft__class_obj=class_obj,
+        ).exists()
+    )
+
+
 def _response(class_obj, term, draft, source):
     from apps.students.models import StudentEnrollment
     from apps.examinations.models import StudentScore, StudentResult, StudentTermSummary
@@ -159,8 +172,9 @@ def _response(class_obj, term, draft, source):
         'revision': draft.revision if draft else 0,
         'status': 'DRAFT' if draft else 'NOT_SAVED',
         'updated_at': draft.updated_at.isoformat() if draft else None,
-        'live_curriculum': 'SESSION',
+        'live_curriculum': 'TERM' if TermCurriculumRelease.objects.filter(academic_term=term, class_obj=class_obj).exists() else 'SESSION',
         'has_assessment_records': has_assessment_records,
+        'curriculum_locked': _curriculum_locked(class_obj, term),
         'minimum_subject_count': minimum,
         'minimum_subjects_by_track': overrides,
         'relevant_tracks': relevant_tracks,
@@ -186,6 +200,11 @@ class TermCurriculumDraftView(APIView):
         serializer.is_valid(raise_exception=True)
         data = serializer.validated_data
         class_obj, term = _scope(data, lock=True)
+        if _curriculum_locked(class_obj, term):
+            return Response(
+                {'detail': 'This class and term curriculum has been prepared in the term tables or released; its plan is locked.'},
+                status=status.HTTP_409_CONFLICT,
+            )
         draft = TermCurriculumDraft.objects.select_for_update().filter(
             class_obj=class_obj, academic_term=term,
         ).first()

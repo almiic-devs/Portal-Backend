@@ -7,7 +7,7 @@ from drf_spectacular.utils import extend_schema
 from django_filters.rest_framework import DjangoFilterBackend
 from django.db import transaction
 from django.db.models.deletion import ProtectedError
-from django.db.models import Q, Prefetch
+from django.db.models import Exists, OuterRef, Q, Prefetch
 from decimal import Decimal, ROUND_HALF_UP
 from collections import defaultdict
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -891,7 +891,9 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_update(self, serializer):
-        enrollment = serializer.instance
+        # Share the enrollment lock with live term registration mutations.
+        enrollment = StudentEnrollment.objects.select_for_update().get(pk=serializer.instance.pk)
+        serializer.instance = enrollment
         student = serializer.validated_data.get('student', enrollment.student)
         assert_can_edit_user_profile(self.request.user, student.user)
         next_class = serializer.validated_data.get('class_obj', enrollment.class_obj)
@@ -914,6 +916,12 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             if has_history:
                 raise ValidationError(
                     'The class or academic session cannot be changed after scores or results exist. Create a new session enrollment or correct the historical records first.'
+                )
+            from apps.academics.models import TermStudentRegistration
+            if TermStudentRegistration.objects.filter(student_enrollment=enrollment).exists():
+                raise ValidationError(
+                    'The class, session or academic track cannot be changed while independent term registrations exist. '
+                    'Review the term records with the administrator; no registration or score was changed.'
                 )
             enrollment.subject_registrations.all().delete()
             updated = serializer.save(
@@ -957,6 +965,7 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         is_admin = request.user.is_superuser or request.user.roles.filter(name__in=['ADMIN', 'SUPER_ADMIN']).exists()
         if request.method == 'GET':
             from apps.academics.models import ClassSubject
+            from .services import legacy_registration_is_read_only
             selected_ids = set(
                 enrollment.subject_registrations.values_list(
                     'class_subject__subject_id', flat=True
@@ -973,6 +982,7 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             minimum_subject_count = enrollment.class_obj.get_minimum_subject_count(enrollment.academic_track, enrollment.academic_session)
             return Response({
                 'enrollment_id': str(enrollment.id),
+                'legacy_read_only': legacy_registration_is_read_only(enrollment),
                 'academic_track': enrollment.academic_track,
                 'minimum_subject_count': minimum_subject_count,
                 'subjects_submitted': enrollment.subjects_submitted,
@@ -1126,7 +1136,7 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
     )
     def subject_approval_queue(self, request):
         """Return every active, unconfirmed registration, including inherited subjects."""
-        from apps.academics.models import ClassSubject
+        from apps.academics.models import ClassSubject, TermCurriculumRelease
 
         active_statuses = [
             StudentEnrollment.EnrollmentStatus.ENROLLED,
@@ -1135,7 +1145,11 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
         queryset = self.get_queryset().filter(
             status__in=active_statuses,
             subjects_confirmed=False,
-        )
+        ).exclude(Exists(TermCurriculumRelease.objects.filter(
+            academic_term__is_current=True,
+            academic_term__session_id=OuterRef('academic_session_id'),
+            class_obj_id=OuterRef('class_obj_id'),
+        )))
         for param, field in (
             ('academic_session', 'academic_session_id'),
             ('class_obj', 'class_obj_id'),
@@ -1302,7 +1316,10 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
             if not request.data.get('academic_session'):
                 raise ValidationError({'academic_session': 'Select an academic session before bulk confirmation.'})
         confirmed_ids, exceptions = [], []
-        for enrollment in queryset.select_for_update().select_related('student', 'academic_session'):
+        # This queryset also joins nullable academic_term and class_arm relations.
+        # PostgreSQL rejects FOR UPDATE on the nullable side of an outer join.
+        # Lock the enrollment rows themselves without locking joined relations.
+        for enrollment in queryset.select_for_update(of=('self',)).select_related('student', 'academic_session'):
             selected_ids = list(enrollment.subject_registrations.values_list('class_subject__subject_id', flat=True))
             try:
                 validate_enrollment_subject_selection(enrollment, selected_ids, for_submission=True)
@@ -1317,7 +1334,15 @@ class StudentEnrollmentViewSet(viewsets.ModelViewSet):
                     'errors': list(getattr(exc, 'messages', [])),
                 })
                 continue
-            confirm_enrollment_subject_selection(enrollment, admin_user=request.user)
+            try:
+                confirm_enrollment_subject_selection(enrollment, admin_user=request.user)
+            except DjangoValidationError as exc:
+                exceptions.append({
+                    'enrollment_id': str(enrollment.id), 'student': str(enrollment.student),
+                    'registration_source': 'ADMIN_REVIEW_REQUIRED',
+                    'errors': list(exc.messages),
+                })
+                continue
             confirmed_ids.append(str(enrollment.id))
         return Response({
             'success': True,

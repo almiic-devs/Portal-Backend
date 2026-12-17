@@ -116,10 +116,10 @@ class ReportCardStampTests(SimpleTestCase):
         exam_stamp = _report_card_exam_stamp_bytes()
         watermark = _report_card_watermark_bytes()
 
-        self.assertTrue(logo and logo.startswith(b"\\xff\\xd8"))
-        self.assertTrue(principal_stamp and principal_stamp.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
-        self.assertTrue(exam_stamp and exam_stamp.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
-        self.assertTrue(watermark and watermark.startswith(b"\\x89PNG\\r\\n\\x1a\\n"))
+        self.assertTrue(logo and logo.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(principal_stamp and principal_stamp.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(exam_stamp and exam_stamp.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertTrue(watermark and watermark.startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_colour_report_card_pdf_renders_with_stamp_and_multiple_subjects(self):
         response = generate_report_card_pdf_response(

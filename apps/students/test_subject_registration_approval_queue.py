@@ -31,7 +31,7 @@ class AdminSubjectRegistrationApprovalQueueTests(TestCase):
 
         self.valid_class = Class.objects.create(
             name="SS1 Inherited Approval",
-            code="SS1-INHERITED-APPROVAL",
+            code="SS1-INHERITED-APP",
             education_level=Class.EducationLevel.SENIOR_SECONDARY,
             minimum_subject_count=1,
         )

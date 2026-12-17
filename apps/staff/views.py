@@ -433,17 +433,14 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_403_FORBIDDEN,
             )
 
+        include_history = request.query_params.get('include_history') == '1'
         assignments = TeacherAssignment.objects.filter(
             staff_id=request.user.staff_profile.pk,
             staff__user__is_active=True,
             is_active=True,
             assignment_type=TeacherAssignment.AssignmentType.SUBJECT_TEACHER,
             subject__isnull=False,
-            subject__is_active=True,
-            class_obj__is_active=True,
             academic_session__isnull=False,
-        ).filter(
-            Q(class_arm__isnull=True) | Q(class_arm__is_active=True)
         ).select_related(
             'staff__user', 'academic_session', 'class_obj', 'class_arm', 'subject'
         ).order_by(
@@ -451,8 +448,32 @@ class TeacherAssignmentViewSet(viewsets.ModelViewSet):
             'class_arm__name', 'subject__name',
         )
 
-        serializer = TeacherAssignmentListSerializer(assignments, many=True)
-        return Response(serializer.data, status=status.HTTP_200_OK)
+        if not include_history:
+            assignments = assignments.filter(
+                subject__is_active=True, class_obj__is_active=True,
+            ).filter(Q(class_arm__isnull=True) | Q(class_arm__is_active=True))
+
+        # Keep the assignment records session-scoped. Only the explicitly
+        # selected, DEBUG-only pilot can restrict their available term options.
+        # Older clients can ignore this additive field; the assessment and
+        # gradebook endpoints still enforce the same offering check themselves.
+        from apps.examinations.term_subjects import unavailable_score_entry_terms
+        assignments = list(assignments)
+        history = {}
+        if include_history:
+            from apps.examinations.gradebook_history import historical_gradebook_terms
+            history = historical_gradebook_terms(assignments)
+        def live_available(a):
+            return a.class_obj.is_active and a.subject.is_active and (not a.class_arm_id or a.class_arm.is_active)
+        assignments = [a for a in assignments if live_available(a) or history.get(a.pk)]
+        unavailable = unavailable_score_entry_terms(assignments)
+        payload = TeacherAssignmentListSerializer(assignments, many=True).data
+        for row, assignment in zip(payload, assignments):
+            row['unavailable_score_entry_term_ids'] = unavailable[assignment.pk]
+            if include_history:
+                row['historical_gradebook_term_ids'] = history.get(assignment.pk, [])
+                row['historical_only'] = not live_available(assignment)
+        return Response(payload, status=status.HTTP_200_OK)
 
     def get_queryset(self):
         user = self.request.user
