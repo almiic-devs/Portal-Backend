@@ -15,6 +15,7 @@ from .views import (
 from .monitoring_views import ScoreSubmissionMonitorView
 from .public_verification_views import PublicReportCardVerificationView
 from .subject_performance_views import SubjectPerformanceAnalyticsView
+from .views import ResultProcessingJobStartView, ResultProcessingJobStatusView, ResultProcessingJobNextBatchView
 
 router = DefaultRouter()
 router.register(r'exams', ExaminationViewSet, basename='examination')
@@ -31,6 +32,9 @@ router.register(r'publication-holds', ResultPublicationHoldViewSet, basename='re
 app_name = 'examinations'
 
 urlpatterns = [
+    path('result-processing/jobs/', ResultProcessingJobStartView.as_view(), name='result-processing-job-start'),
+    path('result-processing/jobs/<uuid:job_id>/', ResultProcessingJobStatusView.as_view(), name='result-processing-job-status'),
+    path('result-processing/jobs/<uuid:job_id>/process-next/', ResultProcessingJobNextBatchView.as_view(), name='result-processing-job-next'),
     path('scores/submission-monitor/', ScoreSubmissionMonitorView.as_view(), name='score-submission-monitor'),
     path('scores/subject-gradebook/', SubjectPerformanceAnalyticsView.as_view(), name='subject-performance-gradebook'),
     path('public/verify-result/', PublicReportCardVerificationView.as_view(), name='public-report-card-verify-serial'),

@@ -3,6 +3,7 @@ from rest_framework import viewsets, permissions, status, mixins
 from rest_framework.exceptions import MethodNotAllowed, ValidationError
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.views import APIView
 from rest_framework.pagination import PageNumberPagination
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
@@ -23,6 +24,7 @@ from drf_spectacular.utils import (
 from drf_spectacular.types import OpenApiTypes
 
 from apps.accounts.permissions import IsAdminOrSuperAdmin
+from apps.accounts.profile_permissions import is_super_admin_account
 from apps.audit.models import AuditAction, AuditCategory
 from apps.audit.services import log_audit_event
 from apps.accounts.role_utils import has_role, has_any_role
@@ -46,6 +48,7 @@ from .models import (
     ScoreCorrectionRequest,
     ResultWorkflowStatus,
     ResultPublicationHold,
+    ResultPublicationWithdrawal,
 )
 from .serializers import (
     ExaminationSerializer,
@@ -114,6 +117,8 @@ from .services import (
     approve_score_correction_request,
     reject_score_correction_request,
     lock_class_result_scope_for_score_change,
+    finalize_batched_class_term_results,
+    notify_class_result_publication,
 )
 from .report_card_constants import AFFECTIVE_TRAITS, PSYCHOMOTOR_TRAITS
 from .report_card_utils import report_card_details_complete
@@ -967,10 +972,18 @@ class StudentResultViewSet(viewsets.ReadOnlyModelViewSet):
                 academic_term_id=OuterRef('academic_term_id'),
                 status=ResultPublicationHold.Status.ACTIVE,
             )
-            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
+            active_withdrawals = ResultPublicationWithdrawal.objects.filter(
+                academic_term_id=OuterRef('academic_term_id'),
+                class_obj_id=OuterRef('student_enrollment__class_obj_id'), is_active=True,
+            ).filter(class_arm_id=OuterRef('student_enrollment__class_arm_id'))
+            return qs.annotate(
+                _has_active_publication_hold=Exists(active_holds),
+                _has_active_result_withdrawal=Exists(active_withdrawals),
+            ).filter(
                 student_enrollment__student=user.student_profile,
                 status__in=published_states,
                 _has_active_publication_hold=False,
+                _has_active_result_withdrawal=False,
             )
 
         if has_role(user, 'PARENT'):
@@ -980,10 +993,18 @@ class StudentResultViewSet(viewsets.ReadOnlyModelViewSet):
                 academic_term_id=OuterRef('academic_term_id'),
                 status=ResultPublicationHold.Status.ACTIVE,
             )
-            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
+            active_withdrawals = ResultPublicationWithdrawal.objects.filter(
+                academic_term_id=OuterRef('academic_term_id'),
+                class_obj_id=OuterRef('student_enrollment__class_obj_id'), is_active=True,
+            ).filter(class_arm_id=OuterRef('student_enrollment__class_arm_id'))
+            return qs.annotate(
+                _has_active_publication_hold=Exists(active_holds),
+                _has_active_result_withdrawal=Exists(active_withdrawals),
+            ).filter(
                 student_enrollment__student_id__in=linked_students,
                 status__in=published_states,
                 _has_active_publication_hold=False,
+                _has_active_result_withdrawal=False,
             )
 
         return qs.none()
@@ -1078,10 +1099,18 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                 academic_term_id=OuterRef('academic_term_id'),
                 status=ResultPublicationHold.Status.ACTIVE,
             )
-            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
+            active_withdrawals = ResultPublicationWithdrawal.objects.filter(
+                academic_term_id=OuterRef('academic_term_id'),
+                class_obj_id=OuterRef('student_enrollment__class_obj_id'), is_active=True,
+            ).filter(class_arm_id=OuterRef('student_enrollment__class_arm_id'))
+            return qs.annotate(
+                _has_active_publication_hold=Exists(active_holds),
+                _has_active_result_withdrawal=Exists(active_withdrawals),
+            ).filter(
                 student_enrollment__student=user.student_profile,
                 status__in=published_states,
                 _has_active_publication_hold=False,
+                _has_active_result_withdrawal=False,
             )
 
         if has_role(user, 'PARENT'):
@@ -1091,10 +1120,18 @@ class StudentTermSummaryViewSet(viewsets.ModelViewSet):
                 academic_term_id=OuterRef('academic_term_id'),
                 status=ResultPublicationHold.Status.ACTIVE,
             )
-            return qs.annotate(_has_active_publication_hold=Exists(active_holds)).filter(
+            active_withdrawals = ResultPublicationWithdrawal.objects.filter(
+                academic_term_id=OuterRef('academic_term_id'),
+                class_obj_id=OuterRef('student_enrollment__class_obj_id'), is_active=True,
+            ).filter(class_arm_id=OuterRef('student_enrollment__class_arm_id'))
+            return qs.annotate(
+                _has_active_publication_hold=Exists(active_holds),
+                _has_active_result_withdrawal=Exists(active_withdrawals),
+            ).filter(
                 student_enrollment__student_id__in=linked_students,
                 status__in=published_states,
                 _has_active_publication_hold=False,
+                _has_active_result_withdrawal=False,
             )
 
         return qs.none()
@@ -2031,3 +2068,250 @@ class ResultPublicationHoldViewSet(viewsets.ModelViewSet):
             actor=request.user, metadata={'hold_id': str(hold.pk), 'student_id': str(hold.student_id), 'academic_term_id': str(hold.academic_term_id)},
         )
         return Response(self.get_serializer(hold).data, status=status.HTTP_200_OK)
+
+
+class ResultProcessingJobStartView(APIView):
+    """Create a durable result workflow job; processing happens in three-student requests."""
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+
+    def get(self, request):
+        from .models import ResultProcessingJob
+        jobs = ResultProcessingJob.objects.select_related('academic_term', 'class_obj', 'class_arm').order_by('-created_at')[:20]
+        return Response({'success': True, 'results': [result_processing_job_data(job) for job in jobs]})
+
+    def post(self, request):
+        from .models import ResultProcessingJob
+        operation = str(request.data.get('operation') or '').upper()
+        allowed = {choice for choice, _label in ResultProcessingJob.Operation.choices}
+        if operation not in allowed:
+            return Response({'success': False, 'message': 'Select a valid result operation.'}, status=400)
+        if operation == 'WITHDRAW' and not is_super_admin_account(request.user):
+            return Response({'success': False, 'message': 'Only SUPER_ADMIN can withdraw published results.'}, status=403)
+        term = get_object_or_404(AcademicTerm.objects.select_related('session'), pk=request.data.get('academic_term'))
+        class_obj = get_object_or_404(Class, pk=request.data.get('class_obj'))
+        arm_id = request.data.get('class_arm') or None
+        if arm_id and not ClassArm.objects.filter(pk=arm_id, class_obj=class_obj).exists():
+            return Response({'success': False, 'message': 'The selected arm does not belong to this class.'}, status=400)
+        active = [StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING]
+        enrollments = StudentEnrollment.objects.filter(academic_session=term.session, class_obj=class_obj, status__in=active).order_by('pk')
+        if arm_id:
+            enrollments = enrollments.filter(class_arm_id=arm_id)
+        enrollment_ids = [str(value) for value in enrollments.values_list('pk', flat=True)]
+        if not enrollment_ids:
+            return Response({'success': False, 'message': 'No active student enrollments were found.'}, status=400)
+        # Do not create duplicate active jobs for the same class/term/operation.
+        existing = ResultProcessingJob.objects.filter(
+            academic_term=term, class_obj=class_obj, class_arm_id=arm_id,
+            operation=operation, status__in=[ResultProcessingJob.Status.QUEUED, ResultProcessingJob.Status.PROCESSING],
+        ).order_by('-created_at').first()
+        if existing is None:
+            failed_candidate = ResultProcessingJob.objects.filter(
+                academic_term=term, class_obj=class_obj, class_arm_id=arm_id,
+                operation=operation, status=ResultProcessingJob.Status.FAILED,
+            ).order_by('-created_at').first()
+            if failed_candidate and failed_candidate.enrollment_ids == enrollment_ids:
+                existing = failed_candidate
+        if existing:
+            if existing.created_by_id and existing.created_by_id != request.user.id and not is_super_admin_account(request.user):
+                return Response({'success': False, 'message': 'A resumable job already exists for this result scope and can only be resumed by its creator or a SUPER_ADMIN.'}, status=403)
+            return Response({'success': True, 'message': 'An existing resumable job was found.', 'data': result_processing_job_data(existing)}, status=200)
+
+        target_map = {
+            'APPROVE': ResultWorkflowStatus.APPROVED, 'PUBLISH': ResultWorkflowStatus.PUBLISHED,
+            'LOCK': ResultWorkflowStatus.LOCKED, 'REOPEN': ResultWorkflowStatus.UNDER_REVIEW,
+            'WITHDRAW': ResultWorkflowStatus.UNDER_REVIEW,
+        }
+        target = target_map.get(operation, '')
+        previous_status = ''
+        reason = str(request.data.get('reason') or '').strip()
+        if operation in {'REOPEN', 'WITHDRAW'} and len(reason) < 10:
+            return Response({'success': False, 'message': 'Provide a detailed audit reason of at least 10 characters.'}, status=400)
+        if operation != 'COMPUTE':
+            summary_qs = StudentTermSummary.objects.filter(academic_term=term, student_enrollment_id__in=enrollment_ids)
+            if summary_qs.count() != len(enrollment_ids):
+                return Response({'success': False, 'message': 'Compute results for every active student before starting this workflow operation.'}, status=400)
+            statuses = set(summary_qs.values_list('status', flat=True).distinct())
+            if len(statuses) != 1:
+                return Response({'success': False, 'message': 'The selected class contains mixed workflow statuses. Reconcile the results before starting a batch.'}, status=400)
+            previous_status = next(iter(statuses))
+            allowed_transitions = {
+                ResultWorkflowStatus.UNDER_REVIEW: {ResultWorkflowStatus.APPROVED},
+                ResultWorkflowStatus.APPROVED: {ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.UNDER_REVIEW},
+                ResultWorkflowStatus.PUBLISHED: {ResultWorkflowStatus.LOCKED, ResultWorkflowStatus.UNDER_REVIEW},
+                ResultWorkflowStatus.LOCKED: {ResultWorkflowStatus.UNDER_REVIEW},
+            }
+            if operation == 'WITHDRAW' and previous_status not in {ResultWorkflowStatus.PUBLISHED, ResultWorkflowStatus.LOCKED}:
+                return Response({'success': False, 'message': 'Only published or locked results can be withdrawn for revision.'}, status=400)
+            if target not in allowed_transitions.get(previous_status, set()):
+                return Response({'success': False, 'message': f'Cannot transition results from {previous_status} to {target}.'}, status=400)
+        with transaction.atomic():
+            job = ResultProcessingJob.objects.create(
+                academic_term=term, class_obj=class_obj, class_arm_id=arm_id,
+                operation=operation, target_status=target, previous_status=previous_status, reason=reason,
+                enrollment_ids=enrollment_ids, total_students=len(enrollment_ids), chunk_size=3,
+                status=ResultProcessingJob.Status.QUEUED, created_by=request.user,
+            )
+            if operation == 'WITHDRAW':
+                # Create one immediate visibility barrier per arm so a later arm-only
+                # republication cannot accidentally expose other withdrawn arms.
+                arm_ids = list(enrollments.order_by().values_list('class_arm_id', flat=True).distinct())
+                for scope_arm_id in arm_ids:
+                    ResultPublicationWithdrawal.objects.create(
+                        academic_term=term, class_obj=class_obj, class_arm_id=scope_arm_id,
+                        reason=reason, withdrawn_by=request.user, is_active=True,
+                    )
+                log_audit_event(
+                    action=AuditAction.UPDATE, category=AuditCategory.EXAMINATIONS,
+                    description=f'Immediately withdrew published results from student and parent access for {class_obj.name} — {term}.',
+                    actor=request.user, metadata={'job_id': str(job.pk), 'term_id': str(term.pk), 'class_id': str(class_obj.pk), 'class_arm_id': str(arm_id) if arm_id else None, 'reason': reason, 'stage': 'withdrawal_barrier_created'},
+                )
+        return Response({'success': True, 'message': f'{operation.title()} job created.', 'data': result_processing_job_data(job)}, status=201)
+
+
+class ResultProcessingJobStatusView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+    def get(self, request, job_id):
+        from .models import ResultProcessingJob
+        job = get_object_or_404(ResultProcessingJob.objects.select_related('academic_term', 'class_obj', 'class_arm'), pk=job_id)
+        return Response({'success': True, 'data': result_processing_job_data(job)})
+
+
+class ResultProcessingJobNextBatchView(APIView):
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+    def post(self, request, job_id):
+        from .models import ResultProcessingJob
+        from django.utils import timezone
+        try:
+            with transaction.atomic():
+                job = ResultProcessingJob.objects.select_for_update(of=('self',)).select_related('academic_term', 'class_obj', 'class_arm').get(pk=job_id)
+                if job.created_by_id and job.created_by_id != request.user.id and not is_super_admin_account(request.user):
+                    return Response({'success': False, 'message': 'Only the job creator or a SUPER_ADMIN may resume this result job.'}, status=403)
+                if job.status == ResultProcessingJob.Status.COMPLETED:
+                    return Response({'success': True, 'message': 'This job is already complete.', 'data': result_processing_job_data(job)})
+                active_statuses = [StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING]
+                current_roster_qs = StudentEnrollment.objects.filter(
+                    academic_session=job.academic_term.session, class_obj=job.class_obj, status__in=active_statuses,
+                )
+                if job.class_arm_id:
+                    current_roster_qs = current_roster_qs.filter(class_arm_id=job.class_arm_id)
+                current_roster_ids = [str(value) for value in current_roster_qs.order_by('pk').values_list('pk', flat=True)]
+                if current_roster_ids != job.enrollment_ids:
+                    raise ValidationError('The active class roster changed after this job was created. Stop and start a new result workflow job to avoid publishing an incomplete roster.')
+                super_override = is_super_admin_account(request.user)
+                job.status = ResultProcessingJob.Status.PROCESSING
+                job.started_at = job.started_at or timezone.now()
+                job.failure_message = ''
+                job.save(update_fields=['status', 'started_at', 'failure_message', 'updated_at'])
+
+                if job.operation == ResultProcessingJob.Operation.COMPUTE and job.processed_students >= job.total_students:
+                    offset = job.finalized_students
+                    chunk_ids = job.enrollment_ids[offset:offset + 3]
+                    if chunk_ids:
+                        finalize_batched_class_term_results(
+                            job.academic_term_id, job.class_obj_id, request.user, job.class_arm_id,
+                            enrollment_ids=chunk_ids,
+                        )
+                        job.finalized_students = min(offset + len(chunk_ids), job.total_students)
+                else:
+                    offset = job.processed_students
+                    chunk_ids = job.enrollment_ids[offset:offset + 3]
+                    if chunk_ids and job.operation == ResultProcessingJob.Operation.COMPUTE:
+                        compute_class_term_results(
+                            academic_term_id=job.academic_term_id, class_id=job.class_obj_id,
+                            user=request.user, class_arm_id=job.class_arm_id,
+                            allow_incomplete_assessments=super_override,
+                            enrollment_ids=chunk_ids, write_audit=False,
+                        )
+                        job.processed_students = min(offset + len(chunk_ids), job.total_students)
+                    elif chunk_ids:
+                        transition_class_result_workflow(
+                            academic_term_id=job.academic_term_id, class_id=job.class_obj_id,
+                            target_status=job.target_status, user=request.user,
+                            class_arm_id=job.class_arm_id, reason=job.reason,
+                            allow_incomplete_assessments=super_override,
+                            enrollment_ids=chunk_ids, write_audit=False,
+                            notification_key=f'RESULT_PUBLISHED_JOB:{job.pk}' if job.operation == 'PUBLISH' else None,
+                        )
+                        job.processed_students = min(offset + len(chunk_ids), job.total_students)
+
+                job_is_complete = (
+                    job.processed_students >= job.total_students
+                    and (job.operation != ResultProcessingJob.Operation.COMPUTE or job.finalized_students >= job.total_students)
+                )
+                if job_is_complete:
+                    if job.operation == ResultProcessingJob.Operation.PUBLISH:
+                        withdrawals = ResultPublicationWithdrawal.objects.select_for_update().filter(
+                            academic_term=job.academic_term, class_obj=job.class_obj, is_active=True,
+                        )
+                        if job.class_arm_id:
+                            withdrawals = withdrawals.filter(class_arm_id=job.class_arm_id)
+                        had_withdrawal_barrier = withdrawals.exists()
+                        withdrawals.update(is_active=False, released_by=request.user, released_at=timezone.now(), updated_at=timezone.now())
+                        if had_withdrawal_barrier:
+                            republished_enrollments = list(StudentEnrollment.objects.filter(
+                                pk__in=job.enrollment_ids,
+                            ).select_related('student__user', 'class_arm'))
+                            notify_class_result_publication(
+                                academic_term=job.academic_term, academic_session=job.academic_term.session,
+                                class_obj=job.class_obj, class_arm_id=job.class_arm_id,
+                                active_enrollments=republished_enrollments,
+                                notification_key=f'RESULT_REPUBLISHED_AFTER_WITHDRAWAL:{job.pk}',
+                                now=timezone.now(),
+                            )
+                    if job.operation == ResultProcessingJob.Operation.COMPUTE:
+                        ResultWorkflowAudit.objects.create(
+                            academic_session=job.academic_term.session, academic_term=job.academic_term,
+                            class_obj=job.class_obj, class_arm=job.class_arm,
+                            previous_status=ResultWorkflowStatus.SCORES_SUBMITTED,
+                            new_status=ResultWorkflowStatus.UNDER_REVIEW, performed_by=request.user,
+                            reason=f'Batched computation and class-wide ranking finalization completed for {job.total_students} students in batches of 3.' + (' SUPER_ADMIN incomplete-assessment override used.' if super_override else ''),
+                        )
+                        log_audit_event(
+                            action=AuditAction.CREATE, category=AuditCategory.EXAMINATIONS,
+                            description=f'Completed batched result computation for {job.total_students} students in {job.class_obj.name}.',
+                            actor=request.user, metadata={'job_id': str(job.pk), 'term_id': str(job.academic_term_id), 'class_id': str(job.class_obj_id), 'batch_size': 3, 'super_admin_override': super_override},
+                        )
+                    else:
+                        ResultWorkflowAudit.objects.create(
+                            academic_session=job.academic_term.session, academic_term=job.academic_term,
+                            class_obj=job.class_obj, class_arm=job.class_arm,
+                            previous_status=job.previous_status, new_status=job.target_status,
+                            performed_by=request.user,
+                            reason=job.reason or f'Batched {job.operation.lower()} completed for {job.total_students} students.',
+                        )
+                        log_audit_event(
+                            action=AuditAction.PUBLISH if job.operation == 'PUBLISH' else AuditAction.APPROVE if job.operation == 'APPROVE' else AuditAction.UPDATE,
+                            category=AuditCategory.EXAMINATIONS,
+                            description=f'Completed batched {job.operation.lower()} workflow for {job.total_students} students in {job.class_obj.name}.',
+                            actor=request.user, metadata={'job_id': str(job.pk), 'term_id': str(job.academic_term_id), 'class_id': str(job.class_obj_id), 'operation': job.operation, 'batch_size': 3},
+                        )
+                    job.status = ResultProcessingJob.Status.COMPLETED
+                    job.completed_at = timezone.now()
+                job.save(update_fields=['processed_students', 'finalized_students', 'status', 'completed_at', 'updated_at'])
+                return Response({'success': True, 'message': 'Batch committed.', 'data': result_processing_job_data(job)})
+        except ResultProcessingJob.DoesNotExist:
+            return Response({'success': False, 'message': 'Result processing job not found.'}, status=404)
+        except Exception as exc:
+            message = str(exc) or 'This batch failed. Committed progress is saved and can be resumed.'
+            ResultProcessingJob.objects.filter(pk=job_id).exclude(status=ResultProcessingJob.Status.COMPLETED).update(
+                status=ResultProcessingJob.Status.FAILED, failure_message=message[:4000], updated_at=timezone.now(),
+            )
+            latest = ResultProcessingJob.objects.filter(pk=job_id).first()
+            return Response({'success': False, 'message': message, 'data': result_processing_job_data(latest) if latest else None}, status=400)
+
+
+def result_processing_job_data(job):
+    total, processed, finalized = job.total_students or 0, job.processed_students or 0, job.finalized_students or 0
+    is_compute = job.operation == 'COMPUTE'
+    completed_units = processed + finalized if is_compute else processed
+    total_units = total * 2 if is_compute else total
+    stage = 'COMPUTING' if is_compute and processed < total else 'FINALIZING_RANKINGS' if is_compute and finalized < total else 'COMPLETED' if job.status == 'COMPLETED' else 'WORKFLOW'
+    return {'job_id': str(job.pk), 'operation': job.operation, 'status': job.status, 'stage': stage,
+            'academic_term_id': str(job.academic_term_id), 'class_id': str(job.class_obj_id),
+            'class_arm_id': str(job.class_arm_id) if job.class_arm_id else None,
+            'total_students': total, 'processed_students': processed, 'finalized_students': finalized,
+            'remaining_students': max(total - (finalized if is_compute and processed >= total else processed), 0),
+            'progress_percent': round(completed_units / total_units * 100, 1) if total_units else 100,
+            'chunk_size': 3, 'failure_message': job.failure_message or '',
+            'created_at': job.created_at.isoformat() if job.created_at else None,
+            'completed_at': job.completed_at.isoformat() if job.completed_at else None}

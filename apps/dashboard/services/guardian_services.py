@@ -3,7 +3,7 @@ from rest_framework.exceptions import PermissionDenied
 
 from apps.academics.models import AcademicSession, AcademicTerm, SchoolSettings
 from apps.dashboard.services.dashboard_services import get_parent_guardian_links_queryset
-from apps.examinations.models import ResultWorkflowStatus, StudentResult, StudentTermSummary, ResultPublicationHold
+from apps.examinations.models import ResultWorkflowStatus, StudentResult, StudentTermSummary, ResultPublicationHold, ResultPublicationWithdrawal
 from apps.staff.models import TeacherAssignment
 from apps.students.models import StudentEnrollment
 
@@ -96,6 +96,11 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
             academic_term_id=OuterRef('academic_term_id'),
             status=ResultPublicationHold.Status.ACTIVE,
         )
+        active_result_withdrawal = ResultPublicationWithdrawal.objects.filter(
+            academic_term_id=OuterRef('academic_term_id'),
+            class_obj_id=OuterRef('student_enrollment__class_obj_id'),
+            is_active=True,
+        ).filter(class_arm_id=OuterRef('student_enrollment__class_arm_id'))
         published_summaries_qs = (
             StudentTermSummary.objects.filter(
                 student_enrollment__student_id__in=target_student_ids,
@@ -104,8 +109,9 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
             .annotate(
                 _has_unpublished_subject_results=Exists(unpublished_subject_results),
                 _has_active_publication_hold=Exists(active_publication_hold),
+                _has_active_result_withdrawal=Exists(active_result_withdrawal),
             )
-            .filter(_has_unpublished_subject_results=False, _has_active_publication_hold=False)
+            .filter(_has_unpublished_subject_results=False, _has_active_publication_hold=False, _has_active_result_withdrawal=False)
             .select_related(
                 'student_enrollment__academic_session',
                 'student_enrollment__class_obj',
@@ -123,8 +129,8 @@ def build_parent_dashboard_payload(user, session_id=None, term_id=None, student_
                 student_enrollment__student_id__in=target_student_ids,
                 status__in=published_states,
             )
-            .annotate(_has_active_publication_hold=Exists(active_publication_hold))
-            .filter(_has_active_publication_hold=False)
+            .annotate(_has_active_publication_hold=Exists(active_publication_hold), _has_active_result_withdrawal=Exists(active_result_withdrawal))
+            .filter(_has_active_publication_hold=False, _has_active_result_withdrawal=False)
             .select_related('subject')
             .order_by('subject__name')
         )

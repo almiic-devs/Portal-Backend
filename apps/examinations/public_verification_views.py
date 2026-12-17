@@ -9,7 +9,7 @@ from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 
-from .models import ReportCardVerificationRecord, ResultWorkflowStatus
+from .models import ReportCardVerificationRecord, ResultWorkflowStatus, ResultPublicationWithdrawal
 from .report_card_verification import report_card_record_fingerprint
 from .reports import build_report_card_payload
 
@@ -92,7 +92,15 @@ class PublicReportCardVerificationView(APIView):
             "academic_term": academic.get("term") or "",
         }
 
-        if current_state not in PUBLISHED_STATES or not summary.published_at:
+        withdrawal_active = ResultPublicationWithdrawal.objects.filter(
+            academic_term_id=summary.academic_term_id,
+            class_obj_id=summary.student_enrollment.class_obj_id,
+            is_active=True,
+        ).filter(class_arm_id=summary.student_enrollment.class_arm_id).exists()
+        if withdrawal_active:
+            verification_status = "WITHDRAWN"
+            message = "This report card has been temporarily withdrawn by the school while the result is being reviewed. It is not currently valid for verification."
+        elif current_state not in PUBLISHED_STATES or not summary.published_at:
             verification_status = "REVOKED"
             message = "This report card is no longer valid. The school has withdrawn or reopened the result. Contact the school for confirmation."
         elif summary.published_at != record.published_at:

@@ -1,6 +1,7 @@
 from decimal import Decimal, ROUND_HALF_UP
 from django.db import transaction
-from django.db.models import Q
+from django.db.models import Q, Avg, Max, Min, F, Count, OuterRef, Subquery, Value
+from django.db.models.functions import Coalesce
 from django.utils import timezone
 from apps.accounts.role_utils import has_role
 from apps.accounts.profile_permissions import is_super_admin_account
@@ -29,6 +30,7 @@ from .models import (
     StudentResult,
     StudentTermSummary,
     ResultWorkflowAudit,
+    ResultPublicationWithdrawal,
 )
 from .report_card_utils import report_card_details_complete
 
@@ -1687,7 +1689,7 @@ def _assign_standard_rankings(records, score_field: str, position_field: str, pe
 
 
 @transaction.atomic
-def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=None, allow_incomplete_assessments=False):
+def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=None, allow_incomplete_assessments=False, enrollment_ids=None, write_audit=True):
     """Compute a class/term result set with batched reads and writes.
 
     Calculation rules are intentionally preserved:
@@ -1777,6 +1779,8 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
     )
     if class_arm:
         enrollments_qs = enrollments_qs.filter(class_arm=class_arm)
+    if enrollment_ids is not None:
+        enrollments_qs = enrollments_qs.filter(pk__in=enrollment_ids)
     enrollments = list(enrollments_qs.select_related('student', 'class_arm'))
     if not enrollments:
         raise ValidationError('No active student enrollments found for the selected class/arm.')
@@ -2207,48 +2211,50 @@ def compute_class_term_results(academic_term_id, class_id, user, class_arm_id=No
             updated_summaries, summary_update_fields, batch_size=500
         )
 
-    ResultWorkflowAudit.objects.create(
-        academic_session=academic_session,
-        academic_term=academic_term,
-        class_obj=class_obj,
-        class_arm=class_arm,
-        previous_status=ResultWorkflowStatus.SCORES_SUBMITTED,
-        new_status=ResultWorkflowStatus.UNDER_REVIEW,
-        performed_by=user,
-        reason=(
-            f'Computed term results for {len(summaries)} student(s); '
-            f'{len(registered_pairs)} student-subject registration(s) across '
-            f'{len(subjects)} distinct subject(s) were included. Pass mark: {pass_mark}%. '
-            f'Incomplete-assessment override: {"YES" if allow_incomplete_assessments else "NO"}.'
-        ),
-    )
+    if write_audit:
+        ResultWorkflowAudit.objects.create(
+            academic_session=academic_session,
+            academic_term=academic_term,
+            class_obj=class_obj,
+            class_arm=class_arm,
+            previous_status=ResultWorkflowStatus.SCORES_SUBMITTED,
+            new_status=ResultWorkflowStatus.UNDER_REVIEW,
+            performed_by=user,
+            reason=(
+                f'Computed term results for {len(summaries)} student(s); '
+                f'{len(registered_pairs)} student-subject registration(s) across '
+                f'{len(subjects)} distinct subject(s) were included. Pass mark: {pass_mark}%. '
+                f'Incomplete-assessment override: {"YES" if allow_incomplete_assessments else "NO"}.'
+            ),
+        )
 
     incomplete_count = sum(1 for result in all_results if result.is_incomplete)
-    log_audit_event(
-        action=AuditAction.CREATE,
-        category=AuditCategory.EXAMINATIONS,
-        description=(
-            f'Computed term results for {len(enrollments)} student(s) '
-            f'in {class_obj.name}; {incomplete_count} subject result(s) are incomplete.'
-        ),
-        actor=user,
-        metadata={
-            'term_id': str(academic_term.id),
-            'class_id': str(class_obj.id),
-            'class_arm_id': str(class_arm.id) if class_arm else None,
-            'computed_count': len(enrollments),
-            'subjects_count': len(subjects),
-            'registered_student_subject_pairs': len(registered_pairs),
-            'incomplete_subject_results': incomplete_count,
-            'incomplete_assessment_override': bool(allow_incomplete_assessments),
-            'pass_mark': str(pass_mark),
-            'education_level': class_obj.education_level,
-            'created_subject_results': len(new_results),
-            'updated_subject_results': len(updated_results),
-            'created_term_summaries': len(new_summaries),
-            'updated_term_summaries': len(updated_summaries),
-        },
-    )
+    if write_audit:
+        log_audit_event(
+            action=AuditAction.CREATE,
+            category=AuditCategory.EXAMINATIONS,
+            description=(
+                f'Computed term results for {len(enrollments)} student(s) '
+                f'in {class_obj.name}; {incomplete_count} subject result(s) are incomplete.'
+            ),
+            actor=user,
+            metadata={
+                'term_id': str(academic_term.id),
+                'class_id': str(class_obj.id),
+                'class_arm_id': str(class_arm.id) if class_arm else None,
+                'computed_count': len(enrollments),
+                'subjects_count': len(subjects),
+                'registered_student_subject_pairs': len(registered_pairs),
+                'incomplete_subject_results': incomplete_count,
+                'incomplete_assessment_override': bool(allow_incomplete_assessments),
+                'pass_mark': str(pass_mark),
+                'education_level': class_obj.education_level,
+                'created_subject_results': len(new_results),
+                'updated_subject_results': len(updated_results),
+                'created_term_summaries': len(new_summaries),
+                'updated_term_summaries': len(updated_summaries),
+            },
+        )
     return summaries
 
 
@@ -2392,9 +2398,76 @@ def reset_class_term_result_computation(*, academic_term_id, class_id, user, rea
     }
 
 
+def notify_class_result_publication(*, academic_term, academic_session, class_obj, class_arm_id, active_enrollments, notification_key, now=None):
+    """Queue publication notices only after the complete visible scope is released."""
+    try:
+        from apps.communications.models import NotificationCategory
+        from apps.communications.services import notify_users
+        from apps.students.models import StudentGuardian
+        from .models import ResultPublicationHold
+        now = now or timezone.now()
+        held_student_ids = set(ResultPublicationHold.objects.filter(
+            academic_term=academic_term,
+            student_id__in=[item.student_id for item in active_enrollments],
+            status=ResultPublicationHold.Status.ACTIVE,
+        ).values_list('student_id', flat=True))
+        held_enrollments = [item for item in active_enrollments if item.student_id in held_student_ids]
+        available_enrollments = [item for item in active_enrollments if item.student_id not in held_student_ids]
+        notice_message = f'Results for {academic_term.get_name_display()} ({academic_session.name}) have been published by the school.'
+        available_student_ids = [str(item.student.user_id) for item in available_enrollments if item.student.user_id]
+        available_guardian_ids = list(StudentGuardian.objects.filter(
+            student_id__in=[item.student_id for item in available_enrollments],
+            receives_notifications=True, guardian__is_active=True,
+        ).values_list('guardian_id', flat=True))
+        held_student_user_ids = [str(item.student.user_id) for item in held_enrollments if item.student.user_id]
+        held_guardian_ids = list(StudentGuardian.objects.filter(
+            student_id__in=[item.student_id for item in held_enrollments],
+            receives_notifications=True, guardian__is_active=True,
+        ).values_list('guardian_id', flat=True))
+        notify_users(
+            available_student_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
+            title='Your academic results are now available', message=notice_message, target_url='/student/results',
+            payload={'academic_term_id': str(academic_term.pk)}, idempotency_prefix=notification_key,
+        )
+        notify_users(
+            available_guardian_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
+            title='Your child’s academic results are now available', message=notice_message, target_url='/parent/results',
+            payload={'academic_term_id': str(academic_term.pk)}, idempotency_prefix=notification_key,
+        )
+        withheld_message = f'Results for {academic_term.get_name_display()} ({academic_session.name}) have been processed, but access to this report is currently restricted. Please contact the school office.'
+        notify_users(
+            held_student_user_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+            title='Your result is not currently available', message=withheld_message, target_url='/student/results',
+            payload={'academic_term_id': str(academic_term.pk)}, idempotency_prefix=f'{notification_key}:HELD',
+        )
+        notify_users(
+            held_guardian_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
+            title='A linked student’s result is not currently available', message=withheld_message, target_url='/parent/results',
+            payload={'academic_term_id': str(academic_term.pk)}, idempotency_prefix=f'{notification_key}:HELD',
+        )
+        from apps.staff.models import TeacherAssignment
+        staff_query = TeacherAssignment.objects.filter(
+            academic_session=academic_session, class_obj=class_obj, is_active=True,
+        )
+        if class_arm_id:
+            staff_query = staff_query.filter(Q(class_arm_id=class_arm_id) | Q(class_arm__isnull=True))
+        staff_user_ids = list(staff_query.values_list('staff__user_id', flat=True).distinct())
+        notify_users(
+            staff_user_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
+            title='Class results published',
+            message=f'Results for {class_obj.name} — {academic_term.get_name_display()} ({academic_session.name}) have been published.',
+            target_url='/staff/class-teacher-reports',
+            payload={'academic_term_id': str(academic_term.pk), 'class_id': str(class_obj.pk)},
+            idempotency_prefix=notification_key,
+        )
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception('Unable to queue result publication notifications.')
+
+
 @transaction.atomic
 def transition_class_result_workflow(
-    academic_term_id, class_id, target_status, user, class_arm_id=None, reason="", allow_incomplete_assessments=False
+    academic_term_id, class_id, target_status, user, class_arm_id=None, reason="", allow_incomplete_assessments=False, enrollment_ids=None, write_audit=True, notification_key=None
 ):
     """
     Enforce class/arm-wide result workflow transitions.
@@ -2454,6 +2527,13 @@ def transition_class_result_workflow(
         summaries_qs = summaries_qs.filter(student_enrollment__class_arm=class_arm)
         results_qs = results_qs.filter(student_enrollment__class_arm=class_arm)
         scores_qs = scores_qs.filter(student_enrollment__class_arm=class_arm)
+    scope_enrollment_ids = list(enrollments_qs.values_list('pk', flat=True))
+    expected_scope_enrollment_count = len(scope_enrollment_ids)
+    if enrollment_ids is not None:
+        enrollments_qs = enrollments_qs.filter(pk__in=enrollment_ids)
+        summaries_qs = summaries_qs.filter(student_enrollment_id__in=enrollment_ids)
+        results_qs = results_qs.filter(student_enrollment_id__in=enrollment_ids)
+        scores_qs = scores_qs.filter(student_enrollment_id__in=enrollment_ids)
 
     # Materialise and lock rows in a stable order. Score mutations use this
     # same summary-then-subject-result lock order, preventing a score save from
@@ -2696,13 +2776,15 @@ def transition_class_result_workflow(
         summaries_by_enrollment = {
             summary.student_enrollment_id: summary for summary in summary_rows
         }
-        rankable_summary_count = sum(
-            1 for enrollment in active_enrollments
-            if all(
-                not result_by_pair[pair].is_incomplete
-                for pair in expected_pairs if pair[0] == enrollment.id
-            )
-        )
+        scope_incomplete_enrollment_ids = StudentResult.objects.filter(
+            academic_term=academic_term,
+            student_enrollment_id__in=scope_enrollment_ids,
+            is_incomplete=True,
+        ).values_list('student_enrollment_id', flat=True).distinct()
+        rankable_summary_count = StudentTermSummary.objects.filter(
+            academic_term=academic_term,
+            student_enrollment_id__in=scope_enrollment_ids,
+        ).exclude(student_enrollment_id__in=scope_incomplete_enrollment_ids).count()
 
         incomplete_report_cards = [
             summary for summary in summary_rows
@@ -2912,24 +2994,36 @@ def transition_class_result_workflow(
     count = summaries_qs.update(**update_kwargs)
     results_qs.update(status=target_status)
 
-    ResultWorkflowAudit.objects.create(
-        academic_session=academic_session,
-        academic_term=academic_term,
-        class_obj=class_obj,
-        class_arm=class_arm,
-        previous_status=current_status,
-        new_status=target_status,
-        performed_by=user,
-        reason=(
-            (reason.strip() if reason and reason.strip()
-             else f"Transitioned {count} student result(s) to {target_status}.")
-            + (
-                f" SUPER_ADMIN incomplete-assessment override used ({incomplete_count} incomplete subject result(s))."
-                if target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
-                and allow_incomplete_assessments else ""
-            )
-        ),
-    )
+    # A synchronous full-scope publication may safely release an earlier
+    # withdrawal barrier. Resumable jobs pass write_audit=False and release
+    # barriers only after their final student batch has committed.
+    if target_status == ResultWorkflowStatus.PUBLISHED and write_audit:
+        withdrawals = ResultPublicationWithdrawal.objects.select_for_update().filter(
+            academic_term=academic_term, class_obj=class_obj, is_active=True,
+        )
+        if class_arm_id:
+            withdrawals = withdrawals.filter(class_arm_id=class_arm_id)
+        withdrawals.update(is_active=False, released_by=user, released_at=now, updated_at=now)
+
+    if write_audit:
+        ResultWorkflowAudit.objects.create(
+            academic_session=academic_session,
+            academic_term=academic_term,
+            class_obj=class_obj,
+            class_arm=class_arm,
+            previous_status=current_status,
+            new_status=target_status,
+            performed_by=user,
+            reason=(
+                (reason.strip() if reason and reason.strip()
+                 else f"Transitioned {count} student result(s) to {target_status}.")
+                + (
+                    f" SUPER_ADMIN incomplete-assessment override used ({incomplete_count} incomplete subject result(s))."
+                    if target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+                    and allow_incomplete_assessments else ""
+                )
+            ),
+        )
 
     action_map = {
         ResultWorkflowStatus.APPROVED: AuditAction.APPROVE,
@@ -2937,98 +3031,126 @@ def transition_class_result_workflow(
         ResultWorkflowStatus.LOCKED: AuditAction.OTHER,
         ResultWorkflowStatus.UNDER_REVIEW: AuditAction.UNPUBLISH,
     }
-    log_audit_event(
-        action=action_map.get(target_status, AuditAction.UPDATE),
-        category=AuditCategory.EXAMINATIONS,
-        description=(
-            f"Transitioned {count} student result summary record(s) "
-            f"from '{current_status}' to '{target_status}'."
-        ),
-        actor=user,
-        metadata={
-            "term_id": str(academic_term_id),
-            "class_id": str(class_id),
-            "class_arm_id": str(class_arm_id) if class_arm_id else None,
-            "previous_status": current_status,
-            "target_status": target_status,
-            "updated_count": count,
-            "reason": reason,
-            "incomplete_assessment_override": bool(
-                allow_incomplete_assessments
-                and target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+    if write_audit:
+        log_audit_event(
+            action=action_map.get(target_status, AuditAction.UPDATE),
+            category=AuditCategory.EXAMINATIONS,
+            description=(
+                f"Transitioned {count} student result summary record(s) "
+                f"from '{current_status}' to '{target_status}'."
             ),
-            "incomplete_subject_results": (
-                incomplete_count
-                if target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
-                else 0
-            ),
-        },
-    )
+            actor=user,
+            metadata={
+                "term_id": str(academic_term_id),
+                "class_id": str(class_id),
+                "class_arm_id": str(class_arm_id) if class_arm_id else None,
+                "previous_status": current_status,
+                "target_status": target_status,
+                "updated_count": count,
+                "reason": reason,
+                "incomplete_assessment_override": bool(
+                    allow_incomplete_assessments
+                    and target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+                ),
+                "incomplete_subject_results": (
+                    incomplete_count
+                    if target_status in [ResultWorkflowStatus.APPROVED, ResultWorkflowStatus.PUBLISHED]
+                    else 0
+                ),
+            },
+        )
     if target_status == ResultWorkflowStatus.PUBLISHED:
-        # In-app notifications are persisted in the same transaction; push delivery
-        # is dispatched with transaction.on_commit and is best-effort.
-        try:
-            from apps.communications.models import NotificationCategory
-            from apps.communications.services import notify_users
-            from apps.students.models import StudentGuardian
-            from .models import ResultPublicationHold
-            held_student_ids = set(ResultPublicationHold.objects.filter(
-                academic_term=academic_term,
-                student_id__in=[item.student_id for item in active_enrollments],
-                status=ResultPublicationHold.Status.ACTIVE,
-            ).values_list('student_id', flat=True))
-            held_enrollments = [item for item in active_enrollments if item.student_id in held_student_ids]
-            available_enrollments = [item for item in active_enrollments if item.student_id not in held_student_ids]
-            notice_key = f'RESULT_PUBLISHED:{academic_term_id}:{class_id}:{class_arm_id or "ALL"}:{now.isoformat()}'
-            notice_message = f'Results for {academic_term.get_name_display()} ({academic_session.name}) have been published by the school.'
-            available_student_ids = [str(item.student.user_id) for item in available_enrollments if item.student.user_id]
-            available_guardian_ids = list(StudentGuardian.objects.filter(
-                student_id__in=[item.student_id for item in available_enrollments],
-                receives_notifications=True, guardian__is_active=True,
-            ).values_list('guardian_id', flat=True))
-            held_student_user_ids = [str(item.student.user_id) for item in held_enrollments if item.student.user_id]
-            held_guardian_ids = list(StudentGuardian.objects.filter(
-                student_id__in=[item.student_id for item in held_enrollments],
-                receives_notifications=True, guardian__is_active=True,
-            ).values_list('guardian_id', flat=True))
-            notify_users(
-                available_student_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
-                title='Your academic results are now available', message=notice_message, target_url='/student/results',
-                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=notice_key,
+        withdrawal_qs = ResultPublicationWithdrawal.objects.filter(
+            academic_term=academic_term, class_obj=class_obj, is_active=True,
+        )
+        if class_arm_id:
+            withdrawal_qs = withdrawal_qs.filter(class_arm_id=class_arm_id)
+        # During a withdrawal/revision cycle, keep publication notices silent
+        # until the job has published every student and released the barrier.
+        if not withdrawal_qs.exists():
+            notice_key = notification_key or f'RESULT_PUBLISHED:{academic_term_id}:{class_id}:{class_arm_id or "ALL"}:{now.isoformat()}'
+            notify_class_result_publication(
+                academic_term=academic_term, academic_session=academic_session, class_obj=class_obj,
+                class_arm_id=class_arm_id, active_enrollments=active_enrollments,
+                notification_key=notice_key, now=now,
             )
-            notify_users(
-                available_guardian_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
-                title='Your child’s academic results are now available', message=notice_message, target_url='/parent/results',
-                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=notice_key,
-            )
-            withheld_message = f'Results for {academic_term.get_name_display()} ({academic_session.name}) have been processed, but access to this report is currently restricted. Please contact the school office.'
-            notify_users(
-                held_student_user_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
-                title='Your result is not currently available', message=withheld_message, target_url='/student/results',
-                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=f'{notice_key}:HELD',
-            )
-            notify_users(
-                held_guardian_ids, event_type='RESULT_ACCESS_WITHHELD', category=NotificationCategory.RESULTS,
-                title='A linked student’s result is not currently available', message=withheld_message, target_url='/parent/results',
-                payload={'academic_term_id': str(academic_term_id)}, idempotency_prefix=f'{notice_key}:HELD',
-            )
-            from apps.staff.models import TeacherAssignment
-            staff_query = TeacherAssignment.objects.filter(
-                academic_session=academic_session, class_obj=class_obj, is_active=True,
-            )
-            if class_arm_id:
-                staff_query = staff_query.filter(Q(class_arm_id=class_arm_id) | Q(class_arm__isnull=True))
-            staff_user_ids = list(staff_query.values_list('staff__user_id', flat=True).distinct())
-            notify_users(
-                staff_user_ids, event_type='RESULT_PUBLISHED', category=NotificationCategory.RESULTS,
-                title='Class results published',
-                message=f'Results for {class_obj.name} — {academic_term.get_name_display()} ({academic_session.name}) have been published.',
-                target_url='/staff/class-teacher-reports',
-                payload={'academic_term_id': str(academic_term_id), 'class_id': str(class_id)},
-                idempotency_prefix=notice_key,
-            )
-        except Exception:
-            import logging
-            logging.getLogger(__name__).exception('Unable to queue result publication notifications.')
     return count
 
+
+
+@transaction.atomic
+def finalize_batched_class_term_results(academic_term_id, class_id, user, class_arm_id=None, enrollment_ids=None):
+    """Finalize class-wide ranks/statistics for one small student chunk."""
+    academic_term = AcademicTerm.objects.select_related('session').get(pk=academic_term_id)
+    academic_session = academic_term.session
+    class_obj = Class.objects.get(pk=class_id)
+    scope_qs = StudentEnrollment.objects.filter(
+        academic_session=academic_session, class_obj=class_obj,
+        status__in=[StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING],
+    )
+    if class_arm_id:
+        scope_qs = scope_qs.filter(class_arm_id=class_arm_id)
+    scope_ids = list(scope_qs.values_list('pk', flat=True))
+    if enrollment_ids is None:
+        enrollment_ids = scope_ids
+    summaries = list(StudentTermSummary.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=enrollment_ids,
+    ).select_related('student_enrollment').order_by('pk'))
+    results = list(StudentResult.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=enrollment_ids,
+    ).order_by('pk'))
+    incomplete_ids = set(StudentResult.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=scope_ids, is_incomplete=True,
+    ).values_list('student_enrollment_id', flat=True).distinct())
+    complete_summary_qs = StudentTermSummary.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=scope_ids,
+    ).exclude(student_enrollment_id__in=incomplete_ids)
+    rankable_count = complete_summary_qs.count()
+
+    for summary in summaries:
+        if summary.student_enrollment_id in incomplete_ids:
+            summary.class_position = None
+            summary.arm_position = None
+            continue
+        higher = complete_summary_qs.filter(average_score__gt=summary.average_score)
+        if class_arm_id:
+            summary.class_position = None
+            summary.arm_position = higher.filter(
+                student_enrollment__class_arm_id=summary.student_enrollment.class_arm_id,
+            ).count() + 1
+        else:
+            summary.class_position = higher.count() + 1
+            summary.arm_position = higher.filter(
+                student_enrollment__class_arm_id=summary.student_enrollment.class_arm_id,
+            ).count() + 1
+        summary.total_students_in_class = rankable_count
+    for summary in summaries:
+        summary.total_students_in_class = rankable_count
+
+    stats_rows = StudentResult.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=scope_ids, is_incomplete=False,
+    ).values('subject_id').annotate(
+        highest=Max('total_score'), lowest=Min('total_score'), average=Avg('total_score'),
+    )
+    stats_by_subject = {row['subject_id']: row for row in stats_rows}
+    higher_results = StudentResult.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=scope_ids,
+        subject_id=OuterRef('subject_id'), is_incomplete=False,
+        total_score__gt=OuterRef('total_score'),
+    ).order_by().values('subject_id').annotate(total=Count('pk')).values('total')[:1]
+    subject_rank_rows = StudentResult.objects.filter(
+        academic_term=academic_term, student_enrollment_id__in=enrollment_ids, is_incomplete=False,
+    ).annotate(rank_value=Coalesce(Subquery(higher_results), Value(0)) + Value(1)).values_list('pk', 'rank_value')
+    subject_rank_map = dict(subject_rank_rows)
+
+    for result in results:
+        stats = stats_by_subject.get(result.subject_id, {})
+        result.class_highest = (stats.get('highest') or Decimal('0.00')).quantize(Decimal('0.01'))
+        result.class_lowest = (stats.get('lowest') or Decimal('0.00')).quantize(Decimal('0.01'))
+        result.class_average = (stats.get('average') or Decimal('0.00')).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        result.subject_position = subject_rank_map.get(result.pk)
+    if results:
+        StudentResult.objects.bulk_update(results, ['class_highest', 'class_lowest', 'class_average', 'subject_position'], batch_size=100)
+    if summaries:
+        StudentTermSummary.objects.bulk_update(summaries, ['class_position', 'arm_position', 'total_students_in_class'], batch_size=100)
+    return {'students': len(summaries), 'subject_results': len(results), 'rankable_students': rankable_count}

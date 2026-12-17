@@ -10,7 +10,7 @@ from apps.examinations.models import (
     StudentResult,
     StudentTermSummary,
     ResultWorkflowStatus,
-    ResultPublicationHold,
+    ResultPublicationHold, ResultPublicationWithdrawal,
 )
 from apps.staff.models import TeacherAssignment
 from apps.students.models import Student, StudentEnrollment, StudentEnrollmentSubject
@@ -163,6 +163,11 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
         academic_term_id=OuterRef('academic_term_id'),
         status=ResultPublicationHold.Status.ACTIVE,
     )
+    active_result_withdrawal = ResultPublicationWithdrawal.objects.filter(
+        academic_term_id=OuterRef('academic_term_id'),
+        class_obj_id=OuterRef('student_enrollment__class_obj_id'),
+        is_active=True,
+    ).filter(class_arm_id=OuterRef('student_enrollment__class_arm_id'))
     published_summaries_qs = (
         StudentTermSummary.objects.filter(
             student_enrollment__student=student,
@@ -171,8 +176,9 @@ def build_student_dashboard_payload(user, session_id=None, term_id=None) -> dict
         .annotate(
             _has_unpublished_subject_results=Exists(unpublished_subject_results),
             _has_active_publication_hold=Exists(active_publication_hold),
+            _has_active_result_withdrawal=Exists(active_result_withdrawal),
         )
-        .filter(_has_unpublished_subject_results=False, _has_active_publication_hold=False)
+        .filter(_has_unpublished_subject_results=False, _has_active_publication_hold=False, _has_active_result_withdrawal=False)
         .select_related(
             'student_enrollment__academic_session',
             'student_enrollment__class_obj',

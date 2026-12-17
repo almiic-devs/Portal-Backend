@@ -794,3 +794,65 @@ class ReportCardVerificationRecord(TimeStampedUUIDModel):
 
     def __str__(self):
         return self.serial_number
+
+
+class ResultPublicationWithdrawal(TimeStampedUUIDModel):
+    """Auditable class/term/arm withdrawal that immediately hides issued results."""
+    academic_term = models.ForeignKey(AcademicTerm, on_delete=models.PROTECT, related_name='result_withdrawals')
+    class_obj = models.ForeignKey(Class, on_delete=models.PROTECT, related_name='result_withdrawals')
+    class_arm = models.ForeignKey(ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='result_withdrawals')
+    reason = models.TextField()
+    withdrawn_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='result_withdrawals_created')
+    is_active = models.BooleanField(default=True, db_index=True)
+    released_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='result_withdrawals_released')
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['academic_term', 'class_obj', 'is_active'], name='result_withdraw_scope_idx')]
+
+    def __str__(self):
+        arm = self.class_arm.name if self.class_arm_id else 'All arms'
+        return f'{self.class_obj} / {arm} / {self.academic_term} ({"active" if self.is_active else "released"})'
+
+
+class ResultProcessingJob(TimeStampedUUIDModel):
+    """Database-backed, resumable three-student result workflow job."""
+    class Operation(models.TextChoices):
+        COMPUTE = 'COMPUTE', 'Compute results'
+        APPROVE = 'APPROVE', 'Approve results'
+        PUBLISH = 'PUBLISH', 'Publish results'
+        LOCK = 'LOCK', 'Lock results'
+        REOPEN = 'REOPEN', 'Reopen results'
+        WITHDRAW = 'WITHDRAW', 'Withdraw published results'
+
+    class Status(models.TextChoices):
+        QUEUED = 'QUEUED', 'Queued'
+        PROCESSING = 'PROCESSING', 'Processing'
+        COMPLETED = 'COMPLETED', 'Completed'
+        FAILED = 'FAILED', 'Failed'
+
+    academic_term = models.ForeignKey(AcademicTerm, on_delete=models.PROTECT, related_name='result_processing_jobs')
+    class_obj = models.ForeignKey(Class, on_delete=models.PROTECT, related_name='result_processing_jobs')
+    class_arm = models.ForeignKey(ClassArm, on_delete=models.PROTECT, null=True, blank=True, related_name='result_processing_jobs')
+    operation = models.CharField(max_length=12, choices=Operation.choices)
+    target_status = models.CharField(max_length=20, blank=True, default='')
+    previous_status = models.CharField(max_length=20, blank=True, default='')
+    reason = models.TextField(blank=True, default='')
+    enrollment_ids = models.JSONField(default=list)
+    total_students = models.PositiveIntegerField(default=0)
+    processed_students = models.PositiveIntegerField(default=0)
+    finalized_students = models.PositiveIntegerField(default=0)
+    chunk_size = models.PositiveSmallIntegerField(default=3)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.QUEUED)
+    failure_message = models.TextField(blank=True, default='')
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name='result_processing_jobs')
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [models.Index(fields=['status', 'created_at'], name='result_job_status_created')]
+
+    def __str__(self):
+        return f'{self.operation} {self.pk} ({self.processed_students}/{self.total_students})'
