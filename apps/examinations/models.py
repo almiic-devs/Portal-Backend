@@ -766,9 +766,14 @@ class ReportCardVerificationRecord(TimeStampedUUIDModel):
     that an older printed copy has been superseded or revoked.
     """
 
+    # Keep the immutable verification artifact when its underlying enrollment
+    # and summary are erased. A NULL summary makes the old QR/serial verifiable
+    # as REVOKED without retaining the student's academic record.
     summary = models.ForeignKey(
         StudentTermSummary,
-        on_delete=models.PROTECT,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
         related_name='verification_records',
     )
     published_at = models.DateTimeField()

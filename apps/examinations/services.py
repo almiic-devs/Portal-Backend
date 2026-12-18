@@ -2576,7 +2576,21 @@ def transition_class_result_workflow(
         ],
         ResultWorkflowStatus.LOCKED: [ResultWorkflowStatus.UNDER_REVIEW],
     }
-    if target_status not in valid_transitions.get(current_status, []):
+    # Resumable REOPEN/WITHDRAW jobs may be retried after the target state
+    # was already applied by an earlier request or administrative action.
+    # In a batch (write_audit=False), UNDER_REVIEW -> UNDER_REVIEW is an
+    # idempotent completion, not an invalid workflow transition. Continue
+    # through the normal update path so stale approval/publication metadata is
+    # also cleared and the caller can safely advance its persisted checkpoint.
+    already_reopened_in_batch = (
+        not write_audit
+        and current_status == ResultWorkflowStatus.UNDER_REVIEW
+        and target_status == ResultWorkflowStatus.UNDER_REVIEW
+    )
+    if (
+        target_status not in valid_transitions.get(current_status, [])
+        and not already_reopened_in_batch
+    ):
         raise ValidationError(
             f"Invalid workflow transition from '{current_status}' to '{target_status}'."
         )

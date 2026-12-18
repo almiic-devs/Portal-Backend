@@ -6,6 +6,10 @@ from .promotion_views import (
     StudentPromotionJobListCreateView, StudentPromotionJobStatusView,
     StudentPromotionJobProcessNextView,
 )
+from .enrollment_erasure_views import (
+    StudentEnrollmentErasureJobsView, StudentEnrollmentErasureJobStatusView,
+    StudentEnrollmentErasureJobProcessNextView,
+)
 from .import_views import (
     StudentImportTemplateView, EnrolmentImportTemplateView,
     StudentMasterImportPreviewView, StudentMasterImportCommitView,
@@ -25,6 +29,9 @@ app_name = 'students'
 urlpatterns = [
     path("export/enrolments/", StudentEnrolmentExportView.as_view(), name="student-enrolment-export"),
     path("export/student-records/", StudentRecordsExportView.as_view(), name="student-records-export"),
+    path('<uuid:student_id>/enrollment-erasure-jobs/', StudentEnrollmentErasureJobsView.as_view(), name='student-enrollment-erasure-jobs'),
+    path('enrollment-erasure-jobs/<uuid:job_id>/', StudentEnrollmentErasureJobStatusView.as_view(), name='student-enrollment-erasure-job-status'),
+    path('enrollment-erasure-jobs/<uuid:job_id>/process-next/', StudentEnrollmentErasureJobProcessNextView.as_view(), name='student-enrollment-erasure-job-process-next'),
     path('promotion-jobs/', StudentPromotionJobListCreateView.as_view(), name='student-promotion-jobs'),
     path('promotion-jobs/<uuid:job_id>/', StudentPromotionJobStatusView.as_view(), name='student-promotion-job-status'),
     path('promotion-jobs/<uuid:job_id>/process-next/', StudentPromotionJobProcessNextView.as_view(), name='student-promotion-job-process-next'),

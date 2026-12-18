@@ -446,3 +446,45 @@ class StudentImportBatch(TimeStampedUUIDModel):
 
     def __str__(self):
         return f'{self.get_import_type_display()} — {self.filename} ({self.created_count})'
+
+
+class StudentEnrollmentErasureJob(TimeStampedUUIDModel):
+    """Persistent, resumable SUPER_ADMIN job for erasing selected session enrollments."""
+
+    class Status(models.TextChoices):
+        QUEUED = 'QUEUED', 'Queued'
+        PROCESSING = 'PROCESSING', 'Processing'
+        FAILED = 'FAILED', 'Failed'
+        COMPLETED = 'COMPLETED', 'Completed'
+
+    student = models.ForeignKey(
+        Student, on_delete=models.PROTECT, related_name='enrollment_erasure_jobs'
+    )
+    # Immutable snapshot of the selected enrollments and their session labels.
+    enrollment_snapshot = models.JSONField(default=list, blank=True)
+    enrollment_ids = models.JSONField(default=list, blank=True)
+    total_enrollments = models.PositiveIntegerField(default=0)
+    processed_enrollments = models.PositiveIntegerField(default=0)
+    chunk_size = models.PositiveSmallIntegerField(default=3)
+    status = models.CharField(max_length=16, choices=Status.choices, default=Status.QUEUED)
+    reason = models.TextField()
+    failure_message = models.TextField(blank=True, default='')
+    failure_offset = models.PositiveIntegerField(default=0)
+    removed_record_counts = models.JSONField(default=dict, blank=True)
+    created_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True,
+        related_name='student_enrollment_erasure_jobs_created',
+    )
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        indexes = [
+            models.Index(fields=['student', 'status', '-created_at'], name='enr_erase_stu_status_idx'),
+        ]
+        verbose_name = 'Student enrollment erasure job'
+        verbose_name_plural = 'Student enrollment erasure jobs'
+
+    def __str__(self):
+        return f'Enrollment erasure {self.pk} ({self.processed_enrollments}/{self.total_enrollments})'

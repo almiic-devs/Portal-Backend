@@ -71,6 +71,24 @@ class PublicReportCardVerificationView(APIView):
 
     def _evaluate_record(self, record):
         summary = record.summary
+        # Enrollment erasure deliberately detaches immutable report-card
+        # verification artifacts. Keep the serial/QR discoverable, but never
+        # expose the erased student's details or treat the old report as valid.
+        if summary is None:
+            return self._no_store(Response(
+                {
+                    "success": True,
+                    "status": "REVOKED",
+                    "message": "This report card is no longer valid. The underlying academic enrollment has been erased by the school.",
+                    "result": {
+                        "serial_number": record.serial_number,
+                        "issued_at": record.published_at.isoformat(),
+                    },
+                    "verified_at": timezone.now().isoformat(),
+                },
+                status=status.HTTP_200_OK,
+            ))
+
         current_state = str(summary.status or "").upper()
 
         # Build the same canonical report data used by the official PDF. The

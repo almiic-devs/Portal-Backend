@@ -369,6 +369,47 @@ class SubjectRegistrationResultWorkflowTests(TestCase):
             2,
         )
 
+    def test_batched_reopen_is_idempotent_when_results_are_already_under_review(self):
+        self.create_score(self.enrollment_a, self.math, 80)
+        self.create_score(self.enrollment_a, self.english, 90)
+        self.create_score(self.enrollment_b, self.math, 70)
+
+        scope = f'{self.term.pk}:{self.class_obj.pk}'
+        with override_settings(DEBUG=True, TERM_SUBJECT_SCORE_ENTRY_SCOPES=[scope]):
+            compute_class_term_results(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                user=self.admin_user,
+            )
+
+            # A retried REOPEN batch must accept records that have already
+            # reached the requested target state and advance its checkpoint.
+            reopened_count = transition_class_result_workflow(
+                academic_term_id=self.term.id,
+                class_id=self.class_obj.id,
+                target_status=ResultWorkflowStatus.UNDER_REVIEW,
+                user=self.admin_user,
+                reason='Retrying an interrupted resumable reopen operation.',
+                enrollment_ids=[self.enrollment_a.id, self.enrollment_b.id],
+                write_audit=False,
+            )
+
+        self.assertEqual(reopened_count, 2)
+        self.assertEqual(
+            StudentTermSummary.objects.filter(
+                academic_term=self.term,
+                student_enrollment__in=[self.enrollment_a, self.enrollment_b],
+                status=ResultWorkflowStatus.UNDER_REVIEW,
+            ).count(),
+            2,
+        )
+        self.assertFalse(
+            StudentResult.objects.filter(
+                academic_term=self.term,
+                student_enrollment__in=[self.enrollment_a, self.enrollment_b],
+            ).exclude(status=ResultWorkflowStatus.UNDER_REVIEW).exists()
+        )
+
     def test_result_approval_accepts_different_confirmed_subject_combinations(self):
         self.create_score(self.enrollment_a, self.math, 80)
         self.create_score(self.enrollment_a, self.english, 90)
