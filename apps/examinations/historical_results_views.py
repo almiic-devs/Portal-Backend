@@ -4,8 +4,11 @@ import re
 import uuid
 import io
 from decimal import Decimal, InvalidOperation
+from xml.sax.saxutils import escape
 
 from django.db import transaction, IntegrityError
+from django.conf import settings
+from django.http import HttpResponse
 from django.utils import timezone
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -14,6 +17,7 @@ from rest_framework.parsers import MultiPartParser, FormParser, JSONParser
 
 from apps.accounts.role_utils import has_role
 from apps.students.models import Student, StudentGuardian, StudentEnrollment
+from apps.academics.models import SchoolSettings
 from .models import HistoricalResultsImportJob, HistoricalStudentTermResult
 
 
@@ -34,6 +38,18 @@ def _decimal_or_none(value, field):
     if not result.is_finite():
         raise ValueError(f"{field} must be finite.")
     return result
+
+
+def _json_safe(value):
+    """Convert Decimal values recursively before storing nested data in JSONFields."""
+    if isinstance(value, Decimal):
+        # Keep the exact decimal representation; do not round scores through float.
+        return str(value)
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 def _validate_student_payload(item):
@@ -249,7 +265,7 @@ class HistoricalResultsImportJobsView(APIView):
         job = HistoricalResultsImportJob.objects.create(
             source_name=str(request.data.get("source_name") or "Legacy platform")[:120],
             source_reference=str((uploaded.name if uploaded else request.data.get("source_reference")) or "")[:160],
-            payload=students, total_students=len(students), created_by=request.user,
+            payload=_json_safe(students), total_students=len(students), created_by=request.user,
             chunk_size=3, status=HistoricalResultsImportJob.Status.READY,
         )
         return Response({"success": True, "data": self.serialize(job)}, status=201)
@@ -326,7 +342,7 @@ class HistoricalResultsImportJobProcessNextView(APIView):
                                 term=normalized["term"],
                                 original_total=_decimal_or_none(normalized["original_total"], "original_total"),
                                 original_maximum=_decimal_or_none(normalized["original_maximum"], "original_maximum"),
-                                subjects=normalized["subjects"],
+                                subjects=_json_safe(normalized["subjects"]),
                                 source_name=job.source_name,
                                 source_record_hash=digest,
                                 verification_reference="HIST-" + uuid.uuid4().hex[:20].upper(),
@@ -407,7 +423,7 @@ class HistoricalResultPublicVerificationView(APIView):
         row = HistoricalStudentTermResult.objects.select_related("student", "student__user").filter(verification_reference=reference).first()
         if not row:
             return Response({"success": False, "message": "Historical result not found."}, status=404)
-        return Response({"success": True, "data": {
+        response = Response({"success": True, "data": {
             "verification_reference": row.verification_reference,
             "status": "VERIFIED_HISTORICAL_IMPORT",
             "student_name": row.student.user.get_full_name(),
@@ -416,3 +432,223 @@ class HistoricalResultPublicVerificationView(APIView):
             "term": row.term, "source_name": row.source_name,
             "imported_at": row.imported_at,
         }})
+        response["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response["Pragma"] = "no-cache"
+        return response
+
+
+class MyHistoricalResultsView(APIView):
+    """Return historical results belonging to the authenticated student or linked children."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        students = Student.objects.none()
+
+        if _is_super_admin(user) or has_role(user, "ADMIN"):
+            requested_student = request.query_params.get("student_id")
+            students = Student.objects.all()
+            if requested_student:
+                students = students.filter(pk=requested_student)
+        elif has_role(user, "STUDENT"):
+            students = Student.objects.filter(user=user)
+        elif has_role(user, "PARENT"):
+            linked_ids = StudentGuardian.objects.filter(guardian=user).values_list("student_id", flat=True)
+            students = Student.objects.filter(pk__in=linked_ids)
+        else:
+            return Response(
+                {"success": False, "message": "You are not authorised to view historical results."},
+                status=403,
+            )
+
+        records = (
+            HistoricalStudentTermResult.objects
+            .filter(student__in=students)
+            .select_related("student", "student__user")
+            .order_by("student__user__last_name", "student__user__first_name", "-academic_session", "term")
+        )
+        data = []
+        for row in records:
+            data.append({
+                "id": str(row.pk),
+                "student_id": str(row.student_id),
+                "student_name": row.student.user.get_full_name(),
+                "admission_no": row.canonical_admission_no,
+                "academic_session": row.academic_session,
+                "class_name": row.class_name,
+                "term": row.term,
+                "original_total": str(row.original_total) if row.original_total is not None else None,
+                "original_maximum": str(row.original_maximum) if row.original_maximum is not None else None,
+                "subjects": row.subjects,
+                "source_name": row.source_name,
+                "verification_reference": row.verification_reference,
+                "imported_at": row.imported_at,
+            })
+        return Response({"success": True, "data": data})
+
+
+class HistoricalResultDownloadView(APIView):
+    """Generate a printable PDF snapshot for an authorised historical record."""
+    permission_classes = [permissions.IsAuthenticated]
+
+    def get(self, request, record_id):
+        row = HistoricalStudentTermResult.objects.select_related(
+            "student", "student__user"
+        ).filter(pk=record_id).first()
+        if not row:
+            return Response({"success": False, "message": "Historical result not found."}, status=404)
+
+        user = request.user
+        allowed = _is_super_admin(user) or user.is_superuser
+        if not allowed and has_role(user, "STUDENT"):
+            allowed = getattr(user, "student_profile", None) == row.student
+        if not allowed and has_role(user, "PARENT"):
+            allowed = StudentGuardian.objects.filter(student=row.student, guardian=user).exists()
+        if not allowed and has_role(user, "ADMIN"):
+            allowed = True
+        if not allowed:
+            return Response({"success": False, "message": "You are not authorised to download this historical result."}, status=403)
+
+        school_settings = SchoolSettings.objects.first()
+        school_name = (getattr(school_settings, "school_name", "") or "Al-Mawrid Islamic International College").strip()
+        school_address = (getattr(school_settings, "address", "") or "").strip()
+        school_phone = (getattr(school_settings, "phone_number", "") or "").strip()
+        school_email = (getattr(school_settings, "contact_email", "") or "").strip()
+        school_logo_bytes = None
+        logo_field = getattr(school_settings, "logo", None) if school_settings else None
+        if logo_field:
+            try:
+                logo_field.open("rb")
+                school_logo_bytes = logo_field.read()
+                logo_field.close()
+            except Exception:
+                school_logo_bytes = None
+        if not school_logo_bytes:
+            try:
+                from .reports import _report_card_school_logo_bytes
+                school_logo_bytes = _report_card_school_logo_bytes()
+            except Exception:
+                school_logo_bytes = None
+
+        try:
+            from reportlab.lib import colors
+            from reportlab.lib.enums import TA_CENTER, TA_LEFT, TA_RIGHT
+            from reportlab.lib.pagesizes import A4
+            from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+            from reportlab.lib.units import mm
+            from reportlab.lib.utils import ImageReader
+            from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image
+            from reportlab.graphics.barcode.qr import QrCodeWidget
+            from reportlab.graphics.shapes import Drawing
+            import io
+
+            public_base = str(getattr(settings, "PUBLIC_PORTAL_URL", None) or "https://portal.almawrid.com.ng").rstrip("/")
+            verify_url = f"{public_base}/verify-historical-result/{row.verification_reference}"
+            qr_widget = QrCodeWidget(verify_url, barLevel="Q")
+            bounds = qr_widget.getBounds()
+            qr_size = 29 * mm
+            drawing = Drawing(qr_size, qr_size, transform=[qr_size/(bounds[2]-bounds[0]), 0, 0, qr_size/(bounds[3]-bounds[1]), 0, 0])
+            drawing.add(qr_widget)
+
+            buffer = io.BytesIO()
+            doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=17*mm, leftMargin=17*mm, topMargin=16*mm, bottomMargin=16*mm)
+            styles = getSampleStyleSheet()
+            styles.add(ParagraphStyle(name="SchoolTitle", parent=styles["Title"], fontName="Helvetica-Bold", fontSize=15, leading=19, textColor=colors.HexColor("#17365D"), alignment=TA_CENTER, spaceAfter=3))
+            styles.add(ParagraphStyle(name="SubTitle", parent=styles["Normal"], fontSize=9, leading=12, textColor=colors.HexColor("#64748B"), alignment=TA_CENTER))
+            styles.add(ParagraphStyle(name="SectionHead", parent=styles["Heading2"], fontSize=10, leading=13, textColor=colors.HexColor("#17365D"), spaceBefore=10, spaceAfter=6))
+            styles.add(ParagraphStyle(name="SchoolContact", parent=styles["Normal"], fontSize=7, leading=8.5, textColor=colors.HexColor("#64748B")))
+            styles.add(ParagraphStyle(name="SmallMuted", parent=styles["Normal"], fontSize=7, leading=9, textColor=colors.HexColor("#64748B")))
+            contact_lines = [value for value in (
+                school_address,
+                "  •  ".join(value for value in (
+                    f"Tel: {school_phone}" if school_phone else "",
+                    f"Email: {school_email}" if school_email else "",
+                ) if value),
+            ) if value]
+            identity_content = [
+                Paragraph(escape(school_name.upper()), styles["SchoolTitle"]),
+                *[Paragraph(escape(line), styles["SchoolContact"]) for line in contact_lines],
+                Paragraph("HISTORICAL ACADEMIC RESULT", styles["SubTitle"]),
+            ]
+            logo_content = Paragraph("<b>AL-MIIC</b>", styles["SubTitle"])
+            if school_logo_bytes:
+                try:
+                    logo_image = Image(io.BytesIO(school_logo_bytes), width=22*mm, height=22*mm, kind="proportional")
+                    logo_content = logo_image
+                except Exception:
+                    pass
+            header = Table([[logo_content, identity_content]], colWidths=[27*mm, 149*mm])
+            header.setStyle(TableStyle([
+                ("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+                ("ALIGN",(0,0),(0,0),"CENTER"),
+                ("LINEBELOW",(0,0),(-1,-1),1.2,colors.HexColor("#C6A34A")),
+                ("BOTTOMPADDING",(0,0),(-1,-1),8),
+                ("LEFTPADDING",(0,0),(-1,-1),4),
+                ("RIGHTPADDING",(0,0),(-1,-1),4),
+            ]))
+            story = [header, Spacer(1, 8*mm)]
+            student_name = row.student.user.get_full_name() or str(row.student)
+            info = [
+                ["Student", student_name, "Admission No.", row.canonical_admission_no],
+                ["Academic Session", row.academic_session, "Term", row.term],
+                ["Class", row.class_name or "—", "Record Type", "Historical archive"],
+            ]
+            info_table = Table(info, colWidths=[27*mm, 58*mm, 27*mm, 58*mm])
+            info_table.setStyle(TableStyle([
+                ("BACKGROUND",(0,0),(0,-1),colors.HexColor("#EEF3F8")),
+                ("BACKGROUND",(2,0),(2,-1),colors.HexColor("#EEF3F8")),
+                ("TEXTCOLOR",(0,0),(0,-1),colors.HexColor("#17365D")),
+                ("TEXTCOLOR",(2,0),(2,-1),colors.HexColor("#17365D")),
+                ("FONTNAME",(0,0),(0,-1),"Helvetica-Bold"),("FONTNAME",(2,0),(2,-1),"Helvetica-Bold"),
+                ("FONTNAME",(1,0),(1,-1),"Helvetica"),("FONTNAME",(3,0),(3,-1),"Helvetica"),
+                ("FONTSIZE",(0,0),(-1,-1),8),("GRID",(0,0),(-1,-1),0.35,colors.HexColor("#D7E0EA")),
+                ("VALIGN",(0,0),(-1,-1),"MIDDLE"),("TOPPADDING",(0,0),(-1,-1),7),("BOTTOMPADDING",(0,0),(-1,-1),7),
+            ]))
+            story.extend([info_table, Paragraph("SUBJECT PERFORMANCE", styles["SectionHead"])])
+            subject_rows = [["Subject", "CA 1", "CA 2", "Examination", "Total"]]
+            for subject in (row.subjects or []):
+                subject_rows.append([
+                    str(subject.get("subject") or subject.get("subject_name") or "—"),
+                    str(subject.get("ca1") if subject.get("ca1") is not None else "—"),
+                    str(subject.get("ca2") if subject.get("ca2") is not None else "—"),
+                    str(subject.get("exam") if subject.get("exam") is not None else "—"),
+                    str(subject.get("total") if subject.get("total") is not None else "—"),
+                ])
+            scores = Table(subject_rows, repeatRows=1, colWidths=[78*mm, 22*mm, 22*mm, 28*mm, 20*mm])
+            scores.setStyle(TableStyle([
+                ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#17365D")),("TEXTCOLOR",(0,0),(-1,0),colors.white),
+                ("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),("FONTNAME",(0,1),(-1,-1),"Helvetica"),
+                ("FONTSIZE",(0,0),(-1,-1),8),("GRID",(0,0),(-1,-1),0.35,colors.HexColor("#D7E0EA")),
+                ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,colors.HexColor("#F5F8FB")]),
+                ("ALIGN",(1,0),(-1,-1),"RIGHT"),("VALIGN",(0,0),(-1,-1),"MIDDLE"),
+                ("TOPPADDING",(0,0),(-1,-1),6),("BOTTOMPADDING",(0,0),(-1,-1),6),
+            ]))
+            story.extend([scores, Spacer(1, 7*mm)])
+            total_text = f"{row.original_total if row.original_total is not None else '—'} / {row.original_maximum if row.original_maximum is not None else '—'}"
+            footer_data = [[
+                Paragraph(f"<b>Original term total</b><br/>{total_text}<br/><br/><b>Verification reference</b><br/>{row.verification_reference}<br/><br/>Scan the QR code to verify that this record exists in the AL-MIIC historical archive.", styles["Normal"]),
+                drawing,
+            ]]
+            footer = Table(footer_data, colWidths=[135*mm, 35*mm])
+            footer.setStyle(TableStyle([("VALIGN",(0,0),(-1,-1),"MIDDLE"),("BOX",(0,0),(-1,-1),0.6,colors.HexColor("#C6A34A")),("BACKGROUND",(0,0),(-1,-1),colors.HexColor("#FFFCF3")),("LEFTPADDING",(0,0),(-1,-1),8),("RIGHTPADDING",(0,0),(-1,-1),8),("TOPPADDING",(0,0),(-1,-1),8),("BOTTOMPADDING",(0,0),(-1,-1),8)]))
+            story.extend([footer, Spacer(1, 4*mm), Paragraph(
+                "This is a historical record imported from a previous school results platform. QR verification confirms its presence in the AL-MIIC historical archive; it does not independently authenticate the original issuing platform's records.",
+                styles["SmallMuted"]
+            )])
+            def draw_page_footer(canvas, document):
+                canvas.saveState()
+                canvas.setStrokeColor(colors.HexColor("#D7E0EA"))
+                canvas.setLineWidth(0.5)
+                canvas.line(17*mm, 12*mm, A4[0]-17*mm, 12*mm)
+                canvas.setFont("Helvetica", 7)
+                canvas.setFillColor(colors.HexColor("#64748B"))
+                canvas.drawString(17*mm, 8*mm, school_name)
+                canvas.drawRightString(A4[0]-17*mm, 8*mm, f"Page {document.page}")
+                canvas.restoreState()
+            doc.build(story, onFirstPage=draw_page_footer, onLaterPages=draw_page_footer)
+            response = HttpResponse(buffer.getvalue(), content_type="application/pdf")
+            response["Content-Disposition"] = f'attachment; filename="Historical_Result_{row.canonical_admission_no.replace("/", "-")}_{row.academic_session.replace("/", "-")}_{row.term.replace(" ", "_")}.pdf"'
+            response["Cache-Control"] = "no-store"
+            return response
+        except Exception as exc:
+            return Response({"success": False, "message": "Unable to generate the historical result PDF.", "error": str(exc)}, status=500)

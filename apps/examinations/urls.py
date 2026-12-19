@@ -15,7 +15,7 @@ from .views import (
 from .monitoring_views import ScoreSubmissionMonitorView
 from .public_verification_views import PublicReportCardVerificationView
 from .subject_performance_views import SubjectPerformanceAnalyticsView
-from .historical_results_views import HistoricalResultsImportJobsView, HistoricalResultsImportJobStatusView, HistoricalResultsImportJobProcessNextView, StudentHistoricalResultsView, HistoricalResultPublicVerificationView
+from .historical_results_views import HistoricalResultsImportJobsView, HistoricalResultsImportJobStatusView, HistoricalResultsImportJobProcessNextView, StudentHistoricalResultsView, HistoricalResultPublicVerificationView, MyHistoricalResultsView, HistoricalResultDownloadView
 from .views import ResultProcessingJobStartView, ResultProcessingJobStatusView, ResultProcessingJobNextBatchView
 
 router = DefaultRouter()
@@ -33,6 +33,8 @@ router.register(r'publication-holds', ResultPublicationHoldViewSet, basename='re
 app_name = 'examinations'
 
 urlpatterns = [
+    path('historical-results/my/', MyHistoricalResultsView.as_view(), name='my-historical-results'),
+    path('historical-results/records/<uuid:record_id>/pdf/', HistoricalResultDownloadView.as_view(), name='historical-result-pdf'),
     path('historical-results/imports/', HistoricalResultsImportJobsView.as_view(), name='historical-results-imports'),
     path('historical-results/imports/<uuid:job_id>/', HistoricalResultsImportJobStatusView.as_view(), name='historical-results-import-status'),
     path('historical-results/imports/<uuid:job_id>/process-next/', HistoricalResultsImportJobProcessNextView.as_view(), name='historical-results-import-process-next'),
