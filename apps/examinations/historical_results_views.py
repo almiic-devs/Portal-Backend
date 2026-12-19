@@ -7,6 +7,7 @@ from decimal import Decimal, InvalidOperation
 from xml.sax.saxutils import escape
 
 from django.db import transaction, IntegrityError
+from django.db.models import Prefetch
 from django.conf import settings
 from django.http import HttpResponse
 from django.utils import timezone
@@ -52,13 +53,16 @@ def _json_safe(value):
     return value
 
 
-def _validate_student_payload(item):
+def _validate_student_payload(item, student_lookup=None):
     if not isinstance(item, dict):
         raise ValueError("Each student item must be an object.")
     admission = str(item.get("portal_admission_no") or "").strip().upper()
     if not CANONICAL_ADMISSION_RE.fullmatch(admission):
         raise ValueError("portal_admission_no must use ALMIIC/YYYY/NNNN. Legacy admission numbers are not accepted as portal identities.")
-    student = Student.objects.select_related("user").filter(user__login_id=admission).first()
+    if student_lookup is not None:
+        student = student_lookup.get(admission)
+    else:
+        student = Student.objects.select_related("user").filter(user__login_id=admission).first()
     if not student:
         raise ValueError(f"No existing AL-MIIC student matches canonical admission number {admission}.")
     report_cards = item.get("results")
@@ -92,37 +96,95 @@ def _canonical_from_legacy(value):
     return None
 
 
-def _resolve_excel_student(source_admission):
-    canonical = _canonical_from_legacy(source_admission)
-    if canonical:
-        return Student.objects.select_related("user").filter(user__login_id=canonical).first(), canonical
-    raw = str(source_admission or "").strip()
-    if raw.isdigit():
-        serial = int(raw)
-        # Numeric-only legacy IDs use the student's first enrolled session year.
-        candidates = Student.objects.select_related("user").filter(user__login_id__regex=rf"^ALMIIC/\d{{4}}/{serial:04d}$")
-        matches = []
-        for student in candidates:
-            first = student.enrollments.select_related("academic_session").order_by("academic_session__start_date").first()
-            if not first:
-                continue
-            session_name = str(first.academic_session.name or "")
-            year_match = re.search(r"(20\d{2}|\d{2})", session_name)
-            if not year_match:
-                start_date = getattr(first.academic_session, "start_date", None)
-                year = str(start_date.year) if start_date else ""
-            else:
-                year = year_match.group(1)
-                year = ("20" + year) if len(year) == 2 else year
-            if student.user.login_id == f"ALMIIC/{year}/{serial:04d}":
-                matches.append(student)
+def _build_excel_student_lookup(source_admissions):
+    """
+    Resolve legacy IDs in bulk.
+
+    The old implementation queried each candidate student's earliest enrollment
+    separately, producing an N+1 query pattern for numeric-only admission IDs.
+    This preloads the relevant student/enrollment data in two bounded queries.
+    """
+    canonical_inputs = set()
+    numeric_inputs = set()
+    for value in source_admissions:
+        canonical = _canonical_from_legacy(value)
+        if canonical:
+            canonical_inputs.add(canonical)
+        else:
+            raw = str(value or "").strip()
+            if raw.isdigit():
+                numeric_inputs.add(f"{int(raw):04d}")
+
+    if not canonical_inputs and not numeric_inputs:
+        return {}
+
+    # Fetch canonical portal students once, with their first enrollment already
+    # prefetched. The school student population is small enough for this lookup,
+    # and this avoids one SQL query per source admission number.
+    students = (
+        Student.objects
+        .filter(user__login_id__startswith="ALMIIC/")
+        .select_related("user")
+        .prefetch_related(Prefetch(
+            "enrollments",
+            queryset=StudentEnrollment.objects.select_related("academic_session").order_by(
+                "academic_session__start_date", "created_at"
+            ),
+            to_attr="_historical_ordered_enrollments",
+        ))
+    )
+
+    by_canonical = {}
+    by_numeric = {}
+    for student in students:
+        login_id = str(student.user.login_id or "").strip().upper()
+        match = re.fullmatch(r"ALMIIC/(\d{4})/(\d{4})", login_id)
+        if not match:
+            continue
+        year, serial = match.groups()
+        if login_id in canonical_inputs:
+            by_canonical[login_id] = student
+
+        enrollments = getattr(student, "_historical_ordered_enrollments", [])
+        if not enrollments:
+            continue
+        first = enrollments[0]
+        session_name = str(getattr(first.academic_session, "name", "") or "")
+        year_match = re.search(r"(20\d{2}|\d{2})", session_name)
+        if year_match:
+            first_year = year_match.group(1)
+            first_year = ("20" + first_year) if len(first_year) == 2 else first_year
+        else:
+            start_date = getattr(first.academic_session, "start_date", None)
+            first_year = str(start_date.year) if start_date else ""
+        # Numeric legacy IDs are only resolved when the portal year equals the
+        # student's first enrollment year, preserving the canonical rule.
+        if first_year == year and serial in numeric_inputs:
+            by_numeric.setdefault(serial, []).append(student)
+
+    result = dict(by_canonical)
+    for serial, matches in by_numeric.items():
         if len(matches) == 1:
-            return matches[0], matches[0].user.login_id
+            result[serial] = matches[0]
+    return result
+
+
+def _resolve_excel_student(source_admission, student_lookup=None):
+    canonical = _canonical_from_legacy(source_admission)
+    raw = str(source_admission or "").strip()
+    lookup = student_lookup or {}
+    if canonical:
+        student = lookup.get(canonical)
+        return (student, student.user.login_id) if student else (None, None)
+    if raw.isdigit():
+        serial = f"{int(raw):04d}"
+        student = lookup.get(serial)
+        return (student, student.user.login_id) if student else (None, None)
     return None, None
 
 
 def _read_historical_xlsx(upload):
-    """Convert the extractor's four-sheet workbook to the normalized import payload."""
+    """Convert the extractor workbook using bulk identity resolution and linear grouping."""
     try:
         from openpyxl import load_workbook
     except ImportError as exc:
@@ -134,79 +196,91 @@ def _read_historical_xlsx(upload):
     required = {"Students", "Historical Results", "Term Summaries"}
     if not required.issubset(set(wb.sheetnames)):
         raise ValueError("Workbook must contain Students, Historical Results and Term Summaries worksheets.")
+
     def rows(sheet):
         iterator = sheet.iter_rows(values_only=True)
         headers = [str(v or "").strip() for v in next(iterator, ())]
         for values in iterator:
             yield {headers[i]: values[i] if i < len(values) else None for i in range(len(headers))}
-    student_rows = {}
-    for row in rows(wb["Students"]):
-        sid = str(row.get("student_id") or "").strip()
-        if not sid or str(row.get("extraction_status") or "").upper() != "SUCCESS":
-            continue
-        student_rows[sid] = row
-    summaries = {}
-    for row in rows(wb["Term Summaries"]):
-        sid = str(row.get("student_id") or "").strip()
-        if sid not in student_rows:
-            continue
-        key = (sid, str(row.get("academic_session") or "").strip(), str(row.get("term") or "").strip())
-        summaries[key] = row
-    grouped = {}
-    for row in rows(wb["Historical Results"]):
-        sid = str(row.get("student_id") or "").strip()
-        if sid not in student_rows:
-            continue
-        session = str(row.get("academic_session") or "").strip()
-        term = str(row.get("term") or "").strip()
-        subject_name = str(row.get("subject") or "").strip()
-        if not (session and term and subject_name):
-            continue
-        key = (sid, session, term)
-        subject = {
-            "subject": subject_name,
-            "ca1": _decimal_or_none(row.get("ca1"), "ca1"),
-            "ca2": _decimal_or_none(row.get("ca2"), "ca2"),
-            "exam": _decimal_or_none(row.get("exam"), "exam"),
-            "total": _decimal_or_none(row.get("total"), "total"),
-            "record_status": str(row.get("record_status") or "AVAILABLE").upper(),
-        }
-        grouped.setdefault(key, []).append(subject)
-    payload_by_sid = {}
-    unresolved = []
-    for sid, source in student_rows.items():
-        student, canonical = _resolve_excel_student(source.get("admission_no"))
-        if not student:
-            unresolved.append({
-                "student_id": sid,
-                "source_admission_no": str(source.get("admission_no") or ""),
-                "full_name": str(source.get("full_name") or ""),
-                "reason": "No unique existing portal student matched the canonical admission-number rule."
-            })
-            continue
-        result_cards = []
-        for key, subjects in grouped.items():
-            if key[0] != sid:
-                continue
-            summary = summaries.get(key, {})
-            result_cards.append({
-                "academic_session": key[1],
-                "class_name": str(summary.get("class") or ""),
-                "term": key[2],
-                "original_total": summary.get("original_total"),
-                "original_maximum": summary.get("original_maximum"),
-                "subjects": subjects,
-            })
-        if result_cards:
-            payload_by_sid[sid] = {
-                "portal_admission_no": canonical,
-                "source_student_id": sid,
-                "source_admission_no": str(source.get("admission_no") or ""),
-                "results": result_cards,
-            }
-    wb.close()
-    return list(payload_by_sid.values()), unresolved, len(student_rows)
 
+    try:
+        student_rows = {}
+        for row in rows(wb["Students"]):
+            sid = str(row.get("student_id") or "").strip()
+            if not sid or str(row.get("extraction_status") or "").upper() != "SUCCESS":
+                continue
+            student_rows[sid] = row
+
+        # Resolve all source admission numbers in one bulk lookup.
+        student_lookup = _build_excel_student_lookup(
+            row.get("admission_no") for row in student_rows.values()
+        )
+
+        summaries = {}
+        for row in rows(wb["Term Summaries"]):
+            sid = str(row.get("student_id") or "").strip()
+            if sid not in student_rows:
+                continue
+            key = (sid, str(row.get("academic_session") or "").strip(), str(row.get("term") or "").strip())
+            summaries[key] = row
+
+        # Group by student first. The previous nested scan revisited every
+        # historical result group for every student (O(students × result groups)).
+        grouped_by_student = {}
+        for row in rows(wb["Historical Results"]):
+            sid = str(row.get("student_id") or "").strip()
+            if sid not in student_rows:
+                continue
+            session = str(row.get("academic_session") or "").strip()
+            term = str(row.get("term") or "").strip()
+            subject_name = str(row.get("subject") or "").strip()
+            if not (session and term and subject_name):
+                continue
+            key = (session, term)
+            subject = {
+                "subject": subject_name,
+                "ca1": _decimal_or_none(row.get("ca1"), "ca1"),
+                "ca2": _decimal_or_none(row.get("ca2"), "ca2"),
+                "exam": _decimal_or_none(row.get("exam"), "exam"),
+                "total": _decimal_or_none(row.get("total"), "total"),
+                "record_status": str(row.get("record_status") or "AVAILABLE").upper(),
+            }
+            grouped_by_student.setdefault(sid, {}).setdefault(key, []).append(subject)
+
+        payload = []
+        unresolved = []
+        for sid, source in student_rows.items():
+            student, canonical = _resolve_excel_student(source.get("admission_no"), student_lookup)
+            if not student:
+                unresolved.append({
+                    "student_id": sid,
+                    "source_admission_no": str(source.get("admission_no") or ""),
+                    "full_name": str(source.get("full_name") or ""),
+                    "reason": "No unique existing portal student matched the canonical admission-number rule."
+                })
+                continue
+
+            result_cards = []
+            for (session, term), subjects in grouped_by_student.get(sid, {}).items():
+                summary = summaries.get((sid, session, term), {})
+                result_cards.append({
+                    "academic_session": session,
+                    "class_name": str(summary.get("class") or ""),
+                    "term": term,
+                    "original_total": summary.get("original_total"),
+                    "original_maximum": summary.get("original_maximum"),
+                    "subjects": subjects,
+                })
+            if result_cards:
+                payload.append({
+                    "portal_admission_no": canonical,
+                    "source_student_id": sid,
+                    "source_admission_no": str(source.get("admission_no") or ""),
+                    "results": result_cards,
+                })
+        return payload, unresolved, len(student_rows)
+    finally:
+        wb.close()
 
 
 class HistoricalResultsImportJobsView(APIView):
@@ -252,9 +326,19 @@ class HistoricalResultsImportJobsView(APIView):
             return Response({"success": False, "message": "Maximum 10,000 student entries per import job."}, status=400)
         errors = []
         seen = set()
+        admission_numbers = {
+            str(item.get("portal_admission_no") or "").strip().upper()
+            for item in students if isinstance(item, dict)
+        }
+        validation_student_lookup = {
+            student.user.login_id: student
+            for student in Student.objects.select_related("user").filter(
+                user__login_id__in=admission_numbers
+            )
+        }
         for index, item in enumerate(students):
             try:
-                student = _validate_student_payload(item)
+                student = _validate_student_payload(item, validation_student_lookup)
                 if student.pk in seen:
                     raise ValueError("Duplicate portal student in this import payload.")
                 seen.add(student.pk)
