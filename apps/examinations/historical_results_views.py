@@ -367,14 +367,15 @@ class HistoricalResultsImportJobsView(APIView):
                 return Response({"success": False, "message": "Upload an Excel workbook using the file field."}, status=400)
         if len(students) > 10000:
             return Response({"success": False, "message": "Maximum 10,000 student entries per import job."}, status=400)
-        errors = []
+        validation_skipped = []
+        valid_students = []
         seen = set()
         admission_numbers = {
             str(item.get("portal_admission_no") or "").strip().upper()
             for item in students if isinstance(item, dict)
         }
         validation_student_lookup = {
-            student.user.login_id: student
+            str(student.user.login_id or "").strip().upper(): student
             for student in Student.objects.select_related("user").filter(
                 user__login_id__in=admission_numbers
             )
@@ -385,10 +386,33 @@ class HistoricalResultsImportJobsView(APIView):
                 if student.pk in seen:
                     raise ValueError("Duplicate portal student in this import payload.")
                 seen.add(student.pk)
-            except ValueError as exc:
-                errors.append({"index": index, "message": str(exc)})
-        if errors:
-            return Response({"success": False, "message": "Import validation failed.", "errors": errors[:100]}, status=400)
+                valid_students.append(item)
+            except (ValueError, TypeError, KeyError) as exc:
+                validation_skipped.append({
+                    "student_id": str(item.get("source_student_id") or "") if isinstance(item, dict) else "",
+                    "source_admission_no": str(item.get("source_admission_no") or item.get("portal_admission_no") or "") if isinstance(item, dict) else "",
+                    "full_name": str(item.get("full_name") or "") if isinstance(item, dict) else "",
+                    "reason": str(exc),
+                    "payload_index": index,
+                })
+
+        # Do not let one malformed or duplicate source row block the other
+        # valid students. Each accepted student payload is still validated in
+        # full before any job is created.
+        if not valid_students:
+            skipped_all = unresolved + validation_skipped
+            return Response({
+                "success": False,
+                "message": "No valid matched student records remain after validation. No import job was created.",
+                "source_student_count": source_student_count if uploaded else len(students),
+                "matched_student_count": 0,
+                "skipped_student_count": len(skipped_all),
+                "skipped_students": skipped_all[:500],
+                "unmatched_count": len(skipped_all),
+            }, status=400)
+
+        students = valid_students
+        skipped_students = unresolved + validation_skipped
         job = HistoricalResultsImportJob.objects.create(
             source_name=str(request.data.get("source_name") or "Legacy platform")[:120],
             source_reference=str((uploaded.name if uploaded else request.data.get("source_reference")) or "")[:160],
@@ -403,12 +427,12 @@ class HistoricalResultsImportJobsView(APIView):
             response_data.update({
                 "source_student_count": source_student_count,
                 "matched_student_count": len(students),
-                "skipped_student_count": len(unresolved),
-                "skipped_students": unresolved[:500],
+                "skipped_student_count": len(skipped_students),
+                "skipped_students": skipped_students[:500],
                 "message": (
-                    f"Import job created for {len(students)} matched students. "
-                    f"{len(unresolved)} unmatched students were skipped."
-                    if unresolved else
+                    f"Import job created for {len(students)} valid matched students. "
+                    f"{len(skipped_students)} unmatched or invalid student records were skipped."
+                    if skipped_students else
                     f"Import job created for all {len(students)} matched students."
                 ),
             })
