@@ -347,17 +347,20 @@ class HistoricalResultsImportJobsView(APIView):
                 students, unresolved, source_student_count = _read_historical_xlsx(uploaded)
             except ValueError as exc:
                 return Response({"success": False, "message": str(exc)}, status=400)
-            if unresolved:
+            # Unmatched source students are deliberately skipped. Only students
+            # confidently matched to existing portal identities enter the job.
+            # Keep the unresolved identities in the creation response so the
+            # SUPER_ADMIN can see exactly what was skipped; do not create accounts
+            # or guess identities.
+            if not students:
                 return Response({
                     "success": False,
-                    "message": "Some students could not be matched. Resolve these identities before importing; no job was created.",
+                    "message": "No historical results could be matched to existing portal students. No import job was created.",
                     "source_student_count": source_student_count,
-                    "matched_student_count": len(students),
+                    "matched_student_count": 0,
                     "unmatched_students": unresolved[:500],
                     "unmatched_count": len(unresolved),
                 }, status=400)
-            if not students:
-                return Response({"success": False, "message": "No successful student records with historical results were found."}, status=400)
         else:
             students = request.data.get("students")
             if not isinstance(students, list) or not students:
@@ -392,7 +395,24 @@ class HistoricalResultsImportJobsView(APIView):
             payload=_json_safe(students), total_students=len(students), created_by=request.user,
             chunk_size=3, status=HistoricalResultsImportJob.Status.READY,
         )
-        return Response({"success": True, "data": self.serialize(job)}, status=201)
+        response_data = {
+            "success": True,
+            "data": self.serialize(job),
+        }
+        if uploaded:
+            response_data.update({
+                "source_student_count": source_student_count,
+                "matched_student_count": len(students),
+                "skipped_student_count": len(unresolved),
+                "skipped_students": unresolved[:500],
+                "message": (
+                    f"Import job created for {len(students)} matched students. "
+                    f"{len(unresolved)} unmatched students were skipped."
+                    if unresolved else
+                    f"Import job created for all {len(students)} matched students."
+                ),
+            })
+        return Response(response_data, status=201)
 
     @staticmethod
     def serialize(job):
