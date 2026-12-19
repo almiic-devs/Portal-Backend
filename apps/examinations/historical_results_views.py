@@ -1,6 +1,7 @@
 import hashlib
 import json
 import re
+import unicodedata
 import uuid
 import io
 from decimal import Decimal, InvalidOperation
@@ -96,13 +97,22 @@ def _canonical_from_legacy(value):
     return None
 
 
+def _normalize_identity_name(value):
+    """Normalize a person's name for strict, order-independent exact matching."""
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(ch for ch in text if not unicodedata.combining(ch))
+    tokens = re.findall(r"[a-z0-9]+", text.casefold())
+    return tuple(sorted(tokens))
+
+
 def _build_excel_student_lookup(source_admissions):
     """
-    Resolve legacy IDs in bulk.
+    Bulk-load canonical students and their first enrollment.
 
-    The old implementation queried each candidate student's earliest enrollment
-    separately, producing an N+1 query pattern for numeric-only admission IDs.
-    This preloads the relevant student/enrollment data in two bounded queries.
+    Numeric-only legacy admission numbers are indexed as candidate lists,
+    because the same serial may legitimately occur in different admission years.
+    The source student's exact normalized full name is used only to disambiguate
+    multiple candidates; fuzzy matching is deliberately not used.
     """
     canonical_inputs = set()
     numeric_inputs = set()
@@ -116,11 +126,8 @@ def _build_excel_student_lookup(source_admissions):
                 numeric_inputs.add(f"{int(raw):04d}")
 
     if not canonical_inputs and not numeric_inputs:
-        return {}
+        return {"canonical": {}, "numeric": {}}
 
-    # Fetch canonical portal students once, with their first enrollment already
-    # prefetched. The school student population is small enough for this lookup,
-    # and this avoids one SQL query per source admission number.
     students = (
         Student.objects
         .filter(user__login_id__startswith="ALMIIC/")
@@ -128,7 +135,7 @@ def _build_excel_student_lookup(source_admissions):
         .prefetch_related(Prefetch(
             "enrollments",
             queryset=StudentEnrollment.objects.select_related("academic_session").order_by(
-                "academic_session__start_date", "created_at"
+                "academic_session__start_date", "enrollment_date", "created_at"
             ),
             to_attr="_historical_ordered_enrollments",
         ))
@@ -145,9 +152,13 @@ def _build_excel_student_lookup(source_admissions):
         if login_id in canonical_inputs:
             by_canonical[login_id] = student
 
+        if serial not in numeric_inputs:
+            continue
+
         enrollments = getattr(student, "_historical_ordered_enrollments", [])
         if not enrollments:
             continue
+
         first = enrollments[0]
         session_name = str(getattr(first.academic_session, "name", "") or "")
         year_match = re.search(r"(20\d{2}|\d{2})", session_name)
@@ -157,30 +168,59 @@ def _build_excel_student_lookup(source_admissions):
         else:
             start_date = getattr(first.academic_session, "start_date", None)
             first_year = str(start_date.year) if start_date else ""
-        # Numeric legacy IDs are only resolved when the portal year equals the
-        # student's first enrollment year, preserving the canonical rule.
-        if first_year == year and serial in numeric_inputs:
+
+        # Retain only records whose canonical year agrees with first enrollment.
+        if first_year == year:
             by_numeric.setdefault(serial, []).append(student)
 
-    result = dict(by_canonical)
-    for serial, matches in by_numeric.items():
-        if len(matches) == 1:
-            result[serial] = matches[0]
-    return result
+    return {"canonical": by_canonical, "numeric": by_numeric}
 
 
-def _resolve_excel_student(source_admission, student_lookup=None):
+def _resolve_excel_student(source_admission, source_full_name="", student_lookup=None):
     canonical = _canonical_from_legacy(source_admission)
     raw = str(source_admission or "").strip()
-    lookup = student_lookup or {}
+    lookup = student_lookup or {"canonical": {}, "numeric": {}}
+
     if canonical:
-        student = lookup.get(canonical)
-        return (student, student.user.login_id) if student else (None, None)
+        student = lookup.get("canonical", {}).get(canonical)
+        if student:
+            return student, student.user.login_id, ""
+        return None, None, "No existing portal student has the normalized canonical admission number."
+
     if raw.isdigit():
         serial = f"{int(raw):04d}"
-        student = lookup.get(serial)
-        return (student, student.user.login_id) if student else (None, None)
-    return None, None
+        candidates = lookup.get("numeric", {}).get(serial, [])
+        if len(candidates) == 1:
+            student = candidates[0]
+            return student, student.user.login_id, ""
+
+        if len(candidates) > 1:
+            source_name = _normalize_identity_name(source_full_name)
+            if source_name:
+                exact_matches = []
+                for candidate in candidates:
+                    candidate_name = _normalize_identity_name(
+                        " ".join(filter(None, [
+                            candidate.first_name,
+                            candidate.middle_name,
+                            candidate.last_name,
+                        ]))
+                    )
+                    if candidate_name == source_name:
+                        exact_matches.append(candidate)
+                if len(exact_matches) == 1:
+                    student = exact_matches[0]
+                    return student, student.user.login_id, ""
+            return None, None, (
+                f"Numeric serial {serial} matches {len(candidates)} portal students across admission years; "
+                "the source full name did not uniquely identify one exact match."
+            )
+
+        return None, None, (
+            f"No portal student with serial {serial} and a canonical year matching the student's first enrollment was found."
+        )
+
+    return None, None, "Admission number is neither a recognized formatted identifier nor a numeric-only serial."
 
 
 def _read_historical_xlsx(upload):
@@ -250,13 +290,13 @@ def _read_historical_xlsx(upload):
         payload = []
         unresolved = []
         for sid, source in student_rows.items():
-            student, canonical = _resolve_excel_student(source.get("admission_no"), student_lookup)
+            student, canonical, match_reason = _resolve_excel_student(source.get("admission_no"), source.get("full_name"), student_lookup)
             if not student:
                 unresolved.append({
                     "student_id": sid,
                     "source_admission_no": str(source.get("admission_no") or ""),
                     "full_name": str(source.get("full_name") or ""),
-                    "reason": "No unique existing portal student matched the canonical admission-number rule."
+                    "reason": match_reason
                 })
                 continue
 
