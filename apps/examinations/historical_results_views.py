@@ -86,9 +86,9 @@ def _validate_student_payload(item, student_lookup=None):
 
 
 def _canonical_from_legacy(value):
-    """Normalize legacy AL-MIIC/YYYY/serial identifiers; never use as a student identity without matching."""
+    """Normalize legacy AL-MIIC and known AMIIC-typo identifiers; always match an existing portal student."""
     raw = str(value or "").strip().upper()
-    match = re.fullmatch(r"AL[- ]?MIIC[/\-](\d{2,4})[/\-](\d{1,4})", raw)
+    match = re.fullmatch(r"(?:AL[- ]?MIIC|AMIIC)[/\-](\d{2,4})[/\-](\d{1,4})", raw)
     if match:
         year, serial = match.groups()
         year = ("20" + year) if len(year) == 2 else year
