@@ -861,3 +861,58 @@ class ResultProcessingJob(TimeStampedUUIDModel):
 
     def __str__(self):
         return f'{self.operation} {self.pk} ({self.processed_students}/{self.total_students})'
+
+
+
+class HistoricalResultsImportJob(TimeStampedUUIDModel):
+    """Resumable import job for immutable results migrated from a legacy platform."""
+    class Status(models.TextChoices):
+        VALIDATING = "VALIDATING", "Validating"
+        READY = "READY", "Ready"
+        PROCESSING = "PROCESSING", "Processing"
+        COMPLETED = "COMPLETED", "Completed"
+        FAILED = "FAILED", "Failed"
+
+    source_name = models.CharField(max_length=120, default="Legacy platform")
+    source_reference = models.CharField(max_length=160, blank=True, default="")
+    payload = models.JSONField(default=list)
+    total_students = models.PositiveIntegerField(default=0)
+    processed_students = models.PositiveIntegerField(default=0)
+    failed_students = models.PositiveIntegerField(default=0)
+    chunk_size = models.PositiveSmallIntegerField(default=3)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.READY)
+    failure_message = models.TextField(blank=True, default="")
+    created_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="historical_result_import_jobs")
+    completed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+
+
+class HistoricalStudentTermResult(TimeStampedUUIDModel):
+    """Immutable imported historical report-card snapshot, separate from live result workflow."""
+    student = models.ForeignKey("students.Student", on_delete=models.PROTECT, related_name="historical_term_results")
+    canonical_admission_no = models.CharField(max_length=100, db_index=True)
+    source_student_id = models.CharField(max_length=100, blank=True, default="")
+    source_admission_no = models.CharField(max_length=100, blank=True, default="")
+    academic_session = models.CharField(max_length=20, db_index=True)
+    class_name = models.CharField(max_length=80, blank=True, default="")
+    term = models.CharField(max_length=30)
+    original_total = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    original_maximum = models.DecimalField(max_digits=10, decimal_places=2, null=True, blank=True)
+    subjects = models.JSONField(default=list)
+    source_name = models.CharField(max_length=120, default="Legacy platform")
+    source_record_hash = models.CharField(max_length=64)
+    verification_reference = models.CharField(max_length=40, unique=True)
+    imported_by = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name="historical_results_imported")
+    imported_at = models.DateTimeField(default=timezone.now)
+    import_job = models.ForeignKey(HistoricalResultsImportJob, on_delete=models.PROTECT, related_name="historical_records")
+
+    class Meta:
+        ordering = ["-academic_session", "term"]
+        constraints = [
+            models.UniqueConstraint(fields=["student", "academic_session", "term"], name="uniq_hist_student_session_term"),
+        ]
+        indexes = [
+            models.Index(fields=["student", "academic_session"], name="hist_student_session_idx"),
+        ]
