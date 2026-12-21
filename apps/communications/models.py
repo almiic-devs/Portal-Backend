@@ -188,3 +188,110 @@ class PortalAnnouncementResponse(TimeStampedUUIDModel):
 
     class Meta:
         constraints = [models.UniqueConstraint(fields=['banner', 'user'], name='uniq_portal_banner_user')]
+
+
+class SchoolMailbox(TimeStampedUUIDModel):
+    """School-owned mailbox; credentials are deliberately not database fields."""
+    class Kind(models.TextChoices):
+        INFO = 'info', 'General enquiries'
+        ADMISSION = 'admission', 'Admissions'
+        CAREERS = 'careers', 'Recruitment'
+        NOREPLY = 'noreply', 'System notifications'
+
+    class ConnectionState(models.TextChoices):
+        UNTESTED = 'UNTESTED', 'Not tested'
+        OK = 'OK', 'Connected'
+        NOT_CONFIGURED = 'NOT_CONFIGURED', 'Not configured'
+        AUTH_FAILED = 'AUTH_FAILED', 'Authentication rejected'
+        TLS_FAILED = 'TLS_FAILED', 'TLS verification failed'
+        CONNECTION_FAILED = 'CONNECTION_FAILED', 'Connection failed'
+
+    key = models.CharField(max_length=16, unique=True, choices=Kind.choices)
+    enabled = models.BooleanField(default=False)
+    imap_state = models.CharField(max_length=24, choices=ConnectionState.choices, default=ConnectionState.UNTESTED)
+    smtp_state = models.CharField(max_length=24, choices=ConnectionState.choices, default=ConnectionState.UNTESTED)
+    imap_checked_at = models.DateTimeField(null=True, blank=True)
+    smtp_checked_at = models.DateTimeField(null=True, blank=True)
+    # Read-only IMAP STATUS snapshot, not a message store or a sync checkpoint.
+    inbox_messages = models.PositiveBigIntegerField(null=True, blank=True)
+    inbox_unseen = models.PositiveBigIntegerField(null=True, blank=True)
+    inbox_uidvalidity = models.PositiveBigIntegerField(null=True, blank=True)
+    inbox_uidnext = models.PositiveBigIntegerField(null=True, blank=True)
+    inbox_observed_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ['key']
+
+    @property
+    def address(self):
+        return f'{self.key}@almawrid.com.ng'
+
+    def __str__(self):
+        return self.address
+
+
+class SchoolMailboxGrant(TimeStampedUUIDModel):
+    """Explicit mailbox-scoped capabilities for active portal administrators."""
+    mailbox = models.ForeignKey(SchoolMailbox, on_delete=models.CASCADE, related_name='grants')
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='school_mailbox_grants')
+    can_read = models.BooleanField(default=False)
+    can_send = models.BooleanField(default=False)
+
+    class Meta:
+        ordering = ['user_id']
+        constraints = [
+            models.UniqueConstraint(fields=['mailbox', 'user'], name='uniq_school_mailbox_user'),
+            models.CheckConstraint(condition=Q(can_read=True) | Q(can_send=True), name='school_mailbox_grant_has_capability'),
+        ]
+
+
+class SchoolEmail(TimeStampedUUIDModel):
+    """Private draft or immutable SMTP submission record."""
+    class Status(models.TextChoices):
+        DRAFT = 'DRAFT', 'Draft'
+        SENDING = 'SENDING', 'Sending'
+        ACCEPTED = 'ACCEPTED', 'Accepted by mail server'
+        PARTIAL = 'PARTIAL', 'Partially accepted'
+        FAILED = 'FAILED', 'Not accepted'
+        UNKNOWN = 'UNKNOWN', 'Outcome unconfirmed'
+
+    mailbox = models.ForeignKey(SchoolMailbox, on_delete=models.PROTECT, related_name='outgoing_emails')
+    author = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, related_name='school_emails')
+    to = models.JSONField(default=list, blank=True)
+    cc = models.JSONField(default=list, blank=True)
+    bcc = models.JSONField(default=list, blank=True)
+    subject = models.CharField(max_length=250, blank=True, default='')
+    body_html = models.TextField(blank=True, default='')
+    body_text = models.TextField(blank=True, default='')
+    status = models.CharField(max_length=12, choices=Status.choices, default=Status.DRAFT, db_index=True)
+    revision = models.PositiveIntegerField(default=1)
+    started_at = models.DateTimeField(null=True, blank=True)
+    completed_at = models.DateTimeField(null=True, blank=True)
+    accepted_count = models.PositiveSmallIntegerField(default=0)
+    refused_recipients = models.JSONField(default=list, blank=True)
+    result_code = models.CharField(max_length=40, blank=True, default='')
+
+    class Meta:
+        ordering = ['-updated_at', '-pk']
+        indexes = [
+            models.Index(fields=['author', 'status', '-updated_at'], name='school_email_author_idx'),
+            models.Index(fields=['mailbox', 'status', '-updated_at'], name='school_email_box_idx'),
+        ]
+
+    def __str__(self):
+        return f'School email {self.pk}'
+
+
+class SchoolEmailAttachment(TimeStampedUUIDModel):
+    """Small private attachment bytes: independent of Render's ephemeral disk."""
+    email = models.ForeignKey(SchoolEmail, on_delete=models.CASCADE, related_name='attachments')
+    filename = models.CharField(max_length=180)
+    content_type = models.CharField(max_length=120)
+    size = models.PositiveIntegerField()
+    content = models.BinaryField(editable=False)
+
+    class Meta:
+        ordering = ['created_at', 'pk']
+
+    def __str__(self):
+        return f'School email attachment {self.pk}'

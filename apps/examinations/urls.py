@@ -16,7 +16,7 @@ from .monitoring_views import ScoreSubmissionMonitorView
 from .public_verification_views import PublicReportCardVerificationView
 from .subject_performance_views import SubjectPerformanceAnalyticsView
 from .historical_results_views import HistoricalResultsImportJobsView, HistoricalResultsImportJobStatusView, HistoricalResultsImportJobProcessNextView, StudentHistoricalResultsView, HistoricalResultPublicVerificationView, HistoricalResultDownloadView, MyHistoricalResultsView
-from .views import ResultProcessingJobStartView, ResultProcessingJobStatusView, ResultProcessingJobNextBatchView
+from .views import ResultProcessingJobStartView, ResultProcessingJobStatusView, ResultProcessingJobNextBatchView, ResultProcessingJobCancelView
 
 router = DefaultRouter()
 router.register(r'exams', ExaminationViewSet, basename='examination')
@@ -43,6 +43,7 @@ urlpatterns = [
     path('result-processing/jobs/', ResultProcessingJobStartView.as_view(), name='result-processing-job-start'),
     path('result-processing/jobs/<uuid:job_id>/', ResultProcessingJobStatusView.as_view(), name='result-processing-job-status'),
     path('result-processing/jobs/<uuid:job_id>/process-next/', ResultProcessingJobNextBatchView.as_view(), name='result-processing-job-next'),
+    path('result-processing/jobs/<uuid:job_id>/cancel/', ResultProcessingJobCancelView.as_view(), name='result-processing-job-cancel'),
     path('scores/submission-monitor/', ScoreSubmissionMonitorView.as_view(), name='score-submission-monitor'),
     path('scores/subject-gradebook/', SubjectPerformanceAnalyticsView.as_view(), name='subject-performance-gradebook'),
     path('public/verify-result/', PublicReportCardVerificationView.as_view(), name='public-report-card-verify-serial'),

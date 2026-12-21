@@ -2104,13 +2104,6 @@ class ResultProcessingJobStartView(APIView):
             academic_term=term, class_obj=class_obj, class_arm_id=arm_id,
             operation=operation, status__in=[ResultProcessingJob.Status.QUEUED, ResultProcessingJob.Status.PROCESSING],
         ).order_by('-created_at').first()
-        if existing is None:
-            failed_candidate = ResultProcessingJob.objects.filter(
-                academic_term=term, class_obj=class_obj, class_arm_id=arm_id,
-                operation=operation, status=ResultProcessingJob.Status.FAILED,
-            ).order_by('-created_at').first()
-            if failed_candidate and failed_candidate.enrollment_ids == enrollment_ids:
-                existing = failed_candidate
         if existing:
             if existing.created_by_id and existing.created_by_id != request.user.id and not is_super_admin_account(request.user):
                 return Response({'success': False, 'message': 'A resumable job already exists for this result scope and can only be resumed by its creator or a SUPER_ADMIN.'}, status=403)
@@ -2188,6 +2181,8 @@ class ResultProcessingJobNextBatchView(APIView):
                     return Response({'success': False, 'message': 'Only the job creator or a SUPER_ADMIN may resume this result job.'}, status=403)
                 if job.status == ResultProcessingJob.Status.COMPLETED:
                     return Response({'success': True, 'message': 'This job is already complete.', 'data': result_processing_job_data(job)})
+                if job.status == ResultProcessingJob.Status.CANCELLED:
+                    return Response({'success': False, 'message': 'This result job was cancelled and cannot be resumed. Start a new computation.', 'data': result_processing_job_data(job)}, status=409)
                 active_statuses = [StudentEnrollment.EnrollmentStatus.ENROLLED, StudentEnrollment.EnrollmentStatus.REPEATING]
                 current_roster_qs = StudentEnrollment.objects.filter(
                     academic_session=job.academic_term.session, class_obj=job.class_obj, status__in=active_statuses,
@@ -2293,11 +2288,44 @@ class ResultProcessingJobNextBatchView(APIView):
             return Response({'success': False, 'message': 'Result processing job not found.'}, status=404)
         except Exception as exc:
             message = str(exc) or 'This batch failed. Committed progress is saved and can be resumed.'
-            ResultProcessingJob.objects.filter(pk=job_id).exclude(status=ResultProcessingJob.Status.COMPLETED).update(
+            ResultProcessingJob.objects.filter(pk=job_id).exclude(status__in=[ResultProcessingJob.Status.COMPLETED, ResultProcessingJob.Status.CANCELLED]).update(
                 status=ResultProcessingJob.Status.FAILED, failure_message=message[:4000], updated_at=timezone.now(),
             )
             latest = ResultProcessingJob.objects.filter(pk=job_id).first()
             return Response({'success': False, 'message': message, 'data': result_processing_job_data(latest) if latest else None}, status=400)
+
+
+class ResultProcessingJobCancelView(APIView):
+    """Cancel a queued, failed or processing job after any in-flight batch releases its row lock."""
+    permission_classes = [permissions.IsAuthenticated, IsAdminOrSuperAdmin]
+
+    def post(self, request, job_id):
+        from .models import ResultProcessingJob
+        from django.utils import timezone
+        try:
+            with transaction.atomic():
+                job = ResultProcessingJob.objects.select_for_update().get(pk=job_id)
+                if job.created_by_id and job.created_by_id != request.user.id and not is_super_admin_account(request.user):
+                    return Response({'success': False, 'message': 'Only the job creator or a SUPER_ADMIN may cancel this result job.'}, status=403)
+                if job.status == ResultProcessingJob.Status.COMPLETED:
+                    return Response({'success': False, 'message': 'A completed job cannot be cancelled.'}, status=409)
+                if job.status != ResultProcessingJob.Status.CANCELLED:
+                    job.status = ResultProcessingJob.Status.CANCELLED
+                    job.failure_message = 'Cancelled manually by an administrator.'
+                    job.completed_at = timezone.now()
+                    job.save(update_fields=['status', 'failure_message', 'completed_at', 'updated_at'])
+                    log_audit_event(
+                        action=AuditAction.UPDATE, category=AuditCategory.EXAMINATIONS,
+                        description=f'Cancelled result processing job {job.pk} for {job.class_obj.name}.',
+                        actor=request.user,
+                        metadata={'job_id': str(job.pk), 'term_id': str(job.academic_term_id),
+                                  'class_id': str(job.class_obj_id), 'class_arm_id': str(job.class_arm_id) if job.class_arm_id else None,
+                                  'operation': job.operation, 'processed_students': job.processed_students,
+                                  'finalized_students': job.finalized_students},
+                    )
+                return Response({'success': True, 'message': 'Result processing job cancelled. A new job can now be started.', 'data': result_processing_job_data(job)})
+        except ResultProcessingJob.DoesNotExist:
+            return Response({'success': False, 'message': 'Result processing job not found.'}, status=404)
 
 
 def result_processing_job_data(job):

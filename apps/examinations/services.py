@@ -2303,14 +2303,23 @@ def reset_class_term_result_computation(*, academic_term_id, class_id, user, rea
             'must use the controlled reopening and correction workflow.'
         )
 
-    if not summaries and not results:
-        raise ValidationError('There are no computed result records to reset for this class and term.')
-
     previous_states = {
         row.status for row in summaries
     } | {
         row.status for row in results
     }
+    # Prevent any queued/failed/in-flight job for any arm from recreating results
+    # after the class-wide reset. select_for_update serializes this with batch workers.
+    from .models import ResultProcessingJob
+    recovery_jobs = ResultProcessingJob.objects.select_for_update().filter(
+        academic_term=academic_term, class_obj=class_obj,
+    ).exclude(status__in=[ResultProcessingJob.Status.COMPLETED, ResultProcessingJob.Status.CANCELLED])
+    recovery_job_ids = list(recovery_jobs.values_list('pk', flat=True))
+    ResultProcessingJob.objects.filter(pk__in=recovery_job_ids).update(
+        status=ResultProcessingJob.Status.CANCELLED,
+        failure_message=f'Cancelled during SUPER_ADMIN computation reset: {str(reason).strip()[:3500]}',
+        completed_at=timezone.now(), updated_at=timezone.now(),
+    )
     if not previous_states:
         previous_states = {ResultWorkflowStatus.DRAFT}
 

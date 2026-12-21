@@ -58,6 +58,7 @@ INSTALLED_APPS = [
     'apps.dashboard',
     'apps.audit',
     'apps.communications',
+    'apps.public_website.apps.PublicWebsiteConfig',
 ]
 
 MIDDLEWARE = [
@@ -179,6 +180,8 @@ REST_FRAMEWORK = {
     'DEFAULT_THROTTLE_RATES': {
         'login': '30/minute',
         'public_result_verification': '30/minute',
+        'public_contact': '10/hour',
+        'public_recruitment': '6/hour',
     },
 }
 
@@ -233,3 +236,26 @@ SIMPLE_JWT = {
 WEB_PUSH_VAPID_PUBLIC_KEY = env('WEB_PUSH_VAPID_PUBLIC_KEY', default='').strip()
 WEB_PUSH_VAPID_PRIVATE_KEY = env('WEB_PUSH_VAPID_PRIVATE_KEY', default='').strip()
 WEB_PUSH_VAPID_SUBJECT = env('WEB_PUSH_VAPID_SUBJECT', default='mailto:admin@almawrid.com.ng').strip()
+
+# Optional website enquiry office email. An empty recipient disables alerts
+# without disabling the database inbox. Keep all credentials server-side.
+CONTACT_NOTIFICATION_EMAIL = env('CONTACT_NOTIFICATION_EMAIL', default='').strip()
+EMAIL_BACKEND = env('EMAIL_BACKEND', default='django.core.mail.backends.smtp.EmailBackend')
+EMAIL_HOST = env('EMAIL_HOST', default='localhost')
+EMAIL_PORT = env.int('EMAIL_PORT', default=587)
+EMAIL_HOST_USER = env('EMAIL_HOST_USER', default='')
+EMAIL_HOST_PASSWORD = env('EMAIL_HOST_PASSWORD', default='')
+EMAIL_USE_TLS = env.bool('EMAIL_USE_TLS', default=True)
+EMAIL_USE_SSL = env.bool('EMAIL_USE_SSL', default=False)
+EMAIL_TIMEOUT = env.int('EMAIL_TIMEOUT', default=5)
+DEFAULT_FROM_EMAIL = env('DEFAULT_FROM_EMAIL', default='webmaster@localhost')
+
+# School mailbox client (separate from DEFAULT_FROM_EMAIL and existing alerts).
+# Only trusted deployment environment variables set connection destinations.
+SCHOOL_MAIL_IMAP_HOST = env('SCHOOL_MAIL_IMAP_HOST', default='').strip()
+SCHOOL_MAIL_SMTP_HOST = env('SCHOOL_MAIL_SMTP_HOST', default='').strip()
+SCHOOL_MAIL_SMTP_PORT = env.int('SCHOOL_MAIL_SMTP_PORT', default=465)
+SCHOOL_MAIL_PASSWORDS = {
+    key: env(f'SCHOOL_MAIL_{key.upper()}_PASSWORD', default='')
+    for key in ('info', 'admission', 'careers', 'noreply')
+}

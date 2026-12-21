@@ -836,6 +836,7 @@ class ResultProcessingJob(TimeStampedUUIDModel):
         PROCESSING = 'PROCESSING', 'Processing'
         COMPLETED = 'COMPLETED', 'Completed'
         FAILED = 'FAILED', 'Failed'
+        CANCELLED = 'CANCELLED', 'Cancelled'
 
     academic_term = models.ForeignKey(AcademicTerm, on_delete=models.PROTECT, related_name='result_processing_jobs')
     class_obj = models.ForeignKey(Class, on_delete=models.PROTECT, related_name='result_processing_jobs')
